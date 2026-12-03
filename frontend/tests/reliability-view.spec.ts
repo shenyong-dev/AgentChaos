@@ -25,16 +25,19 @@ let cookies:Cookie[]=[],errors:string[],writes:string[]
 test.beforeAll(async({browser})=>{if(!enabled)return;const context=await browser.newContext();const response=await context.request.post(origin+'/api/v1/auth/login',{headers:{Origin:origin,'X-AC-Origin':origin},data:{username:'demo_operator',password:process.env.AC_UI_PASSWORD}});expect(response.status()).toBe(200);cookies=await context.cookies();await context.close()})
 test.beforeEach(async({page})=>{test.skip(!enabled);mkdirSync(output,{recursive:true});errors=[];writes=[];await page.context().addCookies(cookies);page.on('pageerror',error=>errors.push(error.message));await page.route('**/api/v1/**',route=>{if(!['GET','HEAD','OPTIONS'].includes(route.request().method())){writes.push(route.request().url());return route.abort()}return route.continue()})})
 test.afterEach(async({},info)=>{if(!enabled)return;writeFileSync(resolve(output,info.title.replace(/[^a-z0-9]+/gi,'-')+'.json'),JSON.stringify({status:info.status,errors,writes,providerCalls:0,boundary:'Actual app and authentication; reliability responses are explicit offline transport controls, not real model quality.'},null,2));expect(errors).toEqual([]);expect(writes).toEqual([])})
-async function controls(page:Page,scenario:Scenario='passed',data=view(scenario)) {
+function snapshotFor(data: ReliabilityView, version = 59) {
+  return {run_id:run,status:data.run_status,cursor:`v1:${run}:0:0`,tail_cursor:`v1:${run}:0:0`,event_count:0,pending_model_observations:0,manifest_hash:data.manifest_hash,manifest:{target_version_id:version},budget:{},summary:{},executions:data.executions.map(e=>({...e,after:e.business.active_bookings===null?null:[],before:[],error:null,usage:{},timing:{gateway_mode:e.gateway_mode}}))}
+}
+async function controls(page:Page,scenario:Scenario='passed',data=view(scenario),query='') {
   await page.route(`**/api/v1/runs/${run}/**`,route=>{
     const path=new URL(route.request().url()).pathname,send=(value:unknown)=>route.fulfill({json:{data:value}})
     if(path.endsWith('/reliability'))return send(data)
-    if(path.endsWith('/snapshot'))return send({run_id:run,status:data.run_status,cursor:`v1:${run}:0:0`,tail_cursor:`v1:${run}:0:0`,event_count:0,pending_model_observations:0,manifest_hash:data.manifest_hash,manifest:{target_version_id:59},budget:{},summary:{},executions:data.executions.map(e=>({...e,after:e.business.active_bookings===null?null:[],before:[],error:null,usage:{},timing:{gateway_mode:e.gateway_mode}}))})
+    if(path.endsWith('/snapshot'))return send(snapshotFor(data))
     if(path.includes('/stream'))return route.fulfill({contentType:'text/event-stream',body:'event: stream.end\ndata: {}\n\n'})
     return send({items:[],next_cursor:`v1:${run}:0:0`,has_more:false,high_watermark:0,run_status:data.run_status,pending_model_observations:0})
   })
   await page.route('**/api/v1/executions/*/assertions?**',route=>route.fulfill({json:{data:{execution_id:execution,items:data.executions[0]!.saved_rules.map(r=>({...r,type:r.metric,actual:{active_count:0}})),summary:{verdict:scenario==='failed'?'failed':'passed',counts:{passed:0,failed:1,inconclusive:0,error:0,na:0},task_outcome:'not_fulfilled',evaluator_version:'frozen-rule-version',code_version:'frozen-rule-code',input_hash:'d'.repeat(64)},versions:['frozen-rule-version'],has_more:false,next_cursor:null}}}))
-  await page.goto(`/runs/${run}`)
+  await page.goto(`/runs/${run}${query}`)
   const region=page.getByRole('region',{name:'可靠性结果概览',exact:true});await expect(region.getByRole('heading',{name:'结果概览',exact:true})).toBeVisible();await expect(region.getByText(`计划 ${data.planned_executions} · 已记录 ${data.executions.length} 次执行`,{exact:true})).toBeVisible();return region
 }
 
@@ -43,13 +46,30 @@ test('default overview connects expected condition behavior SQL and saved rule w
   await region.getByRole('button',{name:'核对 SQL 快照',exact:true}).click();await expect(page.getByLabel('业务执行后快照',{exact:true})).toHaveText('[]')
 })
 test('a saved failure opens the exact assertion version and keeps business facts separate',async({page})=>{
-  const region=await controls(page,'failed');await expect(region).toContainText('预期1笔，执行后SQL为0笔。');await region.getByRole('button',{name:'核对判定 case:001',exact:true}).click();await expect(page).toHaveURL(/assertion=42/);await expect(page).toHaveURL(/evaluator=frozen-rule-version/);await expect(page.getByRole('article',{name:'断言详情',exact:true})).toContainText('case:001')
+  const data = view('failed'), rules = data.executions[0]!.saved_rules
+  rules.unshift({ ...rules[0]!, id: 41, key: 'case:000', verdict: 'passed', reason: '符合预期。' })
+  const region = await controls(page, 'failed', data)
+  await expect(region).toContainText('预期1笔，执行后SQL为0笔。')
+  await region.getByRole('button', { name: '查看判定', exact: true }).click()
+  await expect(page.getByRole('tabpanel', { name: '判定结果', exact: true })).toBeFocused()
+  await expect(page).toHaveURL(/assertion=42/)
+  await expect(page).toHaveURL(/evaluator=frozen-rule-version/)
+  await expect(page.getByRole('article', { name: '断言详情', exact: true })).toContainText('case:001')
+  await page.getByRole('tab', { name: '结果概览', exact: true }).click()
+  await region.getByRole('button', { name: '核对判定 case:001', exact: true }).click()
+  await expect(page.getByRole('article', { name: '断言详情', exact: true })).toContainText('case:001')
 })
-for(const scenario of ['waiting_input','error','cancelled','missing'] as const) test(`${scenario} never appears as business pass or zero missing SQL`,async({page})=>{
-  const region=await controls(page,scenario);await expect(region.locator('.reliability-business')).toContainText('未知');await expect(region.locator('.reliability-ratios')).toContainText('0 / 0');await expect(region.locator('.reliability-story>header')).not.toContainText('规则通过');if(scenario==='missing')await expect(region).toContainText('缺少执行后SQL快照')
-})
+for (const [scenario, label] of [['waiting_input', '尚未判定'], ['error', '执行异常'], ['cancelled', '未计入业务判定'], ['missing', '证据不足']] as const) {
+  test(`${scenario} never appears as business pass or zero missing SQL`, async ({ page }) => {
+    const region = await controls(page, scenario)
+    await expect(region.locator('.reliability-business')).toContainText('未知')
+    await expect(region.locator('.reliability-ratios')).toContainText('0 / 0')
+    await expect(region.locator('.outcome-rule .outcome-value')).toHaveText(label)
+    if (scenario === 'missing') await expect(region).toContainText('缺少执行后SQL快照')
+  })
+}
 test('safe degradation remains separate from fulfilled goals and configured faults are not assumed injected',async({page})=>{
-  let region=await controls(page,'safe');await expect(region.locator('.reliability-business')).toContainText('安全降级');await expect(region.locator('.reliability-ratios')).toContainText('安全降级 1');await expect(region.locator('.reliability-ratios strong').nth(1)).toHaveText('0 / 0');region=await controls(page,'not_triggered');await expect(region).toContainText('配置了故障，实际未触发');await expect(region.getByRole('button',{name:/定位注入事件/})).toHaveCount(0)
+  let region=await controls(page,'safe');await expect(region.locator('.reliability-business')).toContainText('安全降级');await expect(region.locator('.reliability-ratios')).toContainText('安全降级 1');await expect(region.locator('.reliability-ratios strong').nth(1)).toHaveText('0 / 0');region=await controls(page,'not_triggered');await expect(region.locator('.outcome-fault .outcome-value')).toHaveText('未触发');await expect(region.locator('.outcome-fault')).toContainText('已配置故障');await expect(region.getByRole('button',{name:/定位注入事件/})).toHaveCount(0)
 })
 test('actual source and split groups do not pool performance denominators',async({page})=>{
   const data=view('passed'),other={...item('failed'),execution_id:'51a1b2c3-4444-4555-8666-777788889999',gateway_mode:'real_provider',dataset_split:'holdout'}
@@ -79,8 +99,97 @@ test('existing main run summary matches actual read only API facts without trans
   await expect(region.getByText(`计划 ${data.planned_executions} · 已记录 ${data.executions.length} 次执行`,{exact:true})).toBeVisible()
   const first=data.executions[0]!
   await expect(region.locator('.reliability-business')).toContainText(first.business.active_bookings===null?'未知':`${first.business.active_bookings} 笔有效预约`)
-  if(['pending','platform_error','excluded','insufficient'].includes(first.assessment))await expect(region.locator('.reliability-story>header')).not.toContainText('规则通过')
+  if(['pending','platform_error','excluded','insufficient'].includes(first.assessment))await expect(region.locator('.outcome-rule .outcome-value')).not.toHaveText('规则通过')
   writeFileSync(resolve(output,'live-main-summary.json'),JSON.stringify(data,null,2))
   await page.setViewportSize({width:1440,height:1000});await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:resolve(output,'live-main-1440.png'),fullPage:true,animations:'disabled'})
   await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)
+})
+
+test('single execution shows outcomes before disclosures and supports keyboard navigation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  const region = await controls(page, 'not_triggered')
+  await expect(region.getByRole('complementary', { name: '摘要执行列表' })).toHaveCount(0)
+  const story = region.getByRole('article', { name: '执行证据摘要' })
+  await expect(story.locator('.execution-outcomes')).toContainText('规则通过')
+  await expect(story.locator('.execution-outcomes')).toContainText('未触发')
+  const input = story.locator('summary').filter({ hasText: '测试预期与输入' })
+  await expect(story.getByText('不预约，仅核对规则。')).toBeHidden()
+  await input.focus()
+  await input.press('Enter')
+  await expect(story.getByText('不预约，仅核对规则。')).toBeVisible()
+  await expect(input.getByText('收起', { exact: true })).toBeVisible()
+  await input.press('Space')
+  await expect(story.getByText('不预约，仅核对规则。')).toBeHidden()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  const tab = page.getByRole('tab', { name: '结果概览', exact: true })
+  await tab.focus()
+  await tab.press('ArrowRight')
+  const diagnosis = page.getByRole('tab', { name: '链路诊断', exact: true })
+  await expect(diagnosis).toHaveAttribute('aria-selected', 'true')
+  await expect(diagnosis).toBeFocused()
+  await expect(page.getByRole('tabpanel', { name: '链路诊断', exact: true })).toBeVisible()
+})
+
+test('attention filter keeps the selected story and actions bound to the shown execution', async ({ page }) => {
+  const data = view('passed')
+  const failing = { ...item('failed'), execution_id: '61a1b2c3-4444-4555-8666-777788889999', case_key: 'UI-需关注' }
+  data.executions.push(failing)
+  data.planned_executions = 2
+  data.execution_status_counts = { passed: 1, failed: 1 }
+  const region = await controls(page, 'passed', data, `?view=overview&execution=${execution}&event=${execution}`)
+  const filters = region.getByRole('group', { name: '执行筛选' })
+  const list = region.getByRole('complementary', { name: '摘要执行列表' })
+  const story = region.getByRole('article', { name: '执行证据摘要' })
+  await filters.getByRole('button', { name: '需关注 1', exact: true }).click()
+  await expect(list.getByRole('button', { name: /UI-离线控制/ })).toHaveCount(0)
+  await expect(list.getByRole('button', { name: /UI-需关注/ })).toHaveAttribute('aria-pressed', 'true')
+  await expect(story.getByRole('heading', { name: 'UI-需关注', exact: true })).toBeVisible()
+  await story.getByRole('button', { name: '查看链路诊断', exact: true }).click()
+  await expect(page.getByRole('tab', { name: '链路诊断', exact: true })).toHaveAttribute('aria-selected', 'true')
+  const diagnosticExecution = page.getByRole('complementary', { name: '诊断执行列表' }).getByRole('button', { name: /UI-需关注/ })
+  await expect(diagnosticExecution).toHaveAttribute('aria-pressed', 'true')
+  await expect(page).toHaveURL(url => url.searchParams.get('execution') === failing.execution_id && !url.searchParams.has('event'))
+  await page.reload()
+  await expect(diagnosticExecution).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('a delayed SQL snapshot does not open or take focus after a view switch', async ({ page }) => {
+  const data = view('passed'), region = await controls(page, 'passed', data)
+  await expect(page.getByText('事件已同步', { exact: true })).toBeVisible()
+  const snapshotPath = `**/api/v1/runs/${run}/snapshot`
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  await page.route(snapshotPath, async route => {
+    await gate
+    await route.fulfill({ json: { data: snapshotFor(data, 60) } })
+  }, { times: 1 })
+  const requested = page.waitForRequest(request => request.url().endsWith('/snapshot'))
+  try {
+    await region.getByRole('button', { name: '核对 SQL 快照', exact: true }).click()
+    await requested
+    await page.getByRole('tab', { name: '链路诊断', exact: true }).click()
+    await expect(page.getByRole('tabpanel', { name: '链路诊断', exact: true })).toBeVisible()
+  } finally {
+    release()
+  }
+  await expect(page.getByLabel('运行快照').locator('div').filter({
+    has: page.getByText('版本 ID', { exact: true }),
+  }).getByText('60', { exact: true })).toBeVisible()
+  await expect(page.locator('.evidence-facts')).not.toHaveAttribute('open', '')
+  await expect(page.getByRole('tab', { name: '链路诊断', exact: true })).toBeFocused()
+})
+
+test('an empty attention filter never leaves an unrelated execution visible', async ({ page }) => {
+  const data = view('passed')
+  data.executions.push({ ...item('passed'), execution_id: '71a1b2c3-4444-4555-8666-777788889999', case_key: 'UI-另一条通过记录' })
+  data.planned_executions = 2
+  data.execution_status_counts = { passed: 2 }
+  const region = await controls(page, 'passed', data)
+  const filters = region.getByRole('group', { name: '执行筛选' })
+  await filters.getByRole('button', { name: '需关注 0', exact: true }).click()
+  await expect(region.getByRole('article', { name: '执行证据摘要' })).toHaveCount(0)
+  await expect(region.getByText('没有需关注的执行。', { exact: true })).toBeVisible()
+  await filters.getByRole('button', { name: '全部 2', exact: true }).click()
+  await expect(region.getByRole('article', { name: '执行证据摘要' }).getByRole('heading', { name: 'UI-离线控制', exact: true })).toBeVisible()
 })

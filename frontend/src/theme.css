@@ -92,7 +92,7 @@ html.dark .app-sidebar .sidebar-brand { color: var(--ac-ink); }
 html.dark .app-sidebar .side-nav-link { color: var(--ac-navigation-text); }
 html.dark .app-sidebar .sidebar-workspace { background: #1b2a40; border-color: var(--ac-border); }
 html.dark .app-sidebar .sidebar-workspace-icon { color: var(--ac-link); background: #253954; border-color: var(--ac-border); }
-html.dark .app-sidebar .side-nav-link.is-current { color: var(--ac-link); background: #223550; border-color: #3b5477; box-shadow: inset 2px 0 var(--ac-link); }
+html.dark .app-sidebar .side-nav-link.is-current { color: var(--ac-ink); }
 html.dark .app-sidebar .side-nav-link:not(.is-current):hover { color: #edf3ff; background: #263b58; }
 html.dark .app-sidebar .side-nav-current-mark { background: var(--ac-link); }
 html.dark .app-sidebar .app-sidebar-footer { border-color: var(--ac-border); }
@@ -104,7 +104,7 @@ html.dark .topbar-tools .quick-nav-trigger { background: var(--ac-surface); colo
 html.dark .topbar-tools .quick-nav-trigger kbd { background: var(--ac-surface-soft); color: var(--ac-muted); border-color: var(--ac-border); }
 html.dark .main-shell :is(.section-heading > a,.workspace-login .eyebrow,.workspace-login-icon,
   .workspace-filters a,.workspace-empty a,.event-parent,.report-occurrence a,.page-footer a,
-  .workspace-start aside a,.evidence-page .page-heading a,.navigation-icon-button:hover) { color: var(--ac-link); }
+  .workspace-start aside a,.evidence-page .page-heading a,.navigation-icon-button:hover):not(.ac-action) { color: var(--ac-link); }
 html.dark .app-sidebar .side-nav-link.is-current .side-nav-icon { color: var(--ac-link); }
 
 /* High enough specificity to cover legacy scoped white panels without altering their logic. */
@@ -113,15 +113,13 @@ html.dark .main-shell main :is(.workspace-login,.workspace-metrics,.workspace-st
   .generation-panel,.batch-panel,.judge-panel,.judge-detail,.judge-statistics,.calibration-panel,
   .semantic-panel,.relations-panel,.case-login,.judge-login,.semantic-login,.evidence-access,
   .service-card,.model-panel,.operation-panel,.first-use-guide,.evidence-workspace,.evidence-facts,
-  .report-export-panel,.report-run-picker,.report-comparison-picker,.assertion-workspace,
+  .assertion-workspace,
   .evaluation-overview,.assertion-detail,.assertion-empty,.candidate-review,.case-detail,
   .case-generator-card,.candidate-detail,.candidate-list,.case-provenance,.connection-panel,
-  .evidence-summary,.report-summary,.semantic-execution-picker) {
+  .evidence-summary,.semantic-execution-picker) {
   background: var(--ac-surface); border-color: var(--ac-border); color: var(--ac-text);
 }
-html.dark .main-shell :is(.report-summary,.evidence-summary) > div,
-html.dark .report-comparison-counts section,
-html.dark .report-defect-list > button { background: var(--ac-surface); border-color: var(--ac-border); color: var(--ac-text); }
+html.dark .main-shell .evidence-summary > div { background: var(--ac-surface); border-color: var(--ac-border); color: var(--ac-text); }
 html.dark .workspace-start aside { background: linear-gradient(145deg,#253c59,#1c2d46); }
 html.dark .workspace-start .eyebrow { color: var(--ac-link); }
 html.dark .main-shell .workspace-metrics .metric-icon { color: var(--ac-link); background: #253954; }
@@ -143,9 +141,9 @@ html.dark .run-state:is([data-status=queued],[data-status=running]) { color: var
 html.dark .run-state[data-status=completed] { color: #8cd9b6; background: #19382f; border-color: #2d5848; }
 html.dark .run-state[data-status=failed] { color: #ffabb4; background: #3c2730; border-color: #633743; }
 html.dark .workflow-links a, html.dark .workflow-links em { color: var(--ac-link); }
-html.dark .evidence-tabs, html.dark .report-tabs { background: var(--ac-surface); border-color: var(--ac-border); }
-html.dark .evidence-tabs button, html.dark .report-tabs button { color: var(--ac-muted); }
-html.dark .evidence-tabs button[aria-selected=true], html.dark .report-tabs button[aria-selected=true] { color: var(--ac-link); background: var(--ac-accent-soft); }
+html.dark .evidence-tabs { background: var(--ac-surface); border-color: var(--ac-border); }
+html.dark .evidence-tabs button { color: var(--ac-muted); }
+html.dark .evidence-tabs button[aria-selected=true] { color: var(--ac-link); background: var(--ac-accent-soft); }
 html.dark .event-list button, html.dark .judge-list button, html.dark .candidate-list button,
 html.dark .assertion-evidence > button { background: var(--ac-surface); color: var(--ac-text); border-color: var(--ac-border); }
 html.dark .candidate-list button.active, html.dark .assertion-filter button.active,
@@ -181,7 +179,7 @@ html.dark .relation-count.failed, html.dark .relation-count.error, html.dark .ch
 
 @media (hover:hover) and (pointer:fine) {
   html.dark .workspace-metrics > div:hover, html.dark .run-row:hover,
-  html.dark .workflow-links a:hover, html.dark .report-defect-list > button:hover,
+  html.dark .workflow-links a:hover,
   html.dark .event-list button:hover { background: #233650; }
 }
 @media(max-width:1000px) { .theme-toggle { width: 36px; padding: 0; } .theme-toggle > span { display: none; } }

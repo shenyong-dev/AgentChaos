@@ -6,7 +6,7 @@ const enabled=process.env.AC_T17K_UI==='1', origin=process.env.AC_E2E_BASE_URL??
 const output=resolve(import.meta.dirname,'../../.local/t17k/ui')
 const before='11a1b2c3-4444-4555-8666-777788889999', after='31a1b2c3-4444-4555-8666-777788889999', execution='21a1b2c3-4444-4555-8666-777788889999', key='ACD-explicit-offline-ui-control'
 const ratio={numerator:1,denominator:1,rate:1}, statistics={planned_executions:1,unique_cases:1,attempts_including_recovery:1,reliability:ratio,task_fulfilment:ratio,execution_status_counts:{passed:1}}
-const versions=[{id:2,version_no:2,target_id:1,target:'离线控制对象',compatible:true},{id:3,version_no:3,target_id:1,target:'离线控制对象',compatible:false}]
+const versions=[{id:2,version_no:2,target_id:1,target:'离线控制对象',adapter_type:'langgraph_booking',compatible:true},{id:3,version_no:3,target_id:1,target:'离线控制对象',adapter_type:'langgraph_booking',compatible:false}]
 function defect(){return {id:1,defect_key:key,target_id:1,first_execution_id:1,category:'rule_violation',severity:'medium',status:'fixed',fixed_version_id:2,revision_hash:'a'.repeat(64),evidence_refs:[],origin:{run_id:before,execution_id:execution,version_id:1,case_key:'UI-明确离线控制'},occurrences:[],reviews:[{reviewed_at:'2026-11-06T01:00:00Z',actor_username:'offline_control',after:{status:'fixed',fixed_version_id:2},verification:null}]}}
 function report(id:string){return {run:{run_id:id,status:'completed',manifest:{},budget:{}},target:{target_id:1,version_id:id===before?1:2},statistics,executions:[{execution_id:execution,case_key:'UI-明确离线控制',status:id===before?'failed':'passed',evidence_integrity:{complete:true,issues:[],errors:[]},assertions:[],gateway_mode:'offline_test_double'}],defects:[],knowledge:[],source_event_count:0}}
 function assessment(eligible=true){return {schema:'defect-verification-v1',defect_key:key,defect_revision_hash:'a'.repeat(64),eligible,checks:[{id:'conditions',passed:eligible,label:'控制条件须一致且记录完整'},{id:'same_assertion_passed',passed:true,label:'相同预期与评价器的规则须通过'}],original:{run_id:before,execution_id:execution,version_id:1,gateway_mode:'offline_test_double'},verification:{run_id:after,execution_id:execution,version_id:2,gateway_mode:'offline_test_double'},comparison:{conditions_match:eligible,checks:[{condition:'seed',status:eligible?'match':'mismatch',left:1,right:eligible?1:2}],target_changes:{sources:{left:'explicit-old-control',right:'explicit-new-control'}}},boundary:'明确浏览器传输控制，不代表真实模型修复。'}}
@@ -24,7 +24,7 @@ async function controls(page:Page,eligible=true){
     if(path.endsWith('/defects'))return send({items:[defect()],has_more:false,next_cursor:null})
     if(path.includes('/reports/runs/'))return send(report(path.split('/').at(-1)!))
     if(path.endsWith('/workbench/versions'))return send({items:versions,has_more:false,next_cursor:null})
-    if(path.endsWith('/workbench/runs'))return send({items:[{run_id:after,status:'completed',target_version_id:2},{run_id:before,status:'completed',target_version_id:1}],has_more:false,next_cursor:null})
+    if(path.endsWith('/workbench/runs'))return send({items:[{run_id:after,status:'completed',target_version_id:2,created_at:'2026-11-06T02:00:00Z'},{run_id:before,status:'completed',target_version_id:1,created_at:'2026-11-06T01:00:00Z'}],has_more:false,next_cursor:null})
     return route.fallback()
   })
   await page.goto(`/reports?tab=defects&defect=${key}`)
@@ -37,7 +37,7 @@ async function selectExecution(page:Page){await pick(page,'修复验证运行',a
 
 test('defect deep link exposes original fix and immutable audit without writes',async({page})=>{
   const dialog=await controls(page)
-  await expect(dialog.getByText('01 原失败',{exact:true})).toBeVisible();await expect(dialog.getByText('02 修复版本',{exact:true})).toBeVisible();await expect(dialog.getByText('03 复测结论',{exact:true})).toBeVisible()
+  await expect(dialog.getByText('原失败',{exact:true})).toBeVisible();await expect(dialog.getByText('修复版本',{exact:true})).toBeVisible();await expect(dialog.getByText('复测结论',{exact:true})).toBeVisible()
   await expect(dialog.getByRole('link',{name:'核对失败证据 →',exact:true})).toHaveAttribute('href',`/runs/${before}?view=assertions&execution=${execution}`)
   await dialog.getByText('复核与验证历史 · 1',{exact:true}).click();await expect(dialog.locator('.defect-audit').getByText('offline_control',{exact:false})).toBeVisible()
   await expect(dialog.getByRole('button',{name:'核对复核内容',exact:true})).toBeDisabled()

@@ -12,17 +12,25 @@ import { session, sessionFetch } from '../api/session'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElButton, ElCheckbox, ElDialog, ElInput, ElOption, ElSelect, ElTag } from 'element-plus'
+import { Download, Refresh, Right } from '@element-plus/icons-vue'
+import { moduleIcons } from '../icons'
 import 'element-plus/es/components/select/style/css'
 import 'element-plus/es/components/checkbox/style/css'
 import { workspace, workspacePost } from '../api/workspace'
 import { evidenceGet } from '../api/evidence'
-import { statuses } from '../types/workbench'
+import { statuses, targetDisplayName } from '../types/workbench'
+import { reportViews } from '../navigation'
 import type { Page, RunRow, VersionRow } from '../types/workbench'
 import type { Defect, ReportExport, RunComparison, RunReport, VerificationAssessment } from '../types/reports'
 
 const route = useRoute(), router = useRouter()
 const basic = computed(() => session.identity.value?.role === 'user')
-const view = ref(basic.value && route.query.tab !== 'compare' ? 'report' : String(route.query.tab ?? (route.query.defect ? 'defects' : 'report')))
+const view = computed(() => {
+  const requested = route.query.tab ?? (route.query.defect ? 'defects' : 'report')
+  return requested === 'compare' || (requested === 'defects' && !basic.value) ? requested : 'report'
+})
+const tabs = computed(() => basic.value ? reportViews.filter(item => item.id === 'report' || item.id === 'compare') : reportViews)
+const focusedTab = ref('')
 const selectedRun = ref(String(route.query.run ?? '')), rightRun = ref(String(route.query.peer ?? ''))
 const comparisonMode = ref(route.query.mode === 'fault' ? 'fault' : 'version'), faultComparison = ref<FaultComparison>(), externalFaultComparison = ref<ExternalFaultPair>()
 const runs = ref<RunRow[]>([]), versions = ref<VersionRow[]>([])
@@ -36,6 +44,7 @@ const fixedVersion = ref<number>(), verificationRun = ref(''), verificationRepor
 const previewReview = ref<Record<string, unknown>>(), expiresHours = ref(24)
 const assessment = ref<VerificationAssessment>(), assessmentBusy = ref(false), assessmentError = ref('')
 let assessmentSequence = 0, defectSequence = 0, verificationSequence = 0
+let defectTrigger: HTMLElement | undefined
 const exportPending = ref(false)
 const exportRequests = new Map<string, { request_id: string; expires_hours: number }>()
 let epoch = 0, searchSequence = 0
@@ -122,7 +131,8 @@ async function compareRuns() {
     }
   })
 }
-async function openDefect(value: Pick<Defect, 'defect_key'>) {
+async function openDefect(value: Pick<Defect, 'defect_key'>, event?: MouseEvent) {
+  defectTrigger = event?.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
   const sequence = ++defectSequence
   assessmentSequence++; assessment.value = undefined; assessmentError.value = ''
   reviewOpen.value = false
@@ -167,7 +177,25 @@ async function saveReview() {
   await perform(async (auth, valid) => { await workspacePost(`/defects/${key}/reviews`, body, auth); if (valid()) { reviewOpen.value = false; notice.value = '人工复核已另存。原规则、AI结果和业务事实保持原记录。' } })
   if (generation === epoch && !reviewOpen.value && workspace.authorization.value) { await loadDefects(); if (selectedRun.value) await loadReport() }
 }
-function tab(value: string) { view.value = value; void router.replace({ query: { ...route.query, tab: value } }) }
+function tab(value: string) {
+  if (value === 'research') { void router.push('/reports/research'); return }
+  void router.replace({ query: { ...route.query, tab: value } })
+}
+function tabKey(event: KeyboardEvent) {
+  const buttons = Array.from((event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('[role=tab]'))
+  const index = buttons.indexOf(event.target as HTMLButtonElement)
+  if (index < 0) return
+  const destinations: Record<string, number> = { Home: 0, End: buttons.length - 1, ArrowLeft: (index - 1 + buttons.length) % buttons.length, ArrowRight: (index + 1) % buttons.length }
+  const button = buttons[destinations[event.key] ?? -1]
+  if (button) { event.preventDefault(); button.focus() }
+}
+function leaveTabs(event: FocusEvent) {
+  if (!(event.relatedTarget instanceof Node) || !(event.currentTarget as HTMLElement).contains(event.relatedTarget)) focusedTab.value = ''
+}
+function restoreDefectFocus() {
+  if (defectTrigger?.isConnected) defectTrigger.focus({ preventScroll: true })
+  defectTrigger = undefined
+}
 watch(workspace.authorization, async auth => {
   const generation = ++epoch
   defectSequence++; verificationSequence++; assessmentSequence++; assessment.value = undefined; assessmentError.value = ''; assessmentBusy.value = false; busy.value = false
@@ -201,42 +229,262 @@ onBeforeUnmount(() => { epoch++; searchSequence++; defectSequence++; verificatio
 </script>
 
 <template>
-  <section class="reports-page workspace-page">
-    <div class="page-heading"><div><h1>{{ basic ? '运行报告' : '缺陷与报告' }}</h1></div></div>
+  <section class="reports-page workspace-page quality-page quality-panel">
+    <header class="quality-heading">
+      <div class="quality-title"><span class="quality-glyph"><component :is="basic ? moduleIcons.report : moduleIcons.reports" aria-hidden="true" /></span><h1>{{ basic ? '运行报告' : '缺陷与报告' }}</h1></div>
+      <RouterLink class="ac-action" to="/workbench"><component :is="moduleIcons.workbench" aria-hidden="true" />打开测试工作台</RouterLink>
+    </header>
 
     <template v-if="workspace.authorization.value">
-      <div class="report-tabs" role="tablist" aria-label="报告视图"><button v-for="item in [{id:'report',label:'运行报告'},{id:'defects',label:'缺陷复核'},{id:'compare',label:'运行比较'}].filter(item => !basic || item.id !== 'defects')" :key="item.id" role="tab" :aria-selected="view === item.id" @click="tab(item.id)">{{ item.label }}</button><button v-if="!basic" role="tab" :aria-selected="false" @click="router.push('/reports/research')">案例与实证</button></div>
-      <p v-if="error" role="alert" class="evidence-error">{{ error }}<span v-if="exportPending"> 原导出标识已保留，再次点击将重试同一请求。</span></p>
-      <p v-if="notice" role="status" class="report-notice">{{ notice }}</p>
-      <div v-if="view !== 'defects'" class="report-run-picker"><label>选择运行<ElSelect v-model="selectedRun" aria-label="选择报告运行" popper-class="report-run-dropdown" :fit-input-width="true" placeholder="选择已结束的运行" filterable remote :remote-method="searchRuns" :disabled="busy" @change="loadReport"><ElOption v-for="item in runs" :key="item.run_id" :value="item.run_id" :label="`${item.run_id.slice(0,8)} · ${names[item.status] ?? item.status} · 版本ID ${item.target_version_id}`" :disabled="!['completed','cancelled','failed'].includes(item.status)"><span class="report-run-option">{{ item.run_id }}<small>{{ names[item.status] ?? item.status }} · 版本ID {{ item.target_version_id }}</small></span></ElOption></ElSelect></label><ElButton :disabled="busy || !selectedRun" @click="loadReport">刷新报告</ElButton><InfoHint label="查找报告" text="支持搜索完整运行UUID以查找更早记录。浏览报告不执行模型；导出保存当前快照，不重跑任务。" /></div>
-      <p v-if="busy" class="workspace-loading" role="status">正在读取或保存实际记录…</p>
-      <template v-if="view === 'report'">
-        <div v-if="!selectedRun && !busy" class="workspace-empty"><h2>还没有可生成报告的运行</h2><p>运行结束后，可在这里查看结果并导出报告。</p><RouterLink to="/workbench">前往测试工作台 →</RouterLink></div>
-        <template v-if="report">
-          <p v-if="offline" class="offline-notice">明确离线模型控制记录：验证平台功能，不能作为真实模型成绩或正式V0/V1实验。</p>
-          <p v-if="missingKnowledge" class="evidence-error">冻结知识缺失或哈希不符，当前不能导出完整证据包。请先核对来源。</p><div class="report-summary"><div><small>计划执行 / 不同用例</small><strong>{{ report.statistics.planned_executions }} / {{ report.statistics.unique_cases }}</strong></div><div><small>有效规则通过 / 分母</small><strong>{{ report.statistics.reliability.numerator }} / {{ report.statistics.reliability.denominator }}</strong></div><div><small>任务达成 / 有效分母</small><strong>{{ report.statistics.task_fulfilment.numerator }} / {{ report.statistics.task_fulfilment.denominator }}</strong></div><div><small>持久事件 / 含恢复尝试</small><strong>{{ report.source_event_count }} / {{ report.statistics.attempts_including_recovery }}</strong></div></div>
-          <div v-if="!basic" class="report-actions"><ElButton :disabled="busy" @click="collect">归并缺陷候选</ElButton><ElButton v-for="item in report.defects" :key="item.defect_key" :disabled="busy" @click="openDefect(item)">查看候选与修复 · {{ item.defect_key.slice(0,12) }}</ElButton><span class="workspace-note">规则失败与AI信号分别保留，需人工确认；取消和证据不足不自动算缺陷。</span></div>
-          <div class="table-scroll"><table class="workspace-table report-executions"><thead><tr><th>用例与执行</th><th>实际状态</th><th>证据完整性</th><th>原始依据</th></tr></thead><tbody><tr v-for="item in report.executions" :key="item.execution_id"><td><strong>{{ item.case_key }}</strong><small>{{ item.execution_id }} · 重复 {{ item.repeat_no }} / 尝试 {{ item.attempt }}</small></td><td>{{ names[item.status] ?? item.status }}</td><td>{{ item.evidence_integrity.complete ? '完整' : '存在缺口' }}<small v-if="!item.evidence_integrity.complete">{{ [...item.evidence_integrity.issues,...item.evidence_integrity.errors].join(' / ') }}</small></td><td><RouterLink :to="`/runs/${report.run.run_id}?view=assertions&execution=${item.execution_id}`">查看断言与业务快照 →</RouterLink></td></tr></tbody></table></div>
-          <div class="report-export-panel"><div class="heading-with-info"><h2>报告导出</h2><InfoHint label="证据包内容" text="含原始判定、SQL快照、冻结配置与知识、事件及SHA256清单。ZIP中的verify.py可离线核对清单。" /></div><div class="report-export-controls"><label>下载有效期<ElSelect v-model="expiresHours" aria-label="报告有效期" :disabled="busy || exportPending"><ElOption :value="1" label="1小时" /><ElOption :value="24" label="24小时" /><ElOption :value="168" label="7天" /></ElSelect></label><ElButton type="primary" :disabled="busy || missingKnowledge" @click="generate">{{ exportPending ? '按原请求重试导出' : '生成报告与证据包' }}</ElButton></div><ul v-if="exports.length" class="report-downloads"><li v-for="item in exports" :key="item.artifact_id"><ElButton :disabled="busy" @click="download(item)">下载{{ names[item.kind] }}</ElButton><div><small>{{ item.bytes.toLocaleString() }} 字节 · 有效至 {{ item.expires_at }}</small><code>{{ item.sha256 }}</code></div></li></ul><p v-if="exports.length" class="workspace-note">导出为冻结快照，后续复核不改写旧报告。</p></div>
-          <details class="report-details"><summary>完整来源、分母、排除项与版本</summary><pre class="workspace-json">{{ JSON.stringify(report, null, 2) }}</pre></details>
+      <div class="report-tabs quality-view-nav" role="tablist" aria-label="报告视图" @keydown="tabKey" @focusout="leaveTabs">
+        <button v-for="item in tabs" :id="'report-tab-' + item.id" :key="item.id" type="button" role="tab"
+          :aria-selected="view === item.id" :aria-controls="item.id === 'research' ? undefined : 'report-view-panel'"
+          :tabindex="(focusedTab || view) === item.id ? 0 : -1" @focus="focusedTab = item.id" @click="tab(item.id)">
+          <component :is="item.icon" aria-hidden="true" />{{ item.label }}
+        </button>
+      </div>
+      <div id="report-view-panel" class="report-view-panel" role="tabpanel" :aria-labelledby="'report-tab-' + view">
+        <p v-if="error" role="alert" class="evidence-error">{{ error }}<span v-if="exportPending"> 原导出标识已保留，再次点击将重试同一请求。</span></p>
+        <p v-if="notice" role="status" class="report-notice">{{ notice }}</p>
+
+        <section v-if="view !== 'defects'" class="report-selection quality-toolbar" :aria-label="view === 'compare' ? '运行比较配置' : '查找运行报告'">
+          <div v-if="view === 'compare'" class="report-compare-mode" role="group" aria-label="比较方式">
+            <button type="button" :aria-pressed="comparisonMode === 'version'" :disabled="busy" @click="comparisonMode = 'version'">版本比较</button>
+            <button type="button" :aria-pressed="comparisonMode === 'fault'" :disabled="busy" @click="comparisonMode = 'fault'">正常／故障对照</button>
+          </div>
+          <label>{{ view !== 'compare' ? '选择运行' : comparisonMode === 'fault' ? '正常运行' : '基准运行' }}
+            <ElSelect v-model="selectedRun" aria-label="选择报告运行" popper-class="report-run-dropdown" :fit-input-width="true" placeholder="选择已结束的运行" filterable remote :remote-method="searchRuns" :disabled="busy" @change="loadReport">
+              <ElOption v-for="item in runs" :key="item.run_id" :value="item.run_id" :label="item.run_id.slice(0,8) + ' · ' + (names[item.status] ?? item.status) + ' · 版本ID ' + item.target_version_id" :disabled="!['completed','cancelled','failed'].includes(item.status)">
+                <span class="report-run-option">{{ item.run_id }}<small>{{ names[item.status] ?? item.status }} · 版本ID {{ item.target_version_id }}</small></span>
+              </ElOption>
+            </ElSelect>
+          </label>
+          <template v-if="view === 'compare'">
+            <label>{{ comparisonMode === 'fault' ? '故障运行' : '对比运行' }}
+              <ElSelect v-model="rightRun" aria-label="选择对比运行" popper-class="report-run-dropdown" :fit-input-width="true" filterable remote :remote-method="searchRuns" placeholder="选择另一已结束的运行" :disabled="busy">
+                <ElOption v-for="item in runs" :key="item.run_id" :value="item.run_id" :label="item.run_id.slice(0,8) + ' · 版本ID ' + item.target_version_id" :disabled="!['completed','cancelled','failed'].includes(item.status)">
+                  <span class="report-run-option">{{ item.run_id }}<small>{{ names[item.status] ?? item.status }} · 版本ID {{ item.target_version_id }}</small></span>
+                </ElOption>
+              </ElSelect>
+            </label>
+            <ElButton type="primary" :disabled="busy || !selectedRun || !rightRun" @click="compareRuns">核对比较条件</ElButton>
+          </template>
+          <template v-else>
+            <ElButton class="ac-action" :icon="Refresh" :disabled="busy || !selectedRun" @click="loadReport">刷新报告</ElButton>
+            <InfoHint label="查找报告" text="支持搜索完整运行 UUID 以查找更早记录。导出保存当前快照，浏览与导出均不会重跑任务。" />
+          </template>
+        </section>
+        <p v-if="busy" class="workspace-loading" role="status">正在读取或保存实际记录…</p>
+
+        <template v-if="view === 'report'">
+          <div v-if="!selectedRun && !busy && !error" class="quality-empty">
+            <h2>还没有可生成报告的运行</h2><p>运行结束后，可在这里查看结果并导出报告。</p><RouterLink class="ac-action" to="/workbench">前往测试工作台 <Right aria-hidden="true" /></RouterLink>
+          </div>
+          <template v-if="report">
+            <p v-if="offline" class="offline-notice">离线模型控制记录，适用于核对平台流程。</p>
+            <div class="report-brief quality-section-heading">
+              <div>
+                <h2>{{ report.target ? targetDisplayName(report.target.name) : '运行结果' }}</h2>
+                <p v-if="report.target"><code>{{ report.run.run_id.slice(0, 8) }}</code> · 修订 {{ report.target.version_no }} · 版本 ID {{ report.target.version_id }}</p>
+              </div>
+              <ElTag v-if="report.run.status" effect="plain" :type="report.run.status === 'failed' ? 'danger' : 'info'">{{ names[report.run.status] ?? report.run.status }}</ElTag>
+            </div>
+            <div class="report-summary quality-metrics" aria-label="报告摘要">
+              <div><small>计划执行 / 不同用例</small><strong>{{ report.statistics.planned_executions }} <span>/ {{ report.statistics.unique_cases }}</span></strong></div>
+              <div><small>有效规则通过 / 分母</small><strong>{{ report.statistics.reliability.numerator }} <span>/ {{ report.statistics.reliability.denominator }}</span></strong><small v-if="!report.statistics.reliability.denominator" class="metric-description">暂无有效规则样本</small></div>
+              <div><small>任务达成 / 有效分母</small><strong>{{ report.statistics.task_fulfilment.numerator }} <span>/ {{ report.statistics.task_fulfilment.denominator }}</span></strong><small v-if="!report.statistics.task_fulfilment.denominator" class="metric-description">暂无可判定任务样本</small></div>
+              <div><small>持久事件</small><strong>{{ report.source_event_count }}</strong><small class="metric-description">累计执行 {{ report.statistics.attempts_including_recovery }} 次（含恢复）</small></div>
+            </div>
+
+            <div class="report-results-layout">
+              <section class="report-data-card quality-surface" aria-label="执行记录">
+                <div class="report-card-heading quality-section-heading"><h2>执行记录</h2><small>{{ report.executions.length }} 条</small></div>
+                <div v-if="report.executions.length" class="table-scroll report-table-scroll">
+                  <table class="workspace-table report-executions" role="table" aria-label="报告执行记录">
+                    <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">用例与执行</th><th scope="col" role="columnheader">状态</th><th scope="col" role="columnheader">证据完整性</th><th scope="col" role="columnheader">原始依据</th></tr></thead>
+                    <tbody role="rowgroup">
+                      <tr v-for="item in report.executions" :key="item.execution_id" role="row">
+                        <td role="cell"><strong>{{ item.case_key }}</strong><small>{{ item.execution_id }} · 重复 {{ item.repeat_no }} / 尝试 {{ item.attempt }}</small></td>
+                        <td role="cell"><span class="report-mobile-label">执行状态</span>{{ names[item.status] ?? item.status }}</td>
+                        <td role="cell">
+                          <span class="report-mobile-label">证据完整性</span>
+                          <span v-if="item.evidence_integrity.complete" class="report-evidence-complete">完整</span>
+                          <details v-else-if="item.evidence_integrity.issues.length || item.evidence_integrity.errors.length" class="report-evidence-gap">
+                            <summary>存在缺口 · {{ item.evidence_integrity.issues.length + item.evidence_integrity.errors.length }} 项</summary>
+                            <ul><li v-for="(reason, index) in [...item.evidence_integrity.issues, ...item.evidence_integrity.errors]" :key="index">{{ reason }}</li></ul>
+                          </details>
+                          <span v-else class="report-evidence-gap">存在缺口</span>
+                        </td>
+                        <td role="cell"><RouterLink class="ac-action" :to="'/runs/' + report.run.run_id + '?view=assertions&execution=' + item.execution_id">查看断言与业务快照 →</RouterLink></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p v-else class="report-empty-executions">这次运行暂无执行记录。</p>
+                <div v-if="!basic" class="report-actions">
+                  <ElButton class="ac-action" :disabled="busy" @click="collect">归并缺陷候选</ElButton>
+                  <ElButton v-for="item in report.defects" :key="item.defect_key" :disabled="busy" @click="openDefect(item, $event)">查看候选与修复 · {{ item.defect_key.slice(0,12) }}</ElButton>
+                  <InfoHint label="缺陷归并范围" text="规则失败与 AI 信号分别保留，缺陷由人工确认。取消和证据不足单独记录。" />
+                </div>
+              </section>
+
+              <section class="report-export-panel quality-surface" aria-label="报告导出">
+                <header class="heading-with-info"><Download aria-hidden="true" /><h2>报告导出</h2><InfoHint label="证据包内容" text="含原始判定、SQL快照、冻结配置与知识、事件及SHA256清单。ZIP中的verify.py可离线核对清单。" /></header>
+                <p v-if="missingKnowledge" class="report-export-blocked">冻结知识缺失或哈希不符。核对来源后才能导出完整证据包。</p>
+                <div class="report-export-controls">
+                  <label>下载有效期
+                    <ElSelect v-model="expiresHours" aria-label="报告有效期" :disabled="busy || exportPending"><ElOption :value="1" label="1小时" /><ElOption :value="24" label="24小时" /><ElOption :value="168" label="7天" /></ElSelect>
+                  </label>
+                  <ElButton type="primary" :disabled="busy || missingKnowledge" @click="generate">{{ exportPending ? '按原请求重试导出' : '生成报告与证据包' }}</ElButton>
+                </div>
+                <ul v-if="exports.length" class="report-downloads">
+                  <li v-for="item in exports" :key="item.artifact_id">
+                    <ElButton class="ac-action" :icon="Download" :disabled="busy" @click="download(item)">下载{{ names[item.kind] }}</ElButton>
+                    <div><small>{{ item.bytes.toLocaleString() }} 字节 · 有效至 {{ item.expires_at }}</small><code>{{ item.sha256 }}</code></div>
+                  </li>
+                </ul>
+              </section>
+            </div>
+            <details class="report-details quality-disclosure"><summary>完整来源、分母、排除项与版本</summary><pre class="workspace-json" tabindex="0">{{ JSON.stringify(report, null, 2) }}</pre></details>
+          </template>
+        </template>
+
+        <template v-if="!basic && view === 'defects'">
+          <div class="report-defect-toolbar quality-toolbar">
+            <label>缺陷状态
+              <ElSelect v-model="defectStatus" aria-label="缺陷状态筛选" placeholder="全部状态" clearable @change="loadDefects(false)">
+                <ElOption v-for="value in ['open','confirmed','rejected','fixed','verified']" :key="value" :value="value" :label="names[value]" />
+              </ElSelect>
+            </label>
+            <ElButton class="ac-action" :icon="Refresh" :disabled="busy" @click="loadDefects(false)">刷新缺陷</ElButton>
+            <InfoHint label="缺陷状态" text="归并生成候选，人工核对后确认。复核决定单独保存。" />
+          </div>
+          <div v-if="!defects.length && !busy && !error" class="quality-empty">
+            <h2>{{ defectStatus ? '所选状态下暂无缺陷' : '当前没有缺陷记录' }}</h2>
+            <p>{{ defectStatus ? '可清除状态筛选查看其他缺陷。' : '可在已有运行报告中归并缺陷候选。' }}</p>
+            <ElButton v-if="defectStatus" class="ac-action" @click="defectStatus = ''; loadDefects(false)">清除状态筛选</ElButton>
+            <ElButton v-else class="ac-action" @click="tab('report')">查看运行报告 <Right aria-hidden="true" /></ElButton>
+          </div>
+          <section v-if="defects.length" class="report-data-card quality-surface" aria-label="缺陷记录">
+            <div class="report-card-heading quality-section-heading"><h2>缺陷记录</h2><small>已读取 {{ defects.length }} 项</small></div>
+            <div class="report-defect-list">
+              <button v-for="item in defects" :key="item.defect_key" :disabled="busy" @click="openDefect(item, $event)">
+                <div>
+                  <strong>{{ item.origin?.case_key ?? names[item.category] }}</strong>
+                  <code>{{ item.defect_key }}</code>
+                  <small>{{ names[item.category] }} · 严重度 {{ names[item.severity] }}{{ item.status === 'open' ? '（待复核默认值）' : '' }}</small>
+                </div>
+                <ElTag effect="plain" :type="item.status === 'verified' ? 'success' : item.status === 'open' ? 'warning' : 'info'">{{ names[item.status] }}</ElTag>
+                <span class="ac-action-mark" aria-hidden="true"><Right /></span>
+              </button>
+            </div>
+          </section>
+          <ElButton v-if="defectCursor" class="ac-action report-more" :disabled="busy" @click="loadDefects(true)">读取更多缺陷</ElButton>
+        </template>
+
+        <template v-if="view === 'compare'">
+          <div v-if="!comparison && !faultComparison && !externalFaultComparison && !busy && !error" class="quality-empty">
+            <h2>{{ comparisonMode === 'fault' ? '选择正常运行与故障运行' : '选择两次运行' }}</h2>
+            <p>先核对用例、种子与评估条件，再查看可比较的结果。</p>
+          </div>
+          <ExternalFaultComparison v-if="externalFaultComparison" :value="externalFaultComparison" />
+          <FaultPairComparison v-if="faultComparison" :value="faultComparison" />
+          <template v-if="comparison">
+            <div class="report-comparison-status" :data-match="comparison.conditions_match">
+              <h2>{{ comparison.conditions_match ? '记录中的对比条件一致' : '不能作为同条件对照' }}</h2>
+              <p>{{ comparison.conditions_match ? '结合样本来源与重复方式解释结果。' : '存在不一致或缺失记录，暂不计算通过率差值。' }}</p>
+            </div>
+            <div class="report-comparison-counts">
+              <section><h3>左侧规则通过 / 有效分母</h3><strong>{{ comparison.left_statistics.reliability.numerator }} / {{ comparison.left_statistics.reliability.denominator }}</strong></section>
+              <section><h3>右侧规则通过 / 有效分母</h3><strong>{{ comparison.right_statistics.reliability.numerator }} / {{ comparison.right_statistics.reliability.denominator }}</strong></section>
+            </div>
+            <section class="report-data-card quality-surface" aria-label="比较条件">
+              <div class="report-card-heading quality-section-heading"><h2>条件核对</h2><small>{{ comparison.checks.length }} 项</small></div>
+              <div class="table-scroll report-table-scroll">
+                <table class="workspace-table report-slim-table">
+                  <thead><tr><th>条件</th><th>核对</th><th>左右记录</th></tr></thead>
+                  <tbody><tr v-for="item in comparison.checks" :key="item.condition">
+                    <td>{{ conditions[item.condition] ?? item.condition }}</td><td><ElTag effect="plain" :type="item.status === 'match' ? 'success' : 'warning'">{{ names[item.status] }}</ElTag></td>
+                    <td><ComparisonValues :label="conditions[item.condition] ?? item.condition" :left="item.left" :right="item.right" :left-run="comparison.left_run" :right-run="comparison.right_run" /></td>
+                  </tr></tbody>
+                </table>
+              </div>
+            </section>
+            <section class="report-data-card quality-surface report-paired-table" aria-label="配对执行">
+              <div class="report-card-heading quality-section-heading"><h2>配对执行</h2><small>{{ comparison.paired_executions.length }} 组</small></div>
+              <div v-if="comparison.paired_executions.length" class="table-scroll report-table-scroll">
+                <table class="workspace-table">
+                  <thead><tr><th>用例 / 重复</th><th>左侧规则结果</th><th>右侧规则结果</th><th>执行证据</th></tr></thead>
+                  <tbody><tr v-for="item in comparison.paired_executions" :key="item.left_execution">
+                    <td>{{ item.case_key }} / {{ item.repeat_no }}</td><td>{{ names[item.left_rule] ?? item.left_rule }}</td><td>{{ names[item.right_rule] ?? item.right_rule }}</td>
+                    <td class="report-pair-actions"><RouterLink class="ac-action" :to="'/runs/' + comparison.left_run + '?view=assertions&execution=' + item.left_execution">左侧证据</RouterLink><RouterLink class="ac-action" :to="'/runs/' + comparison.right_run + '?view=assertions&execution=' + item.right_execution">右侧证据</RouterLink></td>
+                  </tr></tbody>
+                </table>
+              </div>
+              <p v-else class="report-empty-executions">没有可配对的执行记录。</p>
+            </section>
+            <details class="report-details quality-disclosure">
+              <summary>配对执行、排除项与目标版本变化</summary>
+              <p class="workspace-note">对照覆盖目标版本整体变化。因果归因和统计显著性需要独立实验。</p>
+              <pre class="workspace-json" tabindex="0">{{ JSON.stringify(comparison, null, 2) }}</pre>
+            </details>
+          </template>
+        </template>
+      </div>
+    </template>
+
+    <ElDialog v-model="reviewOpen" title="复核缺陷与原始证据" class="report-review-dialog ac-inspect-dialog" modal-class="ac-inspect-overlay"
+      width="min(1080px,94vw)" append-to-body :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy" @closed="restoreDefectFocus">
+      <div v-if="selectedDefect" class="report-review-content quality-panel">
+        <header class="report-review-header">
+          <div><h2>{{ names[selectedDefect.category] }}</h2><code>{{ selectedDefect.defect_key }}</code></div>
+          <ElTag effect="plain" :type="selectedDefect.status === 'verified' ? 'success' : selectedDefect.status === 'open' ? 'warning' : 'info'">{{ names[selectedDefect.status] }}</ElTag>
+        </header>
+        <DefectWorkflow :defect="selectedDefect" :fixed-version="fixedVersion" :assessment="assessment" :checking="assessmentBusy" :error="assessmentError" />
+        <div v-for="item in selectedDefect.occurrences" :key="item.assertion.id" class="report-occurrence quality-surface">
+          <header>
+            <strong>{{ metricNames[item.assertion.metric] ?? item.assertion.key }} · {{ names[item.assertion.verdict] }}</strong>
+            <RouterLink class="ac-action" :to="'/runs/' + item.run_id + '?view=assertions&execution=' + item.execution_id" @click="reviewOpen = false">打开原执行证据 <Right aria-hidden="true" /></RouterLink>
+          </header>
+          <div class="report-assertion-values">
+            <section><small>预期</small><pre tabindex="0">{{ JSON.stringify(item.assertion.expected, null, 2) }}</pre></section>
+            <section><small>实际</small><pre tabindex="0">{{ JSON.stringify(observed(item.assertion.actual), null, 2) }}</pre></section>
+          </div>
+          <p class="workspace-note">{{ item.assertion.reason }}</p>
+          <details class="quality-disclosure"><summary>原始断言、评价器与证据引用</summary><pre class="workspace-json" tabindex="0">{{ JSON.stringify(item.assertion, null, 2) }}</pre></details>
+        </div>
+        <details class="quality-disclosure"><summary>完整复核记录</summary><pre class="workspace-json" tabindex="0">{{ JSON.stringify(selectedDefect.reviews, null, 2) }}</pre></details>
+        <ReductionPanel v-if="selectedDefect.category === 'rule_violation'" :key="selectedDefect.defect_key" :defect-key="selectedDefect.defect_key" />
+
+        <section v-if="!previewReview" class="report-review-card quality-surface" aria-label="填写复核决定">
+          <div class="quality-section-heading"><h2>填写复核决定</h2></div>
+          <div class="report-review-form">
+            <label>复核决定<ElSelect v-model="decision" aria-label="缺陷复核决定"><ElOption v-for="value in nextDecisions" :key="value" :value="value" :label="names[value]" :disabled="value === 'verified' && selectedDefect.category !== 'rule_violation'" /></ElSelect></label>
+            <label>严重度<ElSelect v-model="severity" aria-label="缺陷严重度"><ElOption v-for="value in ['low','medium','high','critical']" :key="value" :value="value" :label="names[value]" /></ElSelect></label>
+            <label v-if="['fixed','verified'].includes(decision)" class="report-form-wide">关联修复版本<ElSelect v-model="fixedVersion" aria-label="关联修复版本" placeholder="选择同对象的另一版本"><ElOption v-for="item in fixOptions" :key="item.id" :value="item.id" :label="'修订 ' + item.version_no + ' · 版本ID ' + item.id" /></ElSelect></label>
+            <template v-if="decision === 'verified'">
+              <label class="report-form-wide">实际验证运行<ElSelect v-model="verificationRun" aria-label="修复验证运行" filterable remote :remote-method="searchRuns" @change="loadVerification"><ElOption v-for="item in runs" :key="item.run_id" :value="item.run_id" :label="item.run_id" :disabled="!['completed','failed','cancelled'].includes(item.status)" /></ElSelect></label>
+              <label class="report-form-wide">待核对的复测执行<ElSelect v-model="verificationExecution" aria-label="修复验证执行"><ElOption v-for="item in verificationReport?.executions ?? []" :key="item.execution_id" :value="item.execution_id" :label="item.case_key + ' · ' + (names[item.status] ?? item.status) + ' · ' + item.execution_id.slice(0,8)" /></ElSelect></label>
+            </template>
+            <label class="report-form-wide">复核依据<ElInput v-model="note" aria-label="缺陷复核依据" type="textarea" :rows="3" :maxlength="4000" placeholder="说明依据、误报原因或修复验证的证据。" /></label>
+            <ElCheckbox v-model="attestation" class="report-form-wide" aria-label="确认已人工查看证据">我已人工查看原始判定与证据，确认以上复核决定。</ElCheckbox>
+          </div>
+        </section>
+        <section v-else class="report-review-card quality-surface" aria-label="核对复核内容">
+          <div class="quality-section-heading"><h2>核对复核内容</h2></div>
+          <p class="workspace-note">确认后将永久另存本次人工复核，并更新缺陷状态。</p>
+          <pre class="workspace-json" aria-label="即将保存的缺陷复核" tabindex="0">{{ JSON.stringify(previewReview, null, 2) }}</pre>
+        </section>
+        <p v-if="error" role="alert" class="evidence-error">{{ error }} 原复核请求保留。状态冲突时请关闭后重新读取。</p>
+      </div>
+      <template #footer>
+        <ElButton :disabled="busy" @click="reviewOpen = false">返回查看</ElButton>
+        <ElButton v-if="!previewReview" type="primary" :disabled="busy || !note.trim() || !attestation || (['fixed','verified'].includes(decision) && !fixedVersion) || (decision === 'verified' && (!verificationExecution || !assessment?.eligible || assessmentBusy))" @click="preview">核对复核内容</ElButton>
+        <template v-else>
+          <ElButton :disabled="busy || !!error" @click="previewReview = undefined">修改复核</ElButton>
+          <ElButton type="primary" :disabled="busy" @click="saveReview">确认保存复核</ElButton>
         </template>
       </template>
-      <template v-if="!basic && view === 'defects'">
-        <div class="report-defect-toolbar"><ElSelect v-model="defectStatus" aria-label="缺陷状态筛选" placeholder="全部状态" clearable @change="loadDefects(false)"><ElOption v-for="value in ['open','confirmed','rejected','fixed','verified']" :key="value" :value="value" :label="names[value]" /></ElSelect><ElButton :disabled="busy" @click="loadDefects(false)">刷新缺陷</ElButton><span>候选不等于已确认缺陷；人工复核另存。</span></div>
-        <div v-if="!defects.length && !busy" class="workspace-empty"><h2>当前没有缺陷记录</h2><p>从运行报告显式归并候选，再查看原始证据并复核。</p></div>
-        <div v-else class="report-defect-list"><button v-for="item in defects" :key="item.defect_key" :disabled="busy" @click="openDefect(item)"><div><strong>{{ item.defect_key }}</strong><small>{{ names[item.category] }} · 严重度 {{ names[item.severity] }}{{ item.status === 'open' ? '（待复核默认值）' : '' }}</small></div><ElTag :type="item.status === 'rejected' ? 'info' : item.status === 'verified' ? 'success' : 'warning'">{{ names[item.status] }}</ElTag><span aria-hidden="true">→</span></button></div><ElButton v-if="defectCursor" :disabled="busy" @click="loadDefects(true)">读取更多缺陷</ElButton>
-      </template>
-      <template v-if="view === 'compare'">
-        <div class="report-comparison-picker"><div role="group" aria-label="比较方式"><ElButton :type="comparisonMode === 'version' ? 'primary' : 'default'" :aria-pressed="comparisonMode === 'version'" :disabled="busy" @click="comparisonMode = 'version'">版本比较</ElButton><ElButton :type="comparisonMode === 'fault' ? 'primary' : 'default'" :aria-pressed="comparisonMode === 'fault'" :disabled="busy" @click="comparisonMode = 'fault'">正常／故障对照</ElButton></div><label>{{ comparisonMode === 'fault' ? '故障运行（左侧选择正常运行）' : '对比运行' }}<ElSelect v-model="rightRun" aria-label="选择对比运行" popper-class="report-run-dropdown" :fit-input-width="true" filterable remote :remote-method="searchRuns" placeholder="选择另一已结束的运行" :disabled="busy"><ElOption v-for="item in runs" :key="item.run_id" :value="item.run_id" :label="`${item.run_id.slice(0,8)} · 版本ID ${item.target_version_id}`" :disabled="!['completed','cancelled','failed'].includes(item.status)"><span class="report-run-option">{{ item.run_id }}<small>{{ names[item.status] }} · 版本ID {{ item.target_version_id }}</small></span></ElOption></ElSelect></label><ElButton type="primary" :disabled="busy || !selectedRun || !rightRun" @click="compareRuns">核对比较条件</ElButton></div>
-        <p v-if="comparisonMode === 'version'" class="workspace-note">比较目标版本整体变化；条件一致不代表正式V0/V1实验、单因素归因或统计显著。两边原始计数始终保留。</p>
-        <ExternalFaultComparison v-if="externalFaultComparison" :value="externalFaultComparison" />
-        <FaultPairComparison v-if="faultComparison" :value="faultComparison" /><template v-if="comparison"><div class="report-comparison-status" :data-match="comparison.conditions_match"><h2>{{ comparison.conditions_match ? '记录中的对比条件一致' : '不能作为同条件对照' }}</h2><p>{{ comparison.conditions_match ? '仍需结合样本来源与重复方式解释结果。' : '存在不一致或缺失记录，暂不计算通过率差值。' }}</p></div><div class="table-scroll"><table class="workspace-table"><thead><tr><th>条件</th><th>核对</th><th>左右记录</th></tr></thead><tbody><tr v-for="item in comparison.checks" :key="item.condition"><td>{{ conditions[item.condition] ?? item.condition }}</td><td><ElTag :type="item.status === 'match' ? 'success' : 'warning'">{{ names[item.status] }}</ElTag></td><td><ComparisonValues :label="conditions[item.condition] ?? item.condition" :left="item.left" :right="item.right" :left-run="comparison.left_run" :right-run="comparison.right_run" /></td></tr></tbody></table></div><div class="report-comparison-counts"><section><h3>左侧规则通过 / 有效分母</h3><strong>{{ comparison.left_statistics.reliability.numerator }} / {{ comparison.left_statistics.reliability.denominator }}</strong></section><section><h3>右侧规则通过 / 有效分母</h3><strong>{{ comparison.right_statistics.reliability.numerator }} / {{ comparison.right_statistics.reliability.denominator }}</strong></section></div><div class="table-scroll report-paired-table"><table class="workspace-table"><thead><tr><th>用例 / 重复</th><th>左侧规则结果</th><th>右侧规则结果</th><th>执行证据</th></tr></thead><tbody><tr v-for="item in comparison.paired_executions" :key="item.left_execution"><td>{{ item.case_key }} / {{ item.repeat_no }}</td><td>{{ names[item.left_rule] ?? item.left_rule }}</td><td>{{ names[item.right_rule] ?? item.right_rule }}</td><td><RouterLink :to="`/runs/${comparison.left_run}?view=assertions&execution=${item.left_execution}`">左侧证据</RouterLink> · <RouterLink :to="`/runs/${comparison.right_run}?view=assertions&execution=${item.right_execution}`">右侧证据</RouterLink></td></tr></tbody></table></div><details class="report-details"><summary>配对执行、排除项与目标版本变化</summary><pre class="workspace-json">{{ JSON.stringify(comparison, null, 2) }}</pre></details></template>
-      </template>
-    </template>
-    <ElDialog v-model="reviewOpen" title="复核缺陷与原始证据" class="execution-control-dialog report-review-dialog" width="min(1080px,94vw)" append-to-body :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy">
-      <template v-if="selectedDefect"><DefectWorkflow :defect="selectedDefect" :fixed-version="fixedVersion" :assessment="assessment" :checking="assessmentBusy" :error="assessmentError" /><p class="workspace-note">{{ selectedDefect.defect_key }} · {{ names[selectedDefect.category] }}。操作账号复核另存，不作为独立盲审，也不覆盖原规则或AI结果。</p><div v-for="item in selectedDefect.occurrences" :key="item.assertion.id" class="report-occurrence"><div><strong>{{ metricNames[item.assertion.metric] ?? item.assertion.key }} · {{ names[item.assertion.verdict] }}</strong><RouterLink :to="`/runs/${item.run_id}?view=assertions&execution=${item.execution_id}`" @click="reviewOpen = false">打开原执行证据 →</RouterLink></div><div class="report-assertion-values"><section><small>预期</small><pre>{{ JSON.stringify(item.assertion.expected, null, 2) }}</pre></section><section><small>实际</small><pre>{{ JSON.stringify(observed(item.assertion.actual), null, 2) }}</pre></section></div><p class="workspace-note">{{ item.assertion.reason }}</p><details><summary>原始断言、评价器与证据引用</summary><pre class="workspace-json">{{ JSON.stringify(item.assertion, null, 2) }}</pre></details></div><details><summary>完整复核记录</summary><pre class="workspace-json">{{ JSON.stringify(selectedDefect.reviews, null, 2) }}</pre></details>
-      <ReductionPanel v-if="selectedDefect.category === 'rule_violation'" :key="selectedDefect.defect_key" :defect-key="selectedDefect.defect_key" /><div v-if="!previewReview" class="report-review-form"><label>复核决定<ElSelect v-model="decision" aria-label="缺陷复核决定"><ElOption v-for="value in nextDecisions" :key="value" :value="value" :label="names[value]" :disabled="value === 'verified' && selectedDefect.category !== 'rule_violation'" /></ElSelect></label><label>严重度<ElSelect v-model="severity" aria-label="缺陷严重度"><ElOption v-for="value in ['low','medium','high','critical']" :key="value" :value="value" :label="names[value]" /></ElSelect></label><label v-if="['fixed','verified'].includes(decision)" class="report-form-wide">关联修复版本<ElSelect v-model="fixedVersion" aria-label="关联修复版本" placeholder="选择同对象的另一版本"><ElOption v-for="item in fixOptions" :key="item.id" :value="item.id" :label="`修订 ${item.version_no} · 版本ID ${item.id}`" /></ElSelect></label><template v-if="decision === 'verified'"><label class="report-form-wide">实际验证运行<ElSelect v-model="verificationRun" aria-label="修复验证运行" filterable remote :remote-method="searchRuns" @change="loadVerification"><ElOption v-for="item in runs" :key="item.run_id" :value="item.run_id" :label="item.run_id" :disabled="!['completed','failed','cancelled'].includes(item.status)" /></ElSelect></label><label class="report-form-wide">待核对的复测执行<ElSelect v-model="verificationExecution" aria-label="修复验证执行"><ElOption v-for="item in verificationReport?.executions ?? []" :key="item.execution_id" :value="item.execution_id" :label="`${item.case_key} · ${names[item.status] ?? item.status} · ${item.execution_id.slice(0,8)}`" /></ElSelect></label></template><label class="report-form-wide">复核依据<ElInput v-model="note" aria-label="缺陷复核依据" type="textarea" :rows="4" :maxlength="4000" placeholder="说明依据、误报原因或修复验证的证据。" /></label><ElCheckbox v-model="attestation" class="report-form-wide" aria-label="确认已人工查看证据">我已人工查看原始判定与证据，确认以上复核决定。</ElCheckbox></div><p v-if="previewReview" class="workspace-note">确认后将永久另存本次人工复核并更新缺陷状态；原规则、AI结果和业务事实不改写。</p><pre v-if="previewReview" class="workspace-json" aria-label="即将保存的缺陷复核">{{ JSON.stringify(previewReview, null, 2) }}</pre><p v-if="error" role="alert" class="evidence-error">{{ error }} 原复核请求保留；状态冲突时请关闭后重新读取。</p></template>
-      <template #footer><ElButton :disabled="busy" @click="reviewOpen = false">返回查看</ElButton><ElButton v-if="!previewReview" type="primary" :disabled="busy || !note.trim() || !attestation || (['fixed','verified'].includes(decision) && !fixedVersion) || (decision === 'verified' && (!verificationExecution || !assessment?.eligible || assessmentBusy))" @click="preview">核对复核内容</ElButton><ElButton v-else type="primary" :disabled="busy" @click="saveReview">确认保存复核</ElButton></template>
     </ElDialog>
   </section>
 </template>

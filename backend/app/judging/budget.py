@@ -11,9 +11,19 @@ from app.executors.budget import RESERVE, SETTLE, UNKNOWN
 
 AUTHORIZATION = "T12-20261028-judge-open"
 PROTOCOL_AUTHORIZATION = "T17B-20261030-judge-050"
+LOCAL_BATCH_CAP = 500_000
 
 
-def authorization(settings, schema_version=""):
+def local_batch_scope(settings):
+    if settings.app_env != "development" or settings.cloud_deployment_id:
+        return False
+    return all(
+        host in {"localhost", "127.0.0.1", "::1"}
+        for host in (settings.mysql_host, settings.redis_host)
+    )
+
+
+def authorization(settings, schema_version="", *, local_approval=False):
     """One policy for readiness and reservation; a dataset name is not an approval."""
     s = settings
     finite = (
@@ -23,30 +33,43 @@ def authorization(settings, schema_version=""):
     )
     cloud = s.judge_budget_unlimited and cloud_authorized(s, "judge")
     legacy = s.judge_budget_unlimited and s.judge_budget_authorization_id == AUTHORIZATION
+    local = local_approval and local_batch_scope(s) and (finite or legacy)
     if not s.judge_allow_paid_model_calls:
         raise AgentError("judge_not_authorized", "AI裁判尚未启用，请联系维护者。", 403)
-    if schema_version.startswith("T17B") and not (finite or cloud):
+    if (local_approval and not local) or (
+        schema_version.startswith("T17B") and not (finite or cloud or local)
+    ):
         raise AgentError(
-            "judge_task_authorization", "本批次的AI裁判授权未匹配，请联系维护者。", 403
+            "judge_task_authorization",
+            "当前授权未覆盖这个已封存批次。请让维护者核对批次编号及其评价额度。",
+            403,
         )
     if not (finite or cloud or legacy) or s.judge_model != "deepseek-flash":
         raise AgentError("judge_not_authorized", "AI裁判授权或模型配置未匹配。", 403)
-    return finite
+    return finite or local
 
 
 class JudgeBudget:
-    def __init__(self, redis, settings, batch, record, *, prefix="ac:t12:budget", limits=None):
+    def __init__(
+        self, redis, settings, batch, record, *, prefix="ac:t12:budget", limits=None, approval=None
+    ):
         self.redis, self.settings, self.record = redis, settings, record
         self.limits = limits or {}
-        self.key = (
-            root_key(settings, "judge")
-            or f"{prefix}:{settings.judge_budget_authorization_id}:judge"
-        )
+        self.approval = approval
+        if approval:
+            self.key = f"ac:t17b:local-approved:{batch}:judge"
+        else:
+            self.key = root_key(settings, "judge") or (
+                f"{prefix}:{settings.judge_budget_authorization_id}:judge"
+            )
         self.batch_key = self.key + ":batch:" + batch
         self.calls_key = self.batch_key + ":calls"
 
     def keys(self, ticket):
         return [self.key, self.batch_key, self.calls_key, ticket["key"]]
+
+    def amount(self):
+        return LOCAL_BATCH_CAP if self.approval else int(self.settings.judge_budget_usd * 1_000_000)
 
     def caps(self, finite):
         return (
@@ -60,7 +83,7 @@ class JudgeBudget:
         from app.core.cloud import require_capacity
         from app.core.cloud_init import verify_ledger
 
-        finite = authorization(self.settings)
+        finite = authorization(self.settings, local_approval=bool(self.approval))
         try:
             verify_ledger(self.redis, self.settings, "judge")
             root = self.redis.hgetall(self.key)
@@ -76,9 +99,11 @@ class JudgeBudget:
                 not cap
                 or (cap < 0) == finite
                 or b"protocol_overrun" in root
+                or self.approval
+                and (cap != LOCAL_BATCH_CAP or root.get(b"approval") != self.approval.encode())
                 or finite
                 and (
-                    used(root) >= min(cap, int(self.settings.judge_budget_usd * 1_000_000))
+                    used(root) >= min(cap, self.amount())
                     or int(root.get(b"calls_started", b"0")) >= 12
                 )
                 or used(batch) >= money
@@ -102,7 +127,9 @@ class JudgeBudget:
 
     def reserve(self, prompt_bytes, max_output):
         s = self.settings
-        finite = authorization(s)
+        finite = authorization(s, local_approval=bool(self.approval))
+        if self.approval:
+            self.check_ready()
         if prompt_bytes > 32_768 or not 1 <= max_output <= (1536 if finite else 2048):
             raise AgentError("judge_input_limit", "评价输入或输出超过受控大小。", 400)
         tokens = prompt_bytes * 2 + 8192
@@ -119,7 +146,7 @@ class JudgeBudget:
             *self.keys(ticket),
             ticket["upper_microusd"],
             tokens + max_output,
-            int(s.judge_budget_usd * 1_000_000) if finite else -1,
+            self.amount() if finite else -1,
             *self.caps(finite),
             *([12] if finite else []),
         )

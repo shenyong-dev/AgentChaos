@@ -71,6 +71,33 @@ def test_rag_is_preloaded_into_actual_copilot_loop_and_receipt(lab):
     assert all(s["content_hash"] == canonical_hash(s["content"]) for s in result["sources"])
 
 
+def test_external_agent_page_question_uses_its_guide_and_retrieval_context(lab):
+    queries = []
+
+    class PageRag(ControlledRag):
+        def retrieve(self, question, *args):
+            queries.append(question)
+            return super().retrieve(question, *args)
+
+    gateway = ReplyGateway()
+    service = CopilotService(
+        lab["engine"],
+        lab["redis"],
+        lab["settings"],
+        gateway_factory=lambda _: gateway,
+        rag_factory=PageRag,
+    )
+    created = create(lab, context("external-agents"), service=service)
+    result = ask(service, created, "这页怎么用？")
+    guide = next(item for item in result["sources"] if item["tool"] == "read_guide")
+    assert result["status"] == "completed"
+    assert gateway.payload["page"] == "external-agents"
+    assert gateway.payload["question"] == "这页怎么用？"
+    assert guide["content"]["page"]["title"] == "外部 Agent 接入"
+    assert "识别必填字段" in guide["content"]["page"]["inputs"]
+    assert queries == ["外部 Agent 接入、Dify 与通用 HTTP。 这页怎么用？"]
+
+
 def test_protected_page_never_constructs_rag_or_model(lab):
     def forbidden(*args):
         raise AssertionError("Protected page attempted a provider")

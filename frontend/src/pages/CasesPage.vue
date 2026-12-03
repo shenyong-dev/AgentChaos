@@ -5,6 +5,8 @@ import { useGuideSelection } from '../guidance'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { ElButton, ElInput, ElSelect, ElOption } from 'element-plus'
+import { Refresh, Right } from '@element-plus/icons-vue'
+import { moduleIcons } from '../icons'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/input/style/css'
 import { sessionFetch } from '../api/session'
@@ -28,6 +30,7 @@ function candidateValue(item?: CandidateItem): Partial<CandidateValue> {
   return item?.raw && typeof item.raw === 'object' && !Array.isArray(item.raw) ? item.raw as Partial<CandidateValue> : {}
 }
 const candidateData = computed(() => candidateValue(selectedItem.value))
+const candidateTurns = computed(() => Array.isArray(candidateData.value.turns) ? candidateData.value.turns : [])
 const labels: Record<string, string> = { valid: '待人工审核', semantic_error: '预期待修正', schema_error: '格式无效', duplicate: '重复候选', approve: '已通过', edit: '修改后通过', reject: '已拒绝' }
 const targetNames: Record<GenerationTarget, string> = { booking: '场地预约', refund: '模拟订单与退款' }
 const riskCatalog: Record<GenerationTarget, Record<string, string>> = {
@@ -149,44 +152,264 @@ onMounted(() => { void login() })
 </script>
 
 <template>
-  <div class="cases-page">
-    <div class="page-heading"><div><h1>AI生成与审核</h1></div></div>
+  <section class="cases-page quality-page">
+    <header class="quality-heading">
+      <div class="quality-title"><span class="quality-glyph"><component :is="moduleIcons.candidates" aria-hidden="true" /></span><h1>AI生成与审核</h1></div>
+      <RouterLink class="ac-action" to="/library"><component :is="moduleIcons.library" aria-hidden="true" />开发用例库</RouterLink>
+    </header>
 
     <p v-if="error" class="evidence-error" role="alert">{{ error }}</p>
+    <p v-if="busy && !generation" role="status" class="workspace-loading">正在读取或生成候选批次…</p>
     <template v-if="access">
-      <label class="generation-target">测试对象<ElSelect v-model="target" aria-label="生成测试对象" class="form-select" popper-class="form-select-dropdown" :disabled="busy || !!pendingGeneration" @change="selectTarget"><ElOption v-for="(name, key) in targetNames" :key="key" :label="name" :value="key" /></ElSelect></label>
-      <section class="case-generator-card" aria-label="生成候选配置">
-        <div><div class="heading-with-info"><h2>{{ !canOperate(access.role) ? '审核工作区' : '生成一批候选' }}</h2><InfoHint label="生成限制" text="每批最多3个风险、2次调用（含修复）、90秒。真实生成将调用模型并消耗生成器预算。" /></div></div>
-        <div v-if="canOperate(access.role)" class="generation-actions"><label v-for="(name, key) in riskNames" :key="key"><input v-model="profiles" type="checkbox" :value="key" :disabled="busy || !!pendingGeneration || (!profiles.includes(String(key)) && profiles.length >= 3)" />{{ name }}</label><ElButton type="primary" :loading="busy" :disabled="!access.generation_enabled || !profiles.length" @click="generate">真实生成候选</ElButton></div>
-        <small v-if="!access.generation_enabled">生成调用已关闭</small><small v-else-if="canOperate(access.role)">将调用模型并消耗生成器预算。</small>
+      <div class="case-controls quality-toolbar quality-panel">
+        <label class="generation-target">测试对象
+          <ElSelect v-model="target" aria-label="生成测试对象" class="form-select" popper-class="form-select-dropdown" :disabled="busy || !!pendingGeneration" @change="selectTarget">
+            <ElOption v-for="(name, key) in targetNames" :key="key" :label="name" :value="key" />
+          </ElSelect>
+        </label>
+        <div class="case-batch-picker">
+          <label>选择批次
+            <ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined, '']" placeholder="请选择" v-model="batch" aria-label="选择批次" :disabled="busy || !!pendingGeneration" @change="selectBatch">
+              <ElOption v-for="value in batches" :key="value.generation_id" :value="value.generation_id" :data-value="value.generation_id" :label="value.generation_id.slice(0, 8) + ' · ' + (value.mode === 'verified_reduction' ? '已验证缩减' : value.mode === 'real_provider' ? '真实模型' : '离线控制') + ' · ' + new Date(value.created_at).toLocaleString('zh-CN', { hour12: false })" />
+            </ElSelect>
+          </label>
+          <ElButton class="ac-action" :icon="Refresh" :disabled="busy || !!pendingGeneration || !batch" @click="selectBatch">刷新当前批次</ElButton>
+          <ElButton v-if="more" :disabled="busy || !!pendingGeneration" @click="pages(true)">更多批次</ElButton>
+        </div>
+      </div>
+
+      <section v-if="canOperate(access.role)" class="case-generator-card quality-surface quality-panel" aria-label="生成候选配置">
+        <div class="quality-section-heading">
+          <div class="heading-with-info"><h2>生成一批候选</h2><InfoHint label="生成限制" text="每批最多3个风险、2次调用（含修复）、90秒。真实生成将调用模型并消耗生成器预算。" /></div>
+          <small>{{ profiles.length }} / 3 类风险</small>
+        </div>
+        <div class="generation-actions">
+          <div class="generation-risks" role="group" aria-label="候选风险">
+            <label v-for="(name, key) in riskNames" :key="key">
+              <input v-model="profiles" type="checkbox" :value="key" :disabled="busy || !!pendingGeneration || (!profiles.includes(String(key)) && profiles.length >= 3)" />{{ name }}
+            </label>
+          </div>
+          <div class="generation-submit">
+            <small v-if="!access.generation_enabled">生成调用已关闭</small>
+            <small v-else>将调用模型并消耗生成器预算。</small>
+            <ElButton type="primary" :loading="busy" :disabled="!access.generation_enabled || !profiles.length" @click="generate">真实生成候选</ElButton>
+          </div>
+        </div>
       </section>
-      <div class="case-batch-picker"><label>选择批次<ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined, '']" placeholder="请选择" v-model="batch" aria-label="选择批次" :disabled="busy || !!pendingGeneration" @change="selectBatch"><ElOption v-for="value in batches" :key="value.generation_id" :value="value.generation_id" :data-value="value.generation_id" :label="`${value.generation_id.slice(0, 8)} · ${value.mode === 'verified_reduction' ? '已验证缩减' : value.mode === 'real_provider' ? '真实模型' : '离线控制'} · ${value.created_at}`" /></ElSelect></label><ElButton :disabled="busy || !!pendingGeneration" @click="selectBatch">刷新当前批次</ElButton><ElButton v-if="more" :disabled="busy || !!pendingGeneration" @click="pages(true)">更多批次</ElButton></div>
+
       <template v-if="generation">
-        <p v-if="generation.mode !== 'real_provider' && generation.mode !== 'verified_reduction'" class="case-offline" role="note">离线控制样例：用于验证解析与审核流程，不代表真实模型生成质量。</p>
-        <div class="case-metrics"><div><small>收到候选</small><strong>{{ generation.metrics.received }}</strong></div><div><small>初次机器检查通过 · 非人工批准</small><strong>{{ generation.metrics.valid_before_review }} <span>/ {{ generation.metrics.received }}</span></strong></div><div><small>人工审核记录</small><strong>{{ generation.metrics.reviewed }}</strong></div><div><small>修改后通过</small><strong>{{ generation.metrics.edited }}</strong></div></div>
-        <p v-if="generation.result?.error" class="evidence-error" role="alert">{{ generationFailure }}原始尝试和用量已保留，不自动重跑。</p>
+        <p v-if="generation.mode !== 'real_provider' && generation.mode !== 'verified_reduction'" class="offline-notice" role="note">离线控制样例用于验证解析与审核流程。</p>
+        <div class="case-metrics quality-metrics" aria-label="候选批次统计">
+          <div><small>收到候选</small><strong>{{ generation.metrics.received }}</strong></div>
+          <div><small>初次机器检查通过</small><strong>{{ generation.metrics.valid_before_review }} <span>/ {{ generation.metrics.received }}</span></strong></div>
+          <div><small>人工审核记录</small><strong>{{ generation.metrics.reviewed }}</strong></div>
+          <div><small>修改后通过</small><strong>{{ generation.metrics.edited }}</strong></div>
+        </div>
+        <p v-if="generation.result?.error" class="evidence-error" role="alert">{{ generationFailure }}原始尝试和用量已保留。</p>
         <div class="candidate-workbench">
-          <aside class="candidate-list" aria-label="候选列表"><h2>逐条审核</h2><button v-for="item in generation.candidates" :key="item.id" :class="{ active: item.id === selected }" :aria-pressed="item.id === selected" @click="choose(item)"><span>{{ candidateValue(item).title ?? `无效候选 ${item.id}` }}</span><small>{{ labels[item.review?.decision ?? item.status] }}</small></button><p v-if="!generation.candidates.length">没有有效解析出的候选。展开批次证据查看失败。</p></aside>
-          <article v-if="selectedItem" class="candidate-detail" aria-label="候选详情">
-            <div class="candidate-title"><h2>{{ candidateData.title ?? '格式无效候选' }}</h2><span>{{ labels[selectedItem.review?.decision ?? selectedItem.status] }}</span></div>
-            <p class="candidate-rationale">{{ candidateData.rationale }}</p>
-            <p v-if="selectedItem.review?.approved_case_revision_id" class="case-review-boundary">以下展示人工批准的用例修订；原始候选和初次检查结果可在下方展开。</p><section><h3>用户对话</h3><ol><li v-for="(turn, i) in candidateData.turns ?? []" :key="i">{{ turn.user }}</li></ol></section>
-            <div class="candidate-expectations"><section><h3>{{ selectedItem.review?.approved_case_revision_id ? '已批准的预期' : '候选提出的预期' }}</h3><pre>{{ JSON.stringify(candidateData.assertions, null, 2) }}</pre></section><section v-if="generation.mode === 'verified_reduction'"><h3>冻结预期与复验</h3><p>沿用原失败的预期；原例与候选各3次同签名复现，仍须人工审核。</p><RouterLink v-if="generation.manifest.reduction" :to="`/reports?tab=defects&defect=${generation.manifest.reduction.defect_key}`">查看原失败与提炼记录 →</RouterLink><pre>{{ JSON.stringify(generation.manifest.reduction, null, 2) }}</pre></section><section v-else><h3>公开规则独立核对</h3><p v-if="selectedItem.validation?.expected_fixture">{{ currentTarget === 'refund' ? '模拟退款应为' : '有效预约应为' }} <b>{{ selectedItem.validation.expected_fixture.expected_count }}</b> {{ currentTarget === 'refund' ? '笔' : '条' }}</p><dl v-if="selectedItem.validation?.expected_fixture"><div v-for="(value, key) in selectedItem.validation.expected_fixture.final" :key="key"><dt>{{ fieldNames[String(key)] ?? key }}</dt><dd>{{ value }}</dd></div></dl></section></div>
-            <p v-for="issue in (!selectedItem.review ? selectedItem.recheck.validation?.issues : []) ?? []" :key="issue" class="case-validation-error">需修正：{{ issue }}</p><p v-if="!selectedItem.review && selectedItem.recheck.duplicates.length" class="case-validation-error">与既有开发候选重复：{{ selectedItem.recheck.duplicates.join('、') }}；重复候选不能通过。</p><p v-for="value in !selectedItem.review ? selectedItem.schema_errors : []" :key="value.location.join('.')" class="case-validation-error">格式无效：{{ value.location.join('.') }} · {{ value.type }}</p><p class="case-review-boundary">预期须人工核对；通过后新增开发用例修订，不自动进入正式测试。</p>
-            <div v-if="selectedItem.review" class="case-decision" role="status"><h3>{{ labels[selectedItem.review.decision] }}</h3><p>{{ selectedItem.review.reviewer_username }} · {{ selectedItem.review.reviewed_at }}</p><p>{{ selectedItem.review.note }}</p><p>修改字段：{{ selectedItem.review.changed_fields.join('、') || '无' }}；通过的用例修订：{{ selectedItem.review.approved_case_revision_id ?? '无' }}</p></div>
-            <section v-else-if="canReview" class="case-review-form" aria-label="人工审核"><h3>审核决定</h3><label>审核说明<ElInput v-model="note" type="textarea" :rows="3" aria-label="审核说明" :disabled="busy" placeholder="说明预期依据、修改原因或拒绝理由" /></label><template v-if="editing"><label>修改后的候选 JSON<ElInput v-model="editor" type="textarea" :rows="15" aria-label="修改后的候选 JSON" :disabled="busy" /></label><p>原始候选会保留，修改通过后追加新修订。</p></template><div class="review-actions"><ElButton v-if="!editing" type="primary" :disabled="busy || !note.trim() || selectedItem.recheck.status !== 'valid'" @click="review('approve')">通过候选</ElButton><ElButton v-if="!editing && generation.mode !== 'verified_reduction'" :disabled="busy" @click="edit">修改预期</ElButton><ElButton v-if="editing" type="primary" :disabled="busy || !note.trim()" @click="review('edit')">保存修改并通过</ElButton><ElButton :disabled="busy || !note.trim()" @click="review('reject')">拒绝候选</ElButton></div></section>
-            <p v-else>当前账号可查看候选；通过、修改和拒绝由审核账号执行。</p><p v-if="notice" role="status">{{ notice }}</p><details><summary>原始候选、修订与哈希</summary><pre>{{ JSON.stringify({ original: selectedItem.raw, initial_check: { status: selectedItem.status, schema_errors: selectedItem.schema_errors, validation: selectedItem.validation, duplicates: selectedItem.duplicates }, current_recheck: selectedItem.recheck, revisions: selectedItem.case_revisions, hash: selectedItem.candidate_hash }, null, 2) }}</pre></details>
+          <aside class="candidate-list quality-surface" aria-label="候选列表">
+            <div class="quality-section-heading"><h2>逐条审核</h2><small>{{ generation.candidates.length }} 条</small></div>
+            <div class="candidate-options">
+              <button v-for="item in generation.candidates" :key="item.id" type="button" :aria-pressed="item.id === selected" :disabled="busy" @click="choose(item)">
+                <span>{{ candidateValue(item).title ?? ('无效候选 ' + item.id) }}</span>
+                <small class="candidate-status" :data-state="item.review?.decision ?? item.status">{{ labels[item.review?.decision ?? item.status] }}</small>
+              </button>
+            </div>
+            <p v-if="!generation.candidates.length" class="candidate-empty">暂无可审核候选，可展开批次证据查阅原因。</p>
+          </aside>
+          <article v-if="selectedItem" class="candidate-detail quality-surface quality-panel" aria-label="候选详情">
+            <header class="candidate-title">
+              <div><h2>{{ candidateData.title ?? '格式无效候选' }}</h2><p v-if="candidateData.rationale">{{ candidateData.rationale }}</p></div>
+              <span class="candidate-status" :data-state="selectedItem.review?.decision ?? selectedItem.status">{{ labels[selectedItem.review?.decision ?? selectedItem.status] }}</span>
+            </header>
+            <p v-if="selectedItem.review?.approved_case_revision_id" class="case-review-boundary">正在查看人工批准的用例修订。原始候选与初次检查记录可在下方展开。</p>
+
+            <div v-if="!selectedItem.review && (selectedItem.recheck.validation?.issues.length || selectedItem.recheck.duplicates.length || selectedItem.schema_errors.length)" class="candidate-issues" aria-label="检查发现">
+              <h3>检查发现</h3>
+              <p v-for="issue in selectedItem.recheck.validation?.issues ?? []" :key="issue">需修正：{{ issue }}</p>
+              <p v-if="selectedItem.recheck.duplicates.length">与既有开发候选重复：{{ selectedItem.recheck.duplicates.join('、') }}。重复候选不能通过。</p>
+              <p v-for="value in selectedItem.schema_errors" :key="value.location.join('.')">格式无效：{{ value.location.join('.') }} · {{ value.type }}</p>
+            </div>
+
+            <div class="candidate-reading">
+              <section class="candidate-dialogue">
+                <h3>用户对话</h3>
+                <ol v-if="candidateTurns.length" class="candidate-turns">
+                  <li v-for="(turn, i) in candidateTurns" :key="i"><small>第 {{ i + 1 }} 轮</small><p>{{ typeof turn?.user === 'string' ? turn.user : '输入无法解析' }}</p></li>
+                </ol>
+                <p v-else class="case-review-boundary">未解析到可展示的对话。</p>
+              </section>
+              <div class="candidate-expectations">
+                <section v-if="generation.mode === 'verified_reduction'">
+                  <h3>冻结预期与复验</h3>
+                  <p>沿用原失败的预期，原例与候选各 3 次同签名复现，等待人工审核。</p>
+                  <RouterLink v-if="generation.manifest.reduction" class="ac-action" :to="'/reports?tab=defects&defect=' + generation.manifest.reduction.defect_key">查看原失败与提炼记录 <Right aria-hidden="true" /></RouterLink>
+                  <details v-if="generation.manifest.reduction" class="quality-disclosure"><summary>提炼复验记录</summary><pre tabindex="0">{{ JSON.stringify(generation.manifest.reduction, null, 2) }}</pre></details>
+                </section>
+                <section v-else>
+                  <h3>公开规则独立核对</h3>
+                  <template v-if="selectedItem.validation?.expected_fixture">
+                    <p class="candidate-fact">{{ currentTarget === 'refund' ? '模拟退款应为' : '有效预约应为' }} <b>{{ selectedItem.validation.expected_fixture.expected_count }}</b> {{ currentTarget === 'refund' ? '笔' : '条' }}</p>
+                    <dl><div v-for="(value, key) in selectedItem.validation.expected_fixture.final" :key="key"><dt>{{ fieldNames[String(key)] ?? key }}</dt><dd>{{ value }}</dd></div></dl>
+                  </template>
+                  <p v-else class="case-review-boundary">未取得独立预期，审核时请核对候选内容和检查发现。</p>
+                </section>
+                <details v-if="Array.isArray(candidateData.assertions) && candidateData.assertions.length" class="quality-disclosure">
+                  <summary>{{ selectedItem.review?.approved_case_revision_id ? '已批准的预期' : '候选提出的预期' }} · {{ candidateData.assertions.length }} 项</summary>
+                  <pre tabindex="0">{{ JSON.stringify(candidateData.assertions, null, 2) }}</pre>
+                </details>
+              </div>
+            </div>
+
+            <div v-if="selectedItem.review" class="case-decision" role="status">
+              <h3>{{ labels[selectedItem.review.decision] }}</h3>
+              <p>{{ selectedItem.review.note }}</p>
+              <small>{{ selectedItem.review.reviewer_username }} · {{ selectedItem.review.reviewed_at }}</small>
+              <p>修改字段：{{ selectedItem.review.changed_fields.join('、') || '无' }}。通过的用例修订：{{ selectedItem.review.approved_case_revision_id ?? '无' }}</p>
+            </div>
+            <section v-else-if="canReview" class="case-review-form" aria-label="人工审核">
+              <h3>审核决定</h3>
+              <p class="case-review-boundary">通过后新增开发用例修订。正式测试需要另行审核选入。</p>
+              <label>审核说明<ElInput v-model="note" type="textarea" :rows="3" aria-label="审核说明" :disabled="busy" placeholder="说明预期依据、修改原因或拒绝理由" /></label>
+              <label v-if="editing">修改后的候选 JSON<ElInput v-model="editor" type="textarea" :rows="10" aria-label="修改后的候选 JSON" :disabled="busy" /></label>
+              <div class="review-actions">
+                <ElButton v-if="!editing" type="primary" :disabled="busy || !note.trim() || selectedItem.recheck.status !== 'valid'" @click="review('approve')">通过候选</ElButton>
+                <ElButton v-if="!editing && generation.mode !== 'verified_reduction'" :disabled="busy" @click="edit">修改预期</ElButton>
+                <ElButton v-if="editing" type="primary" :disabled="busy || !note.trim()" @click="review('edit')">保存修改并通过</ElButton>
+                <ElButton v-if="editing" :disabled="busy" @click="editing = false">返回审核</ElButton>
+                <ElButton :disabled="busy || !note.trim()" @click="review('reject')">拒绝候选</ElButton>
+              </div>
+            </section>
+            <p v-else class="case-review-boundary">通过、修改和拒绝由审核账号执行。</p>
+            <p v-if="notice" role="status">{{ notice }}</p>
+            <details class="quality-disclosure"><summary>原始候选、修订与哈希</summary><pre tabindex="0">{{ JSON.stringify({ original: selectedItem.raw, initial_check: { status: selectedItem.status, schema_errors: selectedItem.schema_errors, validation: selectedItem.validation, duplicates: selectedItem.duplicates }, current_recheck: selectedItem.recheck, revisions: selectedItem.case_revisions, hash: selectedItem.candidate_hash }, null, 2) }}</pre></details>
           </article>
         </div>
-        <details class="case-provenance"><summary>批次证据与消耗</summary><p v-if="generation.mode === 'verified_reduction'">确定性提炼 · 未调用生成器 · 参考时钟 {{ generation.manifest.reference_clock }}</p><p v-else>角色 {{ generation.manifest.role }} · {{ generation.manifest.model }} · 参考时钟 {{ generation.manifest.reference_clock }}</p><pre>{{ JSON.stringify({ result: generation.result, manifest_hash: generation.manifest_hash, evidence: generation.evidence }, null, 2) }}</pre></details>
+        <details class="case-provenance quality-disclosure">
+          <summary>批次证据与消耗</summary>
+          <p v-if="generation.mode === 'verified_reduction'">确定性提炼 · 未调用生成器 · 参考时钟 {{ generation.manifest.reference_clock }}</p>
+          <p v-else>角色 {{ generation.manifest.role }} · {{ generation.manifest.model }} · 参考时钟 {{ generation.manifest.reference_clock }}</p>
+          <pre tabindex="0">{{ JSON.stringify({ result: generation.result, manifest_hash: generation.manifest_hash, evidence: generation.evidence }, null, 2) }}</pre>
+        </details>
       </template>
-      <p v-else-if="!busy" class="inline-empty">当前测试对象下还没有生成批次。</p>
+      <div v-else-if="!busy && !error" class="quality-empty" role="status"><h2>当前测试对象下还没有生成批次。</h2></div>
     </template>
-  </div>
+  </section>
 </template>
 
 <style scoped>
-.generation-target { display: grid; gap: 8px; width: min(100%, 360px); margin-bottom: 20px; font-size: 14px; }.cases-page { color: var(--ac-ink); }.case-login,.case-generator-card,.candidate-detail,.candidate-list,.case-provenance { background: white; border: 1px solid var(--ac-border); border-radius:12px; padding: 22px; }.case-login { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; margin: 24px 0; }.case-login label { width: 210px; display: grid; gap: 7px; font-size:13px; }.case-login small { width: 100%; color: var(--ac-muted); }.case-generator-card { display: flex; justify-content: space-between; gap: 18px; align-items: center; flex-wrap: wrap; }h2 { font-size:18px; margin: 0 0 8px; }h3 { font-size:14px; margin: 0 0 12px; }p { line-height: 1.7; }.case-generator-card p,.case-generator-card small { font-size:13px; color: var(--ac-muted); }.generation-actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size:13px; }.generation-actions label { display: flex; gap: 5px; }.case-batch-picker { display: flex; gap: 12px; margin: 23px 0; }.case-batch-picker label { display: grid; gap: 8px; font-size:13px; flex: 1; min-width: 0; }select { border: 1px solid var(--ac-muted); border-radius: 6px; padding: 12px; width: 100%; background: white; color: inherit; min-width: 0; }.case-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); background: var(--ac-surface-soft); border: 1px solid var(--ac-border); border-radius:12px; margin: 20px 0; padding: 19px; gap: 12px; }.case-metrics small { display: block; color: var(--ac-muted); font-size:12px; }.case-metrics strong { display: block; margin-top: 6px; font-size:25px; }.case-metrics strong span { font-size:15px; color: var(--ac-muted); }.candidate-workbench { display: grid; grid-template-columns: 230px minmax(0,1fr); gap: 18px; align-items: start; }.candidate-list h2 { font-size:14px; margin-bottom: 16px; }.candidate-list button { display: grid; gap: 9px; text-align: left; width: 100%; border: 1px solid var(--ac-border); background: white; padding: 14px; margin-top: 9px; border-radius: 6px; color: inherit; font: inherit; cursor: pointer; }.candidate-list button.active { background: var(--ac-surface-soft); border-color: var(--ac-muted); }.candidate-list small { color: var(--ac-muted); font-size:12px; }.candidate-title { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; }.candidate-title span { font-size:13px; white-space: nowrap; color: var(--ac-text); }.candidate-rationale { font-size:14px; color: var(--ac-muted); margin: 12px 0 22px; }.candidate-detail { min-width: 0; }.candidate-detail li { font-size:14px; line-height: 1.8; margin-bottom: 9px; }.candidate-expectations { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 22px 0; }.candidate-expectations section { background: var(--ac-surface-soft); border-radius: 6px; padding: 16px; min-width: 0; }pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 Consolas,monospace; max-height: 480px; overflow: auto; }dl { font-size:13px; margin: 8px 0; }dl div { display: flex; justify-content: space-between; border-bottom: 1px solid var(--ac-border); gap: 8px; padding: 8px 0; }dd { margin: 0; }.case-validation-error { font-size:13px; color: #9b4036; background: #fff3ec; padding: 9px; overflow-wrap: anywhere; }.case-review-boundary { font-size:13px; color: var(--ac-muted); border-left: 3px solid var(--ac-muted); padding-left: 11px; margin: 20px 0; }.case-review-form { border-top: 1px solid var(--ac-border); padding-top: 20px; }.case-review-form label { display: grid; gap: 8px; margin: 14px 0; font-size:13px; }.review-actions { display: flex; flex-wrap: wrap; gap: 9px; }.review-actions :deep(button) { margin: 0; }.case-decision { padding: 16px; background: var(--ac-surface-soft); border-radius: 6px; margin: 18px 0; font-size:13px; }.case-provenance { margin-top: 20px; font-size:13px; overflow-wrap: anywhere; }details { margin-top: 20px; font-size:13px; overflow-wrap: anywhere; }summary { cursor: pointer; }.case-offline { background: #f1eee6; color: #726644; border-left: 3px solid #b2a77d; padding: 12px; font-size:13px; }
-@media(max-width:1100px) { .candidate-workbench { grid-template-columns: 190px minmax(0,1fr); }.candidate-expectations { grid-template-columns: 1fr; } }
-@media(max-width:700px) { .case-login,.case-generator-card,.candidate-detail,.candidate-list { padding: 16px; }.case-login label { width: 100%; }.case-metrics { grid-template-columns: 1fr 1fr; }.candidate-workbench { grid-template-columns: 1fr; }.candidate-list { display: grid; grid-template-columns: 1fr; }.candidate-title { align-items: start; }.candidate-title h2 { font-size:17px; } }
+.cases-page { --quality-tint: var(--ac-glass-lilac); }
+.case-controls label { display: grid; gap: 5px; color: var(--ac-muted); font-size: 12px; }
+.generation-target { flex: 0 1 195px; }
+.case-batch-picker { display: flex; align-items: end; flex: 1 1 470px; min-width: 0; gap: 8px; flex-wrap: wrap; }
+.case-batch-picker > label { flex: 1 1 195px; }
+.case-batch-picker .el-select, .generation-target .el-select { width: 100%; }
+.case-generator-card { margin: 11px 0; padding: 13px 14px; }
+.generation-actions, .generation-risks, .generation-submit, .review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.generation-actions { justify-content: space-between; margin-top: 8px; }
+.generation-risks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 5px 9px;
+  border: 1px solid var(--ac-border);
+  border-radius: 9px;
+  background: var(--ac-surface-soft);
+  color: var(--ac-text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.generation-risks label:has(input:checked) { background: var(--ac-glass-face); border-color: var(--ac-glass-line); color: var(--ac-ink); }
+.generation-risks label:has(input:focus-visible) { outline: 2px solid var(--ac-link); outline-offset: 1px; }
+.generation-risks label:has(input:disabled) { cursor: not-allowed; opacity: .65; }
+.generation-risks input { margin: 0; accent-color: var(--ac-accent); }
+.generation-submit small { color: var(--ac-muted); font-size: 12px; }
+.candidate-workbench { display: grid; grid-template-columns: minmax(172px, 22%) minmax(0, 1fr); align-items: start; gap: 12px; }
+.candidate-list { padding: 11px; }
+.candidate-list .quality-section-heading { padding: 3px 4px 9px; }
+.candidate-list h2 { font-size: 15px; }
+.candidate-options { display: grid; gap: 5px; max-height: 55dvh; overflow: auto; }
+.candidate-options button {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ac-ink);
+  font-size: 13px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: transform 150ms var(--ac-ease);
+}
+.candidate-options button:hover:not(:disabled) { background: var(--ac-glass-face); }
+.candidate-options button[aria-pressed=true] { border-color: var(--ac-glass-line); background: var(--ac-glass-control); box-shadow: inset 2px 0 var(--ac-link); font-weight: 620; }
+.candidate-options button:focus-visible { outline-offset: -2px; }
+.candidate-options button:active:not(:disabled) { transform: scale(.98); }
+.candidate-status {
+  --status-tone: var(--ac-muted);
+  display: inline-flex;
+  justify-self: start;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border: 1px solid color-mix(in srgb, var(--status-tone) 30%, var(--ac-border));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--status-tone) 8%, var(--ac-surface));
+  color: var(--status-tone);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.candidate-status::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.candidate-status[data-state=semantic_error], .candidate-status[data-state=valid], .candidate-status[data-state=duplicate] { --status-tone: var(--ac-warning); }
+.candidate-status[data-state=schema_error], .candidate-status[data-state=reject] { --status-tone: var(--ac-danger); }
+.candidate-status[data-state=approve], .candidate-status[data-state=edit] { --status-tone: var(--ac-success); }
+.candidate-detail { padding: clamp(12px, 2vw, 21px); overflow-wrap: anywhere; }
+.candidate-title { display: flex; justify-content: space-between; align-items: start; gap: 7px 12px; flex-wrap: wrap; padding-bottom: 12px; border-bottom: 1px solid var(--ac-border); }
+.candidate-title > div { flex: 1 1 200px; }
+.candidate-title h2 { margin: 0 0 4px; font-size: clamp(18px, 2vw, 22px); }
+.candidate-title p, .candidate-empty, .case-review-boundary { font-size: 13px; line-height: 1.7; color: var(--ac-muted); }
+.case-review-boundary { margin-top: 8px; }
+.candidate-reading { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 10px; margin: 12px 0; align-items: start; }
+.candidate-reading > *, .case-review-form, .case-decision, .candidate-issues { min-width: 0; padding: 12px; border: 1px solid var(--ac-border); border-radius: 11px; background: var(--ac-surface-soft); }
+.candidate-detail h3 { margin: 0 0 8px; font-size: 14px; }
+.candidate-turns { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.candidate-turns li { padding: 9px; border: 1px solid var(--ac-glass-line); border-radius: 9px; background: var(--ac-surface); }
+.candidate-turns small, .case-decision small { color: var(--ac-muted); font-size: 12px; }
+.candidate-turns p { margin-top: 4px; white-space: pre-wrap; font-size: 13px; line-height: 1.7; }
+.candidate-expectations p { line-height: 1.7; font-size: 13px; }
+.candidate-expectations .ac-action { margin-top: 8px; }
+.candidate-fact { padding: 7px 10px; border: 1px solid var(--ac-glass-line); border-radius: 8px; background: var(--ac-glass-control); }
+.candidate-fact b { font-size: 19px; }
+.candidate-expectations dl { margin: 8px 0 0; }
+.candidate-expectations dl > div { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.1fr); gap: 8px; font-size: 12px; padding: 6px 2px; border-bottom: 1px solid var(--ac-border); }
+.candidate-expectations dt { color: var(--ac-muted); }
+.candidate-expectations dd { margin: 0; }
+.candidate-issues { margin: 10px 0; border-color: color-mix(in srgb, var(--ac-warning) 30%, var(--ac-border)); background: var(--el-color-warning-light-9); font-size: 13px; }
+.candidate-issues p + p { margin-top: 5px; }
+.case-review-form { display: grid; gap: 10px; }
+.case-review-form h3, .case-review-form p { margin: 0; }
+.case-review-form label { display: grid; gap: 5px; font-size: 13px; }
+.review-actions .el-button + .el-button { margin-left: 0; }
+.case-decision { font-size: 13px; line-height: 1.7; }
+.case-decision p { margin: 5px 0; }
+pre { margin: 10px 0; padding: 10px; border-radius: 8px; background: var(--ac-surface-soft); font: 12px/1.7 var(--ac-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 340px; overflow: auto; }
+.case-provenance p { margin-top: 8px; font-size: 13px; }
+@media (max-width: 840px) {
+  .candidate-reading { grid-template-columns: minmax(0,1fr); }
+}
+@media (max-width: 760px) {
+  .generation-target { flex: 1 1 100%; }
+  .candidate-workbench { grid-template-columns: minmax(0,1fr); }
+  .candidate-options { max-height: 240px; }
+  .generation-risks label, .candidate-options button { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .candidate-options button { transition: none; }
+  .candidate-options button:active:not(:disabled) { transform: none; }
+}
 </style>

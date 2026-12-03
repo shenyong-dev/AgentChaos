@@ -2,44 +2,122 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElButton, ElInput, ElTag } from 'element-plus'
-import { Plus, CopyDocument } from '@element-plus/icons-vue'
+import { ArrowDown, Clock, Collection, CopyDocument, Plus, Right } from '@element-plus/icons-vue'
+import { ArrowUp, LocateFixed } from '@lucide/vue'
 import { session, sessionFetch } from '../api/session'
+import { sendOnCommandEnter } from '../chatInput'
 import { permitsAny } from '../roles'
 import { catalog, catalogHash, checkedRoute, guidanceGet, assistantOpen, openGuide, useCurrentGuide, type GuideDecision } from '../guidance'
-import { copilotRequest, useCurrentComparison, type CopilotAccess, type CopilotSession, type CopilotTurn, type Source } from '../copilot'
+import { CopilotRequestError, copilotRequest, useCurrentComparison, type CopilotAccess, type CopilotActivity, type CopilotSession, type CopilotTurn, type Source } from '../copilot'
+import { activateDiscussion, archiveDiscussion, clearPendingReceipt, copilotRouteKey, discussions, discussionTitles, loadDiscussions, nameDiscussion, rememberReceipt, sameCopilotScope, type CopilotScope, type DiscussionLink } from '../copilotHistory'
 import InfoHint from './InfoHint.vue'
+import AssistantFox from './AssistantFox.vue'
+import AgentReplyPending from './AgentReplyPending.vue'
 import CopilotHome from './CopilotHome.vue'
 import CopilotSourceContent from './CopilotSourceContent.vue'
 import { formatCny } from '../money'
+import { statuses } from '../types/workbench'
 
 const route = useRoute(), router = useRouter(), { page, selected } = useCurrentGuide(), comparison = useCurrentComparison()
+const props = defineProps<{ suspended?: boolean }>()
+const emit = defineEmits<{ activity: [value: CopilotActivity] }>()
 const access = shallowRef<CopilotAccess>(), conversation = shallowRef<CopilotSession>(), turns = ref<CopilotTurn[]>([])
 const question = ref(''), error = ref(''), notice = ref(''), busy = ref(false), loading = ref(false), acting = ref('')
-const source = shallowRef<Source>(), pending = shallowRef<{ id: string; question: string }>()
+const activity = ref<CopilotActivity>('idle')
+let activityTimer: ReturnType<typeof setTimeout> | undefined
+type SubmittedContext = { scope: CopilotScope; routeKey: string; hostedSession?: string }
+const source = shallowRef<Source>(), sourceScope = shallowRef<CopilotScope>()
+const pending = shallowRef<{ id: string; question?: string; context?: SubmittedContext }>()
+const sourceRoute = computed(() => {
+  const value = source.value, id = value?.locator?.id
+  if (id && value?.tool === 'read_development_case' && /^[1-9]\d*$/.test(id)) return { path:'/library', query:{ guide_case:id } }
+  if (id && value?.tool === 'read_my_run' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) return { path:`/runs/${id}` }
+})
+const receiptMissing = ref(false)
 const now = ref(Date.now())
 const accessReceivedAt = ref<number>()
-interface Discussion { id: string; title: string; turns: CopilotTurn[]; recordedAt: number }
-const discussions = ref<Discussion[]>([]), historyView = shallowRef<Discussion>()
+const historyView = shallowRef<DiscussionLink>(), historyTurns = ref<CopilotTurn[]>([])
+const historyTarget = shallowRef<DiscussionLink>()
+const historyLoading = ref(false), historyError = ref(''), historyPartial = ref(false), currentPartial = ref(false)
 const historyPicker = ref(false)
 const copyMessage = ref(''), copied = ref('')
 const composerField = ref<InstanceType<typeof ElInput>>()
-const displayTurns = computed(() => historyView.value?.turns ?? turns.value)
-const locked = computed(() => busy.value || !!pending.value || !!acting.value)
+const displayTurns = computed(() => protectedPage.value ? [] : historyView.value ? historyTurns.value : turns.value)
+const historyBlocked = computed(() => busy.value || historyLoading.value || !!acting.value)
+const locked = computed(() => historyBlocked.value || !!pending.value)
+const canSend = computed(() => !!(access.value?.enabled || access.value?.tasks_enabled || access.value?.web_search))
+const submitText = computed(() => {
+  if (!busy.value) return access.value?.tasks_enabled || access.value?.web_search ? '发送给小狐狸' : '询问AI'
+  if (activity.value === 'checking') return '查证中'
+  return activity.value === 'sending' ? '发送中' : '等待答复'
+})
+const waitingLabel = computed(() => {
+  if (!busy.value) return
+  if (activity.value === 'sending') return '正在发送给小狐狸'
+  if (activity.value === 'thinking') return '等待小狐狸回复'
+  if (activity.value === 'checking') return '正在读取原问题回执'
+})
+const waitingQuestion = computed(() => {
+  if (!waitingLabel.value || activity.value === 'checking') return
+  if (pending.value && turns.value.some(turn => turn.request_id === pending.value?.id)) return
+  return pending.value?.question ?? question.value.trim()
+})
+const composerText = computed({ get: () => waitingQuestion.value ? '' : question.value, set: value => { question.value = value } })
 const accessFresh = computed(() => !!accessReceivedAt.value && now.value - accessReceivedAt.value < 30000)
-const recent = computed(() => discussions.value.map(d => ({ id:d.id, title:d.title, count:d.turns.length, recordedAt:d.recordedAt })))
+function discussionLabel(link: DiscussionLink) {
+  if (link.scope.page === 'interactive') {
+    if (link.routeKey.startsWith('/interactive/hosted')) return '我的 Agent'
+    return link.routeKey.startsWith('/interactive/refund/') ? '模拟订单与退款' : '场地预约'
+  }
+  if (link.routeKey === '/reports/research') return '案例与实证'
+  return catalog.pages[link.scope.page].title
+}
+const recent = computed(() => discussions.value.map(link => {
+  const label = discussionLabel(link)
+  return {
+    id: link.id, title: discussionTitles.value.get(link.id) || label,
+    scopeLabel: label, count: link.receipts.length, recordedAt: link.updatedAt,
+    hasPending: !!link.pendingId, current: link.id === conversation.value?.session_id,
+  }
+}))
+const scope = computed<CopilotScope>(() => ({
+  page: page.value, object_kind: selected.value?.kind ?? null, object_id: selected.value?.id ?? null,
+  comparison_run_id: comparison.value ?? null,
+}))
+const routeKey = computed(() => copilotRouteKey(route.matched.at(-1)?.path ?? `/${page.value}`, Object.values(route.params)))
+const activeLink = computed(() => discussions.value.find(link => link.active))
+const historyScopeLabel = computed(() => historyView.value && discussionLabel(historyView.value))
+const discussionTime = new Intl.DateTimeFormat('zh-CN', { month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false })
 const quickActions = computed(() => entry.value.actions.filter(id => {
   const action = catalog.actions[id], identity = session.identity.value
   if (!action || !identity || !permitsAny(identity.role, action.roles)) return false
   return !action.object_kind || (!!selected.value && (action.object_kind === 'run_or_execution' ? ['run','execution'].includes(selected.value.kind) : action.object_kind === selected.value.kind))
 }).slice(0,3))
 const entry = computed(() => catalog.pages[page.value]), protectedPage = computed(() => ['judging','semantic'].includes(page.value))
-const active = computed(() => assistantOpen.value)
-const selectionKey = computed(() => selected.value ? `${selected.value.kind}:${selected.value.id}` : '')
-const contextLabel = computed(() => conversation.value?.selected?.title ?? (selected.value ? `${({case:'开发用例',run:'运行',execution:'执行',version:'对象版本',generation:'生成批次',calibration:'校准批次',interaction:'预约会话'} as const)[selected.value.kind]} · ${selected.value.id.slice(0,8)}` : '当前页面'))
-const prompts = computed(() => page.value === 'environment' ? ['为何不能立即运行？','下一步检查什么？'] : comparison.value ? ['这两次运行能直接比较吗？','哪些条件还缺证据？'] : selected.value?.kind === 'case' ? ['这条用例测什么？','怎样新建这条用例的运行？'] : ['run','execution'].includes(selected.value?.kind ?? '') ? ['失败在哪里？','哪些结论还缺证据？'] : ['这页怎么用？','我下一步应该做什么？'])
-const sections = [{ key:'facts', title:'' },{ key:'possible_causes', title:'可能原因' },{ key:'next_steps', title:'下一步' }] as const
+const pageCaption = computed(() => {
+  if (page.value !== 'interactive') return entry.value.title
+  if (route.path.startsWith('/interactive/hosted')) return '我的 Agent'
+  return route.path.startsWith('/interactive/refund') ? '平台 Agent · 模拟订单与退款' : '平台 Agent · 场地预约'
+})
+const active = computed(() => assistantOpen.value && !props.suspended)
+const contextLabel = computed(() => selected.value && `${({case:'开发用例',run:'运行',execution:'执行',version:'对象版本',generation:'生成批次',calibration:'校准批次',interaction:'预约会话'} as const)[selected.value.kind]} · ${selected.value.id.slice(0,8)}`)
+const prompts = computed(() => {
+  if (page.value === 'external-agents') return ['Dify 分享链接能直接接入吗？','登记后怎么验证？']
+  if (page.value === 'environment') return ['为何不能立即运行？','下一步检查什么？']
+  if (comparison.value) return ['这两次运行能直接比较吗？','哪些条件还缺证据？']
+  if (access.value?.tasks_enabled && route.params.hostedSessionId) return ['把这段对话保存为用例，期望包含「」','帮我推荐这个版本的用例']
+  if (access.value?.tasks_enabled && selected.value?.kind === 'case') return ['帮我运行当前用例','这条用例测什么？']
+  if (access.value?.tasks_enabled && page.value === 'workbench') return ['帮我推荐场地预约用例','帮我推荐退款用例']
+  if (selected.value?.kind === 'case') return ['这条用例测什么？','怎样新建这条用例的运行？']
+  if (['run','execution'].includes(selected.value?.kind ?? '')) return ['失败在哪里？','哪些结论还缺证据？']
+  return ['这页怎么用？','我下一步应该做什么？']
+})
+const mainSections = [{ key:'facts', title:'当前情况' }, { key:'next_steps', title:'下一步' }] as const
+const causeSection = { key:'possible_causes', title:'可能原因' } as const
+const sections = [mainSections[0], causeSection, mainSections[1]] as const
 const followups = computed(() => {
   const last = turns.value.at(-1)
+  if (last?.task?.state === 'needs_input' || last?.task?.candidates?.length || last?.answer_scope) return []
   if (last?.guidance?.ambiguous) return ['先帮我确认当前问题应该从哪里查','需要我补充哪一项信息？']
   const items = last?.status === 'completed' ? last.guidance?.followups : undefined
   return items?.length ? items.slice(0,2) : ['核对这条结论的依据','还有哪些信息不足？','下一步先做哪一项？']
@@ -59,12 +137,34 @@ function sourceNumber(turn: CopilotTurn, id: string) {
 }
 const cost = computed(() => turns.value.reduce((sum,t) => sum + t.calls.reduce((s,c) => s + (c.estimated_peak_microusd ?? 0),0),0) / 1e6)
 let sequence = 0, controller: AbortController | undefined, accessController: AbortController | undefined, navigationController: AbortController | undefined, accessSequence = 0, copySequence = 0
+let historyController: AbortController | undefined
+function showActivity(value: CopilotActivity, resetAfter = 0) {
+  clearTimeout(activityTimer)
+  activity.value = value
+  if (resetAfter) activityTimer = setTimeout(() => { activity.value = 'idle' }, resetAfter)
+}
+watch(activity, value => emit('activity', value), { immediate: true })
+function noteTyping(value: string) {
+  if (locked.value) return
+  if (value.trim()) showActivity('typing', 1200)
+  else if (activity.value === 'typing') showActivity('idle')
+}
+function noteComposition() {
+  if (!locked.value) showActivity('typing', 1200)
+}
 function invalidateCopy() { copySequence++; copyMessage.value = ''; copied.value = '' }
+function cancelHistory() {
+  historyController?.abort()
+  historyTarget.value = undefined
+  historyLoading.value = false; historyError.value = ''; historyPartial.value = false
+}
 function resetContext() {
   sequence++; controller?.abort(); accessSequence++; accessController?.abort(); navigationController?.abort(); acting.value = ''
-  if (conversation.value || turns.value.length || pending.value) notice.value = '上下文已切换，旧回答已收起。'
-  conversation.value = undefined; turns.value = []; pending.value = undefined; question.value = ''; source.value = undefined; error.value = ''; busy.value = false; access.value = undefined; loading.value = false
-  discussions.value = []; historyView.value = undefined; historyPicker.value = false; copyMessage.value = ''; copied.value = ''; accessReceivedAt.value = undefined
+  notice.value = ''
+  conversation.value = undefined; turns.value = []; pending.value = undefined; receiptMissing.value = false; question.value = ''; source.value = undefined; error.value = ''; busy.value = false; access.value = undefined; loading.value = false
+  cancelHistory()
+  currentPartial.value = false; historyView.value = undefined; historyTurns.value = []; historyPicker.value = false; accessReceivedAt.value = undefined
+  showActivity('idle')
   invalidateCopy()
 }
 async function loadAccess() {
@@ -75,30 +175,177 @@ async function loadAccess() {
   catch (e) { if (token === accessSequence && epoch === session.epoch.value) { error.value = (e as Error).message; access.value = undefined; accessReceivedAt.value = undefined } }
   finally { if (token === accessSequence && epoch === session.epoch.value) loading.value = false }
 }
-watch([() => route.fullPath, selectionKey, comparison, session.epoch], () => { resetContext(); if (active.value) void loadAccess() })
-watch([active, () => !!session.identity.value], ([value], _, cleanup) => { if (value) { now.value = Date.now(); const clock = setInterval(() => { now.value = Date.now() }, 1000); cleanup(() => clearInterval(clock)); void loadAccess() } }, { immediate: true })
-onBeforeUnmount(() => { sequence++; copySequence++; controller?.abort(); accessSequence++; accessController?.abort(); navigationController?.abort() })
+watch(session.epoch, () => {
+  resetContext()
+  if (active.value) { void loadAccess(); resumeCurrent() }
+})
+watch(() => route.fullPath, () => {
+  navigationController?.abort(); acting.value = ''
+  if (protectedPage.value) { source.value = undefined; historyPicker.value = false }
+  else if (active.value) resumeCurrent()
+})
+watch(active, value => {
+  if (value) return
+  if (!busy.value && !pending.value) showActivity('idle')
+})
+watch([active, () => !!session.identity.value], ([value], _, cleanup) => {
+  if (value) {
+    now.value = Date.now()
+    const clock = setInterval(() => { now.value = Date.now() }, 1000)
+    cleanup(() => clearInterval(clock))
+    void loadAccess(); resumeCurrent()
+  }
+}, { immediate: true })
+onBeforeUnmount(() => { sequence++; copySequence++; controller?.abort(); accessSequence++; accessController?.abort(); navigationController?.abort(); cancelHistory(); clearTimeout(activityTimer); emit('activity', 'idle') })
 function addTurn(value: CopilotTurn) { const old = turns.value.findIndex(t => t.request_id === value.request_id); if(old >= 0) turns.value[old] = value; else turns.value.push(value) }
+const taskStates: Record<string, string> = { ...statuses, checking: '正在查证', needs_input: '待补充', blocked: '未启动', saved: '已保存', suggested: '用例建议', unknown: '回执待核对', dismissed: '已结束' }
+function answerLabel(turn: CopilotTurn) {
+  if (turn.task) return '操作回执'
+  if (turn.answer_scope === 'web') return '联网查询'
+  if (turn.answer_scope === 'general') return '日常问答'
+  return turn.mode === 'deterministic' ? '基础指引' : turn.mode === 'offline_control' ? '离线控制' : 'AI解释'
+}
+watch([active, () => conversation.value?.session_id, historyView, protectedPage, session.epoch], ([open, id, historical, protectedView], _, cleanup) => {
+  if (!open || !id || historical || protectedView) return
+  const controller = new AbortController()
+  const expired = new Set<string>()
+  let reading = false
+  const interval = setInterval(async () => {
+    if (reading || busy.value) return
+    const pendingTasks = turns.value.filter(turn => turn.task?.active && !expired.has(turn.request_id))
+    if (!pendingTasks.length) return
+    reading = true
+    try {
+      const replies = await Promise.allSettled(pendingTasks.map(turn =>
+        copilotRequest<CopilotTurn>(`sessions/${id}/messages/${turn.request_id}`, undefined,
+          AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]))))
+      if (controller.signal.aborted || conversation.value?.session_id !== id) return
+      replies.forEach((entry, index) => {
+        if (entry.status !== 'fulfilled') {
+          if (entry.reason instanceof CopilotRequestError && [404, 409].includes(entry.reason.status)) {
+            expired.add(pendingTasks[index].request_id)
+            notice.value = '对话进度暂不可更新。可打开已有的运行证据或到开发用例库核对原记录。'
+          }
+          return
+        }
+        const turn = entry.value, original = pendingTasks[index]
+        if (turn.session_id === id && turn.context_hash === original.context_hash && turn.request_id === original.request_id) {
+          addTurn({ ...turn, context: turn.context ?? original.context })
+          if (pending.value?.id === turn.request_id && turn.status !== 'processing') {
+            const link = activeLink.value
+            if (link?.id === id) rememberReceipt(link.scope, link.routeKey, id, turn.context_hash, turn.request_id, true)
+            pending.value = undefined; question.value = ''; notice.value = ''
+          }
+        }
+      })
+    } finally { reading = false }
+  }, 4000)
+  cleanup(() => { clearInterval(interval); controller.abort() })
+})
+async function readDiscussion(link: DiscussionLink) {
+  cancelHistory()
+  const request = new AbortController(), epoch = session.epoch.value
+  historyController = request
+  historyTarget.value = link
+  const valid = () => !request.signal.aborted && epoch === session.epoch.value
+  const endpoint = `sessions/${link.id}`
+  function signal() { return AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) }
+  historyLoading.value = true
+  try {
+    const value = await copilotRequest<CopilotSession>(endpoint, undefined, signal())
+    if (!valid()) return
+    if (value.session_id !== link.id || value.context_hash !== link.contextHash || !value.context || !sameCopilotScope(value.context, link.scope)) {
+      throw new Error('原回执与保存的页面或对象不匹配。')
+    }
+    const archived = value.history_only === true
+    const receiptIds = link.pendingId && (archived || !link.active) ? [...link.receipts, link.pendingId] : link.receipts
+    const loaded: CopilotTurn[] = []
+    for (let index = 0; index < receiptIds.length; index += 4) {
+      const batch = await Promise.allSettled(receiptIds.slice(index, index + 4).map(async id => {
+        const turn = await copilotRequest<CopilotTurn>(`${endpoint}/messages/${id}`, undefined, signal())
+        if (turn.session_id === link.id && turn.request_id === id && turn.context_hash === link.contextHash && turn.status !== 'processing') return { ...turn, context: turn.context ?? value.context }
+        throw new Error('读取到的回执与原问题不匹配。')
+      }))
+      if (!valid()) return
+      for (const result of batch) if (result.status === 'fulfilled') loaded.push(result.value)
+    }
+    if (loaded[0]) nameDiscussion(link.id, loaded[0].question)
+    const partial = loaded.length !== receiptIds.length
+    if (archived) {
+      historyTurns.value = loaded; historyPartial.value = partial
+      if (link.active) archiveDiscussion(link.id)
+      historyView.value = link
+    }
+    else {
+      const switching = conversation.value?.session_id !== link.id
+      const recovered = loaded.find(turn => turn.request_id === link.pendingId)
+      if (recovered) rememberReceipt(link.scope, link.routeKey, link.id, link.contextHash, recovered.request_id, true)
+      else activateDiscussion(link.id)
+      historyView.value = undefined; historyTurns.value = []; source.value = undefined
+      conversation.value = value; turns.value = loaded; currentPartial.value = partial
+      if (switching) { question.value = ''; error.value = ''; receiptMissing.value = false }
+      pending.value = link.pendingId && !recovered ? { id: link.pendingId } : undefined
+      notice.value = pending.value ? '原问题的状态待确认，可直接查询原回执。' : '已恢复原对话。'
+      if (pending.value) showActivity('uncertain')
+    }
+    historyTarget.value = undefined
+  } catch (cause) {
+    if (valid()) historyError.value = (cause as Error).message
+  } finally { if (valid()) historyLoading.value = false }
+}
+function resumeCurrent() {
+  if (!session.identity.value || protectedPage.value) return
+  loadDiscussions()
+  if (activeLink.value && !conversation.value && !historyView.value && !historyLoading.value) {
+    void readDiscussion(activeLink.value)
+  }
+}
 async function draft(text: string) {
-  if (locked.value || historyView.value || protectedPage.value) return
+  if (locked.value || historyError.value || historyView.value || protectedPage.value) return
   question.value = text; await nextTick(); composerField.value?.focus()
 }
 function newDiscussion() {
   if (locked.value || protectedPage.value) return
-  if (conversation.value && turns.value.length) {
-    const item = { id:conversation.value.session_id, title:turns.value[0]!.question.slice(0,80), turns:[...turns.value], recordedAt:Date.now() }
-    discussions.value = [item,...discussions.value.filter(d => d.id !== item.id)].slice(0,4)
-  }
+  if (activeLink.value) activateDiscussion()
+  cancelHistory()
   sequence++; controller?.abort(); navigationController?.abort()
-  conversation.value = undefined; turns.value = []; source.value = undefined; historyView.value = undefined; historyPicker.value = false; error.value = ''; notice.value = ''; copyMessage.value = ''; copied.value = ''
+  conversation.value = undefined; turns.value = []; currentPartial.value = false; source.value = undefined; historyView.value = undefined; historyTurns.value = []; historyPicker.value = false; error.value = ''; notice.value = ''
+  showActivity('idle')
   invalidateCopy()
+}
+function stopWaiting() {
+  if (!receiptMissing.value || historyBlocked.value || !pending.value) return
+  pending.value = undefined; receiptMissing.value = false; question.value = ''
+  newDiscussion()
+  notice.value = '原请求已留在最近讨论。你可以在这里发起新对话。'
 }
 function viewDiscussion(id: string) {
-  if (locked.value) return
-  historyView.value = discussions.value.find(d => d.id === id); historyPicker.value = false; source.value = undefined; copyMessage.value = ''; copied.value = ''
+  if (historyBlocked.value || protectedPage.value) return
+  const link = discussions.value.find(item => item.id === id)
+  if (!link) return
+  if (conversation.value?.session_id === id) { historyPicker.value = false; returnToCurrent(); return }
+  showActivity('idle')
+  historyPicker.value = false; source.value = undefined
   invalidateCopy()
+  void readDiscussion(link)
 }
-function returnToCurrent() { historyView.value = undefined; source.value = undefined; invalidateCopy() }
+function returnToCurrent() {
+  cancelHistory(); historyView.value = undefined; historyTurns.value = []; source.value = undefined; invalidateCopy()
+  if (pending.value) showActivity('uncertain')
+  resumeCurrent()
+}
+async function toggleHistory() {
+  historyPicker.value = !historyPicker.value
+  if (!historyPicker.value) return
+  source.value = undefined
+  await nextTick()
+  if (thread.value) thread.value.scrollTop = 0
+}
+function retryHistory() {
+  if (historyTarget.value) void readDiscussion(historyTarget.value)
+  else if (historyView.value) void readDiscussion(historyView.value)
+  else resumeCurrent()
+}
 async function copyTurn(turn: CopilotTurn) {
   if (!turn.answer) return
   const token = ++copySequence, contextToken = sequence, epoch = session.epoch.value
@@ -106,7 +353,8 @@ async function copyTurn(turn: CopilotTurn) {
   const text = [
     ...sections.flatMap(group => turn.answer![group.key].length ? [group.title,...turn.answer![group.key].map(line => line.text)] : []),
     ...(turn.answer.missing_evidence.length ? ['尚缺证据',...turn.answer.missing_evidence.map(line => typeof line === 'string' ? line : line.text)] : []),
-    '引用来源：',...turn.sources.map(s => `${s.title} · ${s.source_id}`),'AI解释待核对，不能替代原SQL与规则结论。',
+    ...(turn.sources.length ? ['引用来源', ...turn.sources.map(s => `${s.title} · ${s.source_id}`)] : []),
+    ...(!turn.answer_scope ? ['AI解释待核对，不能替代原SQL与规则结论。'] : []),
   ].join('\n')
   try {
     if (!navigator.clipboard?.writeText) throw new Error('clipboard_unavailable')
@@ -115,39 +363,94 @@ async function copyTurn(turn: CopilotTurn) {
   } catch { if (token === copySequence && contextToken === sequence && epoch === session.epoch.value) copyMessage.value = '复制失败，请选择文本手动复制。' }
 }
 async function ask(receiptOnly = false) {
-  if (busy.value || acting.value || !session.identity.value || protectedPage.value || historyView.value) return
-  if (!receiptOnly && (!question.value.trim() || !access.value?.enabled)) return
-  const token = ++sequence, epoch = session.epoch.value, path = route.fullPath, target = selected.value, targetPage = page.value, other = comparison.value
-  const valid = () => token === sequence && epoch === session.epoch.value && path === route.fullPath
-  controller?.abort(); controller = new AbortController(); busy.value = true; error.value = ''; source.value = undefined
+  if (busy.value || historyLoading.value || historyError.value || acting.value || !session.identity.value || protectedPage.value || historyView.value) return
+  if (receiptOnly && !pending.value) return
+  const text = pending.value ? pending.value.question : question.value.trim()
+  if (!receiptOnly && (!text || !canSend.value)) return
+  const token = ++sequence, epoch = session.epoch.value
+  const hostedSession = route.params.hostedSessionId
+  const submitted = pending.value?.context ?? {
+    scope: scope.value, routeKey: routeKey.value,
+    hostedSession: typeof hostedSession === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(hostedSession) ? hostedSession : undefined,
+  }
+  const valid = () => token === sequence && epoch === session.epoch.value
+  controller?.abort()
+  const requestController = new AbortController()
+  controller = requestController
+  busy.value = true; error.value = ''; receiptMissing.value = false; source.value = undefined
+  const sendingAt = performance.now()
+  showActivity(receiptOnly ? 'checking' : 'sending')
   try {
+    const hash = await catalogHash
+    if (!valid()) return
     if (!conversation.value) {
-      const created = await copilotRequest<CopilotSession>('sessions', { request_id: crypto.randomUUID(), page: targetPage, catalog_hash: await catalogHash, object_kind: target?.kind ?? null, object_id: target?.id ?? null, comparison_run_id: other ?? null }, controller.signal)
+      const created = await copilotRequest<CopilotSession>('sessions', { request_id: crypto.randomUUID(), catalog_hash: hash, ...submitted.scope }, requestController.signal)
       if (!valid()) return
       conversation.value = created
     }
     const current = conversation.value
-    if (!pending.value) pending.value = { id: crypto.randomUUID(), question: question.value.trim() }
+    if (!pending.value) pending.value = { id: crypto.randomUUID(), question: text, context: submitted }
     const request = pending.value
+    if (!receiptOnly) rememberReceipt(submitted.scope, submitted.routeKey, current.session_id, current.context_hash, request.id, false)
     const endpoint = `sessions/${current.session_id}/messages`
-    const value = receiptOnly ? await copilotRequest<CopilotTurn>(`${endpoint}/${request.id}`, undefined, controller.signal) : await copilotRequest<CopilotTurn>(endpoint, { request_id:request.id, context_hash:current.context_hash, question:request.question }, controller.signal)
-    if (!valid() || value.session_id !== current.session_id || value.context_hash !== current.context_hash) return
-    addTurn(value)
-    if (value.status !== 'processing') { pending.value = undefined; question.value = '' }
-    else notice.value = '原问题仍在处理，请稍后查询原回执。'
+    const response = receiptOnly
+      ? copilotRequest<CopilotTurn>(`${endpoint}/${request.id}`, undefined, requestController.signal)
+      : copilotRequest<CopilotTurn>(endpoint, {
+        request_id: request.id, context_hash: current.context_hash, question: request.question,
+        context: { ...submitted.scope, catalog_hash: hash }, hosted_session_id: submitted.hostedSession,
+      }, requestController.signal)
+    if (!receiptOnly) {
+      // Give the standing pose time to register without delaying the actual request.
+      activityTimer = setTimeout(() => {
+        if (valid() && activity.value === 'sending') showActivity('thinking')
+      }, Math.max(0, 180 - (performance.now() - sendingAt)))
+    }
+    const value = await response
+    if (!valid()) return
+    if (value.session_id !== current.session_id || value.context_hash !== current.context_hash || value.request_id !== request.id ||
+        request.context && value.context && !sameCopilotScope(request.context.scope, value.context)) {
+      throw new Error('返回回执与当前问题不匹配。')
+    }
+    addTurn({ ...value, context: value.context ?? request.context?.scope ?? current.context })
+    nameDiscussion(current.session_id, value.question)
+    if (value.status === 'processing') {
+      notice.value = '原问题仍在处理，请稍后查询原回执。'
+      showActivity('uncertain')
+    } else {
+      rememberReceipt(submitted.scope, submitted.routeKey, current.session_id, current.context_hash, request.id, true)
+      pending.value = undefined; question.value = ''
+      notice.value = ''
+      showActivity(value.status === 'completed' && (value.answer || value.task) ? 'answered' : 'failed', 2200)
+    }
     void loadAccess()
-  } catch (e) { if (valid()) error.value = `${(e as Error).message} 请查询原问题回执，勿另建请求重复计费。` }
+  } catch (e) {
+    if (!valid()) return
+    error.value = (e as Error).message
+    if (!receiptOnly && e instanceof CopilotRequestError && e.code === 'copilot_turn_rejected' && pending.value && conversation.value) {
+      clearPendingReceipt(conversation.value.session_id, pending.value.id)
+      pending.value = undefined
+      showActivity('failed', 2200)
+      return
+    }
+    if (pending.value) {
+      showActivity('uncertain')
+      receiptMissing.value = receiptOnly && e instanceof CopilotRequestError &&
+        e.status === 404 && ['copilot_turn_missing', 'copilot_session_missing'].includes(e.code ?? '')
+      error.value += receiptMissing.value ? ' 可以稍后再查，或结束等待并保留原请求。' : ' 请查询原问题回执，勿另建请求重复计费。'
+    } else showActivity('failed', 2200)
+  }
   finally { if (valid()) busy.value = false }
 }
-async function navigate(id: string, locate?: Source) {
-  if (acting.value || busy.value) return
-  const token = sequence, epoch = session.epoch.value, path = route.fullPath, target = selected.value
+async function navigate(id: string, locate?: Source, original = scope.value) {
+  if (acting.value || busy.value || historyView.value || historyLoading.value || protectedPage.value) return
+  const token = sequence, epoch = session.epoch.value, path = route.fullPath
+  const target = original.object_kind && original.object_id ? { kind: original.object_kind, id: original.object_id } : undefined
   acting.value = id; error.value = ''
   navigationController?.abort(); navigationController = new AbortController()
   try {
-    const decision = await guidanceGet<GuideDecision>('actions', page.value, target, id, navigationController.signal)
+    const decision = await guidanceGet<GuideDecision>('actions', original.page, target, id, navigationController.signal)
     if (token !== sequence || epoch !== session.epoch.value || path !== route.fullPath) return
-    if (decision.page !== page.value || decision.catalog_hash !== await catalogHash) throw new Error('来源版本已变化，请重新核对。')
+    if (decision.page !== original.page || decision.catalog_hash !== await catalogHash) throw new Error('来源版本已变化，请重新核对。')
     const destination = checkedRoute(id,decision,target)
     if (locate) {
       const run = decision.selection?.run_id, event = locate.locator?.first_error_event_id ?? locate.locator?.event_ids?.[0]
@@ -164,13 +467,21 @@ async function navigate(id: string, locate?: Source) {
   finally { if(token === sequence) acting.value = '' }
 }
 let citationTrigger: HTMLElement | undefined
-function cite(turn: CopilotTurn, id: string) {
-  citationTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+function cite(turn: CopilotTurn, id: string, event: MouseEvent) {
+  citationTrigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
+  sourceScope.value = turn.context
   source.value = turn.sources.find(s => s.source_id === id)
 }
 async function closeSource() {
-  source.value = undefined; await nextTick()
-  if (citationTrigger?.isConnected) citationTrigger.focus({ preventScroll: true })
+  const trigger = citationTrigger
+  source.value = undefined
+  await nextTick()
+  // The narrow layout shows the conversation again after the evidence pane leaves the grid.
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (!active.value || source.value) return
+    const target = trigger?.isConnected ? trigger : thread.value
+    target?.focus({ preventScroll: true })
+  }))
 }
 const sourcePane = ref<HTMLElement>()
 watch(source, async value => {
@@ -178,77 +489,298 @@ watch(source, async value => {
   if (value && source.value === value && active.value) sourcePane.value?.focus({ preventScroll: true })
 })
 const thread = ref<HTMLElement>()
-watch([() => turns.value.length, busy], async () => {
+watch([() => turns.value.at(-1), busy], async () => {
   await nextTick()
-  if (active.value && thread.value) thread.value.scrollTop = thread.value.scrollHeight
+  const viewport = thread.value
+  if (!active.value || !viewport || historyView.value) return
+  const latest = Array.from(viewport.querySelectorAll('.copilot-turn')).at(-1)
+  if (busy.value || !latest) viewport.scrollTop = viewport.scrollHeight
+  else viewport.scrollTop += latest.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 14
 })
 watch(historyView, async () => { await nextTick(); if (thread.value) thread.value.scrollTop = historyView.value ? 0 : thread.value.scrollHeight })
 </script>
 <template>
   <section class="copilot-panel" :class="{ 'copilot-has-source': !!source }" aria-label="平台测试助手">
     <header class="copilot-context">
-      <div><strong>{{ entry.title }}</strong><span v-if="selected">{{ contextLabel }}</span><small v-if="comparison">对比 {{ comparison.slice(0,8) }}</small></div>
-      <div class="copilot-context-actions"><ElButton v-if="!protectedPage && (turns.length || historyView)" text :disabled="locked || !discussions.length" :aria-expanded="historyPicker" aria-controls="copilot-recent" @click="historyPicker = !historyPicker">最近讨论</ElButton><ElButton v-if="!protectedPage" text :disabled="locked" @click="newDiscussion"><Plus aria-hidden="true" />新建对话</ElButton><ElButton text @click="openGuide('page')">使用指引</ElButton><ElButton text @click="openGuide('terms')">查术语</ElButton><InfoHint label="测试助手职责" text="只读解释当前页面和明确选中的开发对象；不会运行测试、修改环境或确认预约。AI结论仍需对照来源人工核对。" /></div>
+      <div class="copilot-context-name"><LocateFixed aria-hidden="true" /><div><strong>{{ historyScopeLabel ?? pageCaption }}</strong><span v-if="selected && !historyView">{{ contextLabel }}</span><small v-if="comparison && !historyView">对比 {{ comparison.slice(0,8) }}</small></div></div>
+      <div class="copilot-context-actions"><ElButton v-if="!protectedPage && recent.length" text :disabled="historyBlocked" :aria-expanded="historyPicker" aria-controls="copilot-recent" @click="toggleHistory"><Clock aria-hidden="true" />最近讨论</ElButton><ElButton v-if="!protectedPage" text :disabled="locked" @click="newDiscussion"><Plus aria-hidden="true" />新建对话</ElButton><ElButton text @click="openGuide('page')">使用指引</ElButton><ElButton text @click="openGuide('terms')">查术语</ElButton><InfoHint label="测试助手职责" text="发消息可以请小狐狸推荐用例、保存自建 Agent 对话或预检并运行指定用例。预约、退款等业务确认仍由你在运行证据页处理。" /></div>
     </header>
-    <div ref="thread" class="copilot-thread" role="region" aria-label="助手对话记录" :aria-busy="busy">
-      <p v-if="notice" class="copilot-notice" role="status">{{ notice }}</p>
-      <section v-if="historyPicker" id="copilot-recent" class="copilot-recent-picker" aria-label="切换最近讨论"><button v-for="item in recent" :key="item.id" type="button" :disabled="locked" @click="viewDiscussion(item.id)">{{ item.title }}<small>{{ item.count }}轮</small></button></section>
-      <p v-if="historyView" class="copilot-history-notice" role="status">历史讨论 · 只读快照</p>
-      <div v-if="!session.identity.value" class="copilot-empty"><h3>登录后询问当前对象</h3><ElButton @click="openGuide('page')">阅读基础指引</ElButton></div>
+    <div ref="thread" class="copilot-thread" role="region" aria-label="助手对话记录" tabindex="0">
+      <p v-if="notice && !historyView && !protectedPage" class="copilot-notice" role="status">{{ notice }}</p>
+      <section v-if="historyPicker && !protectedPage" id="copilot-recent" class="copilot-recent-picker" aria-label="切换最近讨论">
+        <h3>最近讨论</h3>
+        <button v-for="item in recent" :key="item.id" type="button" :disabled="historyBlocked" @click="viewDiscussion(item.id)">
+          <Clock aria-hidden="true" />
+          <span><strong>{{ item.title }}</strong><small>{{ item.scopeLabel }} · {{ discussionTime.format(item.recordedAt) }}</small></span>
+          <small>{{ item.current ? '当前' : item.hasPending ? '回执待查' : `${item.count} 轮` }}</small>
+        </button>
+      </section>
+      <p v-if="historyView && !protectedPage" class="copilot-history-notice" role="status">历史讨论 · 只读快照</p>
+      <div v-if="!protectedPage && (historyView ? historyPartial : currentPartial)" class="copilot-notice" role="status">部分原回执暂不可读取，已显示可核对的记录。<ElButton v-if="historyView && !historyLoading" text @click="retryHistory">再次查证</ElButton></div>
+      <div v-if="historyLoading && !protectedPage" class="copilot-history-feedback" role="status">正在读取原对话和引用…</div>
+      <div v-else-if="historyError && !protectedPage" class="copilot-history-feedback"><p role="alert" class="copilot-error">{{ historyError }}</p><ElButton @click="retryHistory">重试读取原对话</ElButton><ElButton v-if="conversation" text @click="returnToCurrent">返回当前对话</ElButton></div>
+      <div v-else-if="!session.identity.value" class="copilot-empty"><h3>登录后询问当前对象</h3><ElButton @click="openGuide('page')">阅读基础指引</ElButton></div>
       <template v-else>
         <div v-if="protectedPage && !displayTurns.length" class="copilot-empty"><h3>独立标注保持独立</h3><p>只提供通用指引，不读取待标样本或推荐标签。</p></div>
-        <CopilotHome v-else-if="!displayTurns.length" :page="page" :selected="selected" :comparison="comparison" :context="contextLabel" :access="access" :checking="loading" :fresh="accessFresh" :locked="locked" :prompts="prompts" :quick-actions="quickActions" :recent="recent" @draft="draft" @navigate="navigate" @review="viewDiscussion" />
+        <p v-else-if="historyView && !displayTurns.length" class="copilot-notice">这段对话暂无可显示的回执。<template v-if="historyView.pendingId">原问题标识 <code>{{ historyView.pendingId }}</code></template></p>
+        <CopilotHome v-else-if="!displayTurns.length && !waitingLabel" :page="page" :activity="activity" :selected="selected" :comparison="comparison" :access="access" :checking="loading" :fresh="accessFresh" :locked="locked" :prompts="prompts" :quick-actions="quickActions" :recent="historyPicker ? [] : recent.slice(0,4)" @draft="draft" @navigate="navigate" @review="viewDiscussion" />
         <article v-for="turn in displayTurns" :key="turn.request_id" class="copilot-turn" :data-status="turn.status">
           <div class="copilot-question">{{ turn.question }}</div>
           <div class="copilot-result">
-            <div class="copilot-result-heading"><strong>{{ turn.mode === 'deterministic' ? '基础指引' : turn.mode === 'offline_control' ? '离线控制' : 'AI解释' }}</strong><div class="copilot-result-tools"><ElButton v-if="turn.answer" text size="small" @click="copyTurn(turn)"><CopyDocument aria-hidden="true" />{{ copied === turn.request_id ? '已复制' : '复制回答' }}</ElButton><ElTag size="small" :type="turn.status === 'completed' ? 'info' : 'warning'">{{ turn.status === 'completed' ? '待核对' : turn.status === 'processing' ? '处理中' : '未生成有效回答' }}</ElTag></div></div>
+            <div class="copilot-result-heading">
+              <div class="copilot-answer-author"><AssistantFox :pose="turn.status === 'processing' ? 'inspect' : 'awake'" /><div><strong>小狐狸</strong><small>{{ answerLabel(turn) }}</small></div></div>
+              <div class="copilot-result-tools"><ElTag v-if="!turn.answer_scope || turn.status !== 'completed'" size="small" :type="turn.status === 'completed' ? 'info' : 'warning'">{{ turn.task ? (taskStates[turn.task.state] ?? '待核对') : turn.status === 'completed' ? '待核对' : turn.status === 'processing' ? '处理中' : '未生成有效回答' }}</ElTag><ElButton v-if="turn.answer" text size="small" class="copilot-copy" @click="copyTurn(turn)"><CopyDocument aria-hidden="true" />{{ copied === turn.request_id ? '已复制' : '复制回答' }}</ElButton></div>
+            </div>
             <p v-if="turn.error" role="status">{{ turn.error }}</p>
-            <template v-if="turn.answer">
-              <section v-for="group in sections" :key="group.key" class="copilot-answer-group"><template v-if="turn.answer[group.key].length"><h3 v-if="group.title">{{ group.title }}</h3><div v-for="(line,index) in turn.answer[group.key]" :key="index" class="copilot-statement"><p>{{ line.text }}<button v-for="id in [...new Set(line.citations)]" :key="id" type="button" class="copilot-citation" :aria-label="`查看引用：${turn.sources.find(s => s.source_id === id)?.title ?? id}`" @click="cite(turn,id)">[{{ sourceNumber(turn,id) }}]</button></p></div></template></section>
-              <section v-if="turn.answer.missing_evidence.length" class="copilot-missing"><h3>尚缺证据</h3><ul><li v-for="(line,index) in turn.answer.missing_evidence" :key="index">{{ typeof line === 'string' ? line : line.text }}<template v-if="typeof line !== 'string'"><button v-for="id in [...new Set(line.citations)]" :key="id" type="button" class="copilot-citation" :aria-label="`查看缺失证据引用：${turn.sources.find(s => s.source_id === id)?.title ?? id}`" @click="cite(turn,id)">[{{ sourceNumber(turn,id) }}]</button></template></li></ul></section>
-              <div v-if="citedSources(turn).length" class="copilot-source-list" aria-label="回答引用来源"><button v-for="item in citedSources(turn)" :key="item.source_id" type="button" class="copilot-source-link" :aria-label="`查看来源 ${sourceNumber(turn,item.source_id)}：${item.title}`" @click="cite(turn,item.source_id)">[{{ sourceNumber(turn,item.source_id) }}] {{ item.title }}</button></div>
-              <div class="copilot-actions"><ElButton v-for="id in turn.answer.action_ids" :key="id" size="small" :disabled="!!acting" @click="navigate(id)">{{ catalog.actions[id]?.label ?? '不可用动作' }}</ElButton></div>
+            <template v-if="turn.task">
+              <p role="status">{{ turn.task.summary }}</p>
+              <ul v-if="turn.task.candidates?.length" class="copilot-answer-group">
+                <li v-for="item in turn.task.candidates" :key="item.id" class="copilot-candidate">
+                  <RouterLink class="ac-action" :to="{ path:'/library', query:{ guide_case:item.id } }">{{ item.key }} · {{ item.title }}</RouterLink>
+                  <ElButton v-if="!historyView && turn.request_id === turns.at(-1)?.request_id" size="small" :disabled="locked" :aria-label="`选用 ${item.key}`" @click="draft(item.key)">选用</ElButton>
+                </li>
+              </ul>
+              <ul v-if="turn.task.items?.length" class="copilot-answer-group">
+                <li v-for="item in turn.task.items" :key="item.id">{{ item.key }} · {{ item.status === 'failed' ? '规则未通过' : statuses[item.status] ?? '待核对' }}</li>
+              </ul>
+              <div v-if="turn.task.run_id || turn.task.case_id" class="copilot-actions">
+                <RouterLink v-if="turn.task.run_id" class="ac-action" :to="'/runs/' + turn.task.run_id">查看运行证据<Right aria-hidden="true" /></RouterLink>
+                <RouterLink v-else class="ac-action" :to="{ path:'/library', query:{ guide_case:turn.task.case_id } }">{{ turn.task.kind === 'save_case' ? '查看已保存的用例' : '查看用例' }}<Right aria-hidden="true" /></RouterLink>
+              </div>
             </template>
-            <details v-if="turn.sources.length" class="copilot-evidence"><summary>取证过程与来源 · {{ turn.trace.length }}项</summary><ol><li v-for="(step,index) in turn.trace" :key="index"><button type="button" @click="cite(turn,step.source_id)">{{ step.label }}</button><span>只读</span></li></ol></details>
+            <template v-if="turn.answer">
+              <p v-if="turn.answer_scope === 'web' && !turn.answer.facts.length" role="status">{{ turn.answer.missing_evidence[0] }}</p>
+              <section v-for="group in mainSections" :key="group.key" class="copilot-answer-group" :data-section="group.key" v-show="turn.answer[group.key].length">
+                <h3 v-if="turn.answer_scope !== 'general'">{{ turn.answer_scope === 'web' ? '搜索结果' : group.title }}</h3>
+                <div v-for="(line,index) in turn.answer[group.key]" :key="index" class="copilot-statement">
+                  <p>{{ line.text }}<button v-for="id in [...new Set(line.citations)]" :key="id" type="button" class="copilot-citation" :aria-label="`查看引用：${turn.sources.find(s => s.source_id === id)?.title ?? id}`" @click="cite(turn,id,$event)">[{{ sourceNumber(turn,id) }}]</button></p>
+                </div>
+              </section>
+              <div v-if="!historyView && turn.answer.action_ids.length" class="copilot-actions"><ElButton v-for="(id, index) in turn.answer.action_ids" :key="id" size="small" :type="index === 0 ? 'primary' : 'default'" :disabled="!!acting" @click="navigate(id, undefined, turn.context)">{{ catalog.actions[id]?.label ?? '不可用动作' }}<Right aria-hidden="true" /></ElButton></div>
+              <details v-if="!turn.answer_scope && (turn.answer.possible_causes.length || turn.answer.missing_evidence.length)" class="copilot-evidence copilot-uncertainty">
+                <summary>可能原因与待核对项 <ArrowDown aria-hidden="true" /></summary>
+                <section v-if="turn.answer.possible_causes.length" class="copilot-answer-group"><h3>可能原因</h3><div v-for="(line,index) in turn.answer.possible_causes" :key="index" class="copilot-statement"><p>{{ line.text }}<button v-for="id in [...new Set(line.citations)]" :key="id" type="button" class="copilot-citation" :aria-label="`查看引用：${turn.sources.find(s => s.source_id === id)?.title ?? id}`" @click="cite(turn,id,$event)">[{{ sourceNumber(turn,id) }}]</button></p></div></section>
+                <section v-if="turn.answer.missing_evidence.length" class="copilot-missing"><h3>尚缺证据</h3><ul><li v-for="(line,index) in turn.answer.missing_evidence" :key="index">{{ typeof line === 'string' ? line : line.text }}<template v-if="typeof line !== 'string'"><button v-for="id in [...new Set(line.citations)]" :key="id" type="button" class="copilot-citation" :aria-label="`查看缺失证据引用：${turn.sources.find(s => s.source_id === id)?.title ?? id}`" @click="cite(turn,id,$event)">[{{ sourceNumber(turn,id) }}]</button></template></li></ul></section>
+              </details>
+            </template>
+            <details v-if="turn.sources.length" class="copilot-evidence"><summary><Collection aria-hidden="true" />取证过程与来源 · {{ turn.sources.length }}项 <ArrowDown aria-hidden="true" /></summary>
+              <div v-if="citedSources(turn).length" class="copilot-source-list" aria-label="回答引用来源"><button v-for="item in citedSources(turn)" :key="item.source_id" type="button" class="copilot-source-link" :aria-label="`查看来源 ${sourceNumber(turn,item.source_id)}：${item.title}`" @click="cite(turn,item.source_id,$event)">[{{ sourceNumber(turn,item.source_id) }}] {{ item.title }}</button></div>
+              <ol><li v-for="(step,index) in turn.trace" :key="index"><button type="button" @click="cite(turn,step.source_id,$event)">{{ step.label }}</button><span>只读</span></li></ol>
+            </details>
             <details v-if="turn.calls.length" class="copilot-evidence"><summary>调用明细 · {{ turn.calls.length }}次</summary><div v-for="call in turn.calls" :key="call.call_id"><p>{{ call.model_requested }} · {{ call.status }}</p><p v-if="call.usage">输入 {{ call.usage.input_tokens }} / 输出 {{ call.usage.output_tokens }} token</p><p v-else>用量未知，预留保留。</p></div><small>费用为峰值估算，不是供应商账单。</small></details>
             <details v-if="turn.embedding" class="copilot-evidence"><summary>语义检索用量</summary><p>文本向量 · {{ turn.embedding.status }}</p><p v-if="turn.embedding.usage">输入 {{ turn.embedding.usage.total_tokens }} token，独立于对话费用计量。</p><p v-else-if="turn.embedding.status === 'paused'">已暂停新向量请求，请核对原请求。</p><p v-else-if="turn.embedding.status === 'unavailable'">向量服务不可用，本轮没有可确认的向量用量。</p><p v-else>用量未知，未自动重复发送。</p></details>
           </div>
         </article>
-        <div v-if="turns.length && !historyView && !protectedPage" class="copilot-followups" aria-label="继续追问"><button v-for="text in followups" :key="text" type="button" :disabled="locked" @click="draft(text)">{{ text }}</button></div>
+        <div v-if="waitingLabel && !historyView && !protectedPage" class="copilot-waiting">
+          <div v-if="waitingQuestion" class="copilot-pending-question">{{ waitingQuestion }}</div>
+          <AgentReplyPending :label="waitingLabel" tone="assistant"><template #icon><AssistantFox :activity="activity" /></template></AgentReplyPending>
+        </div>
+        <div v-if="turns.length && followups.length && !historyView && !protectedPage && !waitingLabel" class="copilot-followups" aria-label="继续追问"><button v-for="text in followups" :key="text" type="button" :disabled="locked" @click="draft(text)">{{ text }}</button></div>
       </template>
-      <p v-if="copyMessage" class="copilot-copy-message" role="status">{{ copyMessage }}</p>
-      <p v-if="error" class="copilot-error" role="alert">{{ error }}</p>
-      <p v-if="busy" class="copilot-working" role="status"><span />正在核对问题与证据…</p>
+      <p v-if="copyMessage && !protectedPage" class="copilot-copy-message" role="status">{{ copyMessage }}</p>
+      <p v-if="error && !historyView && !protectedPage" class="copilot-error" role="alert">{{ error }}</p>
     </div>
-    <section v-if="source" ref="sourcePane" class="copilot-source" aria-label="引用证据" tabindex="-1">
+    <section v-if="source" ref="sourcePane" class="copilot-source" aria-label="引用证据" tabindex="-1" @keydown.esc.stop.prevent="closeSource">
       <div class="copilot-source-heading"><h3>{{ source.title }}</h3><ElButton size="small" @click="closeSource">收起证据</ElButton></div>
-      <p>采集 {{ new Date(source.observed_at).toLocaleTimeString('zh-CN', { hour12: false }) }} · {{ Date.parse(source.expires_at) < now ? '历史快照，状态需重新核对' : '本轮快照' }}</p>
+      <p>采集 {{ new Date(source.observed_at).toLocaleString('zh-CN', { hour12: false }) }} · {{ historyView || Date.parse(source.expires_at) < now ? '历史快照，状态需重新核对' : '本轮快照' }}</p>
       <CopilotSourceContent :content="source.content" />
       <details><summary>来源标识与校验值</summary><code>{{ source.source_id }}<br />{{ source.content_hash }}</code></details>
-      <div class="copilot-actions"><ElButton v-if="source.action_id" size="small" @click="navigate(source.action_id)">打开原页面</ElButton><ElButton v-if="source.action_id === 'run.trace' && source.locator?.event_ids?.length" size="small" @click="navigate('run.trace',source)">定位证据事件</ElButton></div>
+      <RouterLink v-if="!historyView && sourceRoute" class="ac-action" :to="sourceRoute">打开原记录<Right aria-hidden="true" /></RouterLink>
+      <div v-if="!historyView && source.action_id" class="copilot-actions"><ElButton size="small" @click="navigate(source.action_id, undefined, sourceScope)">打开原页面</ElButton><ElButton v-if="source.action_id === 'run.trace' && source.locator?.event_ids?.length" size="small" @click="navigate('run.trace', source, sourceScope)">定位证据事件</ElButton></div>
       <InfoHint label="来源校验边界" text="校验仅确认来源与完整性，不保证AI解释正确。" />
     </section>
-    <footer v-if="historyView" class="copilot-composer copilot-history-footer"><span>历史讨论 · 只读</span><ElButton @click="returnToCurrent">返回当前对话</ElButton></footer>
+    <footer v-if="historyView && !protectedPage" class="copilot-composer copilot-history-footer"><span>历史讨论 · 只读</span><ElButton @click="returnToCurrent">返回当前对话</ElButton></footer>
     <footer v-else-if="session.identity.value && !protectedPage" class="copilot-composer">
       <form @submit.prevent="ask()">
-        <label for="copilot-question" class="copilot-input-label">询问测试助手</label>
-        <ElInput id="copilot-question" ref="composerField" v-model="question" type="textarea" :autosize="{ minRows:3, maxRows:6 }" :maxlength="1500" :disabled="busy || !!pending || !!acting" placeholder="询问当前页面、用例或运行结果…" @keydown.ctrl.enter.prevent="ask()" @keydown.meta.enter.prevent="ask()" />
-        <p v-if="access && !access.enabled" class="copilot-disabled" role="status">{{ access.reason }}</p>
-        <div class="copilot-send">
-          <div class="copilot-budget"><span>对话费用估算 {{ formatCny(cost) }}</span><span v-if="access?.enabled && access.limits.session_microusd !== null">会话费用上限 {{ formatCny((access.limits.session_microusd ?? 100000) / 1000000) }}</span><ElButton text size="small" :disabled="busy" @click="loadAccess">刷新调用状态</ElButton></div>
-          <div class="copilot-send-actions"><template v-if="pending"><ElButton :disabled="busy || !!acting" @click="ask(true)">查询原问题回执</ElButton><ElButton :disabled="busy || !!acting || !access?.enabled" @click="ask(false)">按原标识重试</ElButton></template><ElButton v-else type="primary" native-type="submit" :loading="busy" :disabled="loading || !!acting || !access?.enabled || !question.trim()">询问AI</ElButton></div>
+        <div class="copilot-input-shell">
+          <label for="copilot-question" class="copilot-input-label">询问测试助手</label>
+          <ElInput id="copilot-question" ref="composerField" v-model="composerText" type="textarea" resize="none" :autosize="{ minRows:1, maxRows:5 }" :maxlength="1500" :disabled="locked || !!historyError" :placeholder="access?.tasks_enabled ? '询问平台、交代测试任务，或聊点日常…' : '输入你的问题…'" @input="noteTyping" @compositionstart="noteComposition" @compositionupdate="noteComposition" @keydown.enter="sendOnCommandEnter($event, ask)" />
+          <div class="copilot-send-actions">
+            <template v-if="pending && !busy"><ElButton :disabled="!!acting" @click="ask(true)">查询原问题回执</ElButton><ElButton v-if="pending.question" :disabled="!!acting || !canSend" @click="ask(false)">按原标识重试</ElButton><ElButton v-if="receiptMissing" :disabled="!!acting" @click="stopWaiting">结束等待</ElButton></template>
+            <template v-else>
+              <ElButton type="primary" native-type="submit" :icon="ArrowUp" :disabled="locked || loading || !!historyError || !canSend || !question.trim()">{{ submitText }}</ElButton>
+            </template>
+          </div>
         </div>
+        <p v-if="access && !access.enabled" class="copilot-disabled" role="status">{{ access.tasks_enabled ? '模型问答暂不可用。可继续使用测试指令和基础指引。' : access.reason }}</p>
+        <p v-if="access?.tasks_enabled" class="copilot-disabled">选好对象和用例并通过预检后，小狐狸会创建运行。被测模型可能计费。</p>
+        <div class="copilot-budget"><span>对话费用估算 {{ formatCny(cost) }}</span><span v-if="access?.enabled && access.limits.session_microusd !== null">会话费用上限 {{ formatCny((access.limits.session_microusd ?? 100000) / 1000000) }}</span><ElButton text size="small" :disabled="busy" @click="loadAccess">刷新调用状态</ElButton></div>
       </form>
     </footer>
   </section>
 </template>
 <style scoped>
-.copilot-panel{display:grid;grid-template-areas:"context" "thread" "composer";grid-template-rows:auto minmax(0,1fr) auto;grid-template-columns:minmax(0,1fr);width:100%;height:100%;min-height:0;min-width:0;color:var(--ac-text);background:var(--ac-surface)}.copilot-context{grid-area:context;display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 28px;border-bottom:1px solid var(--ac-border);background:var(--ac-hover)}.copilot-context>div:first-child{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;min-width:0}.copilot-context strong{font-size:13px;color:var(--ac-text)}.copilot-context span,.copilot-context small{font-size:12px;color:var(--ac-muted);overflow-wrap:anywhere}.copilot-context-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}.copilot-context-actions .el-button{margin:0;font-size:12px;padding:5px 8px}.copilot-thread{grid-area:thread;min-height:0;overflow:auto;overscroll-behavior:contain;padding:24px max(28px,calc((100% - 840px)/2));scrollbar-gutter:stable}.copilot-empty{display:grid;place-content:center;min-height:100%;text-align:center}.copilot-empty h3{font-size:18px;margin:0 0 12px}.copilot-empty p{font-size:14px;line-height:1.8;color:var(--ac-muted)}.copilot-prompts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;width:min(620px,100%)}.copilot-prompts button{display:flex;align-items:center;justify-content:space-between;gap:20px;min-height:64px;padding:18px 20px;text-align:left;border:1px solid var(--ac-border);border-radius:12px;background:var(--ac-surface);color:var(--ac-text);font:inherit;font-size:14px;cursor:pointer;transition:border-color .18s,background .18s}.copilot-prompts button:hover{border-color:var(--ac-link);background:var(--ac-hover)}.copilot-prompts svg{width:16px;flex-shrink:0;color:var(--ac-muted)}.copilot-turn{max-width:840px;margin:0 auto 30px}.copilot-question{margin:0 0 22px auto;padding:14px 18px;max-width:85%;width:fit-content;border-radius:14px 14px 4px 14px;background:var(--ac-hover);font-size:15px;line-height:1.8;overflow-wrap:anywhere;white-space:pre-wrap}.copilot-result{font-size:15px;line-height:1.85}.copilot-result-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.copilot-answer-group h3,.copilot-missing h3{font-size:13px;color:var(--ac-muted);margin:20px 0 8px;font-weight:600}.copilot-statement{margin-bottom:14px}.copilot-statement p{margin:0 0 5px;white-space:pre-wrap;overflow-wrap:anywhere}.copilot-citation{display:inline-flex;align-items:center;gap:4px;font:inherit;font-size:12px;color:var(--ac-link);background:transparent;border:0;padding:4px 8px 4px 0;cursor:pointer;text-align:left;overflow-wrap:anywhere;max-width:100%}.copilot-citation svg{width:13px;flex-shrink:0}.copilot-missing{border-left:2px solid var(--ac-border);padding-left:14px}.copilot-missing ul{padding-left:18px}.copilot-actions{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}.copilot-actions .el-button+.el-button{margin:0}.copilot-evidence{margin:14px 0;font-size:12px;color:var(--ac-muted)}.copilot-evidence summary{cursor:pointer}.copilot-evidence ol{list-style:none;padding:0 0 0 14px}.copilot-evidence li{display:flex;align-items:center;justify-content:space-between;border-left:1px solid var(--ac-border);padding:7px 10px}.copilot-evidence button{border:0;background:transparent;color:var(--ac-link);font:inherit;cursor:pointer}.copilot-evidence p{margin:5px 0}.copilot-source{grid-area:source;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;padding:24px;border-left:1px solid var(--ac-border);background:var(--ac-hover)}.copilot-source-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.copilot-source h3{font-size:14px;line-height:1.6;margin:0}.copilot-source p{font-size:12px;line-height:1.8;color:var(--ac-muted)}.copilot-source pre{font-size:12px;line-height:1.8;white-space:pre-wrap;overflow-wrap:anywhere;margin:18px 0}.copilot-source summary{font-size:12px;color:var(--ac-muted);cursor:pointer}.copilot-source code{font-size:11px;overflow-wrap:anywhere}.copilot-has-source{grid-template-columns:minmax(0,1fr) minmax(300px,360px);grid-template-areas:"context context" "thread source" "composer source"}.copilot-composer{grid-area:composer;min-width:0;max-height:calc(var(--assistant-viewport-height,100dvh) * .5);overflow-y:auto;overscroll-behavior:contain;padding:18px max(28px,calc((100% - 840px)/2)) 20px;border-top:1px solid var(--ac-border);background:var(--ac-surface)}.copilot-input-label{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.copilot-composer :deep(.el-textarea__inner){font-size:15px;line-height:1.7;border-radius:12px;padding:14px 16px;resize:none;min-height:min(102px,calc(var(--assistant-viewport-height,100dvh) * .18))!important;max-height:min(190px,calc(var(--assistant-viewport-height,100dvh) * .22))!important;overflow-y:auto!important;background:var(--ac-surface)}.copilot-send{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:12px}.copilot-budget{display:flex;align-items:center;flex-wrap:wrap;gap:5px 12px;color:var(--ac-muted);font-size:11px;line-height:1.7}.copilot-budget .el-button{font-size:11px;margin:0}.copilot-send-actions{display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0}.copilot-send-actions .el-button{margin:0}.copilot-disabled,.copilot-notice{font-size:13px;line-height:1.8;color:var(--ac-muted);overflow-wrap:anywhere}.copilot-notice{margin:0 auto 18px;max-width:840px}.copilot-error{font-size:13px;color:var(--el-color-danger);line-height:1.8;overflow-wrap:anywhere}.copilot-working{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--ac-muted)}.copilot-working span{width:7px;height:7px;background:var(--ac-link);border-radius:50%;animation:working 1s ease-in-out infinite alternate}button:focus-visible{outline:2px solid var(--ac-link);outline-offset:3px}
-@media(max-width:1000px){.copilot-has-source{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto;grid-template-areas:"context" "source" "composer"}.copilot-has-source .copilot-thread{display:none}.copilot-source{border-left:0}.copilot-thread,.copilot-composer{padding-left:24px;padding-right:24px}}
-@media(max-width:760px){.copilot-context{padding:10px 16px;gap:6px;align-items:flex-start}.copilot-context>div:first-child{display:grid;gap:3px}.copilot-context-actions{gap:0}.copilot-context-actions .el-button{padding:5px;font-size:11px}.copilot-thread{padding:20px 16px}.copilot-source{padding:20px 16px}.copilot-composer{padding:12px 16px max(14px,env(safe-area-inset-bottom))}.copilot-composer :deep(.el-textarea__inner){font-size:16px;padding:10px 12px}.copilot-send{gap:10px;align-items:flex-end}.copilot-budget{display:grid;gap:2px}.copilot-budget .el-button{padding:0;justify-content:flex-start;height:auto}.copilot-send-actions{max-width:180px;justify-content:flex-end}.copilot-prompts{grid-template-columns:minmax(0,1fr)}.copilot-question{font-size:14px;max-width:94%}.copilot-result{font-size:14px}.copilot-context strong{font-size:12px}.copilot-context span{font-size:11px}}
-@media(prefers-reduced-motion:reduce){.copilot-working span{animation:none}.copilot-prompts button{transition:none}}@keyframes working{to{opacity:.35}}
+.copilot-panel {
+  display: grid; grid-template: "context" auto "thread" minmax(0, 1fr) "composer" auto / minmax(0, 1fr);
+  width: 100%; min-height: 0; min-width: 0; color: var(--ac-text); background: var(--ac-surface);
+}
+.copilot-context {
+  grid-area: context; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 12px;
+  padding: 6px 15px; border-bottom: 1px solid var(--ac-border); background: var(--ac-surface-soft);
+}
+.copilot-context-name { display: flex; align-items: center; min-width: 0; gap: 7px; }
+.copilot-context-name > svg { width: 15px; height: 15px; flex: none; color: var(--ac-link); }
+.copilot-context-name > div { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 3px 7px; }
+.copilot-context strong { color: var(--ac-ink); font-size: 13px; }
+.copilot-context span, .copilot-context small { font-size: 12px; color: var(--ac-muted); overflow-wrap: anywhere; }
+.copilot-context-actions, .copilot-result-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 5px; }
+.copilot-context-actions { margin-left: auto; justify-content: flex-end; }
+.copilot-context-actions .el-button, .copilot-result-tools .el-button { margin: 0; padding-inline: 5px; font-size: 12px; }
+.copilot-context-actions svg, .copilot-result-tools svg { width: 14px; height: 14px; flex: none; margin-right: 4px; }
 
-.copilot-context{flex-wrap:wrap}.copilot-context-actions{margin-left:auto;flex-wrap:wrap;max-width:100%;justify-content:flex-end}.copilot-context-actions svg{width:14px;height:14px;margin-right:4px}.copilot-result-tools{display:flex;align-items:center;gap:10px}.copilot-result-tools .el-button{font-size:11px;margin:0}.copilot-result-tools svg{width:13px;height:13px;margin-right:4px}.copilot-followups{display:flex;flex-wrap:wrap;gap:8px;margin:0 auto 16px;max-width:840px}.copilot-followups button{padding:7px 11px;border:1px solid var(--ac-border);border-radius:8px;background:var(--ac-surface);color:var(--ac-muted);font:inherit;font-size:12px;cursor:pointer}.copilot-followups button:hover:enabled{color:var(--ac-link);border-color:var(--ac-link)}.copilot-followups button:disabled{opacity:.5;cursor:not-allowed}.copilot-history-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;color:var(--ac-muted)}.copilot-history-notice{font-size:12px;color:var(--ac-muted);border-bottom:1px solid var(--ac-border);padding-bottom:12px;margin:0 0 20px}.copilot-copy-message{font-size:12px;color:var(--ac-muted)}.copilot-recent-picker{display:grid;gap:6px;padding:12px;border:1px solid var(--ac-border);border-radius:10px;background:var(--ac-hover);margin-bottom:16px}.copilot-recent-picker button{display:flex;justify-content:space-between;gap:12px;min-width:0;padding:8px;text-align:left;overflow-wrap:anywhere;border:0;background:var(--ac-surface);color:var(--ac-text);font:inherit;font-size:12px;cursor:pointer}.copilot-recent-picker small{white-space:nowrap;color:var(--ac-muted)}
-.copilot-statement{margin-bottom:10px}.copilot-statement p{margin:0}.copilot-citation{display:inline-flex;align-items:center;justify-content:center;min-width:24px;min-height:24px;padding:0 2px;margin-left:3px;font-size:11px;line-height:1;vertical-align:middle;white-space:nowrap}.copilot-source-list{display:flex;flex-wrap:wrap;gap:6px 14px;margin:16px 0 8px;padding-top:10px;border-top:1px solid var(--ac-border)}.copilot-source-link{border:0;background:transparent;color:var(--ac-link);font:inherit;font-size:12px;text-align:left;padding:4px 0;cursor:pointer;overflow-wrap:anywhere}.copilot-source-link:hover{text-decoration:underline}
-@media(max-width:760px){.copilot-context>div:first-child{display:flex;flex-wrap:nowrap;gap:8px;width:100%}.copilot-context>div:first-child>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.copilot-context-actions{gap:2px}.copilot-context-actions .el-button{font-size:11px;padding:4px}.copilot-result-tools{gap:5px}.copilot-result-tools .el-button{font-size:10px}}
+.copilot-thread {
+  grid-area: thread; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable;
+  padding: 18px max(16px, calc((100% - 788px) / 2));
+  background: radial-gradient(ellipse at 95% 0%, color-mix(in srgb, var(--ac-glass-sky) 16%, transparent), transparent 52%), var(--ac-surface);
+}
+.copilot-thread:focus-visible { outline: 2px solid var(--ac-link); outline-offset: -2px; }
+.copilot-empty { display: grid; min-height: 100%; place-content: center; gap: 8px; text-align: center; }
+.copilot-empty h3 { margin: 0; color: var(--ac-ink); font-size: 18px; }
+.copilot-empty p { margin: 0; color: var(--ac-muted); font-size: 14px; line-height: 1.65; }
+.copilot-turn, .copilot-waiting { max-width: 788px; margin: 0 auto 21px; }
+.copilot-question, .copilot-pending-question {
+  width: fit-content; max-width: 90%; margin: 0 0 10px auto; padding: 10px 13px;
+  border: 1px solid var(--ac-glass-line); border-radius: 14px 14px 5px 14px;
+  background: color-mix(in srgb, var(--ac-glass-sky) 48%, var(--ac-surface));
+  font-size: 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.copilot-result {
+  padding: 13px 15px; border: 1px solid var(--ac-glass-line); border-radius: 15px;
+  background: linear-gradient(155deg, color-mix(in srgb, var(--ac-glass-lilac) 25%, var(--ac-surface)), var(--ac-surface) 51%);
+  box-shadow: inset 0 1px var(--ac-glass-edge); font-size: 14px; line-height: 1.7;
+}
+.copilot-result-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 9px; }
+.copilot-answer-author { display: flex; align-items: center; gap: 7px; --fox-size: 38px; }
+.copilot-answer-author > .assistant-fox { border-radius: 9px; background-color: var(--ac-glass-hover); }
+.copilot-answer-author strong { display: block; color: var(--ac-ink); font-size: 14px; line-height: 1.25; }
+.copilot-answer-author small { color: var(--ac-muted); font-size: 11px; }
+.copilot-result-tools :deep(.el-button) { color: var(--ac-muted); }
+.copilot-answer-group h3, .copilot-missing h3 { margin: 0 0 5px; color: var(--ac-muted); font-size: 12px; font-weight: 650; }
+.copilot-answer-group[data-section=facts] { padding: 7px 10px; border-inline-start: 2px solid var(--ac-glass-line); border-radius: 0 9px 9px 0; background: color-mix(in srgb, var(--ac-surface-soft) 72%, var(--ac-surface)); }
+.copilot-answer-group[data-section=facts] .copilot-statement:first-of-type p { color: var(--ac-ink); font-weight: 600; }
+.copilot-answer-group[data-section=next_steps] { margin: 10px 0 3px; }
+.copilot-answer-group :last-child { margin-bottom: 0; }
+.copilot-statement p { margin: 0 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.copilot-citation {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px;
+  margin-left: 3px; padding: 0 3px; vertical-align: baseline; border: 1px solid var(--ac-glass-line); border-radius: 6px;
+  background: var(--ac-glass-control); color: var(--ac-ink); font: inherit; font-size: 11px; line-height: 1; white-space: nowrap; cursor: pointer;
+}
+.copilot-citation:hover, .copilot-source-link:hover, .copilot-evidence ol button:hover { background: var(--ac-glass-hover); color: var(--ac-ink); }
+.copilot-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.copilot-actions .el-button { margin: 0; min-height: 28px; max-width: 100%; }
+.copilot-actions svg { width: 13px; height: 13px; flex: none; margin-left: 4px; }
+.copilot-missing { margin-top: 7px; }
+.copilot-missing ul { margin: 0; padding-left: 16px; }
+.copilot-evidence { margin-top: 7px; color: var(--ac-muted); font-size: 12px; line-height: 1.6; }
+.copilot-evidence summary {
+  display: flex; align-items: center; gap: 5px; width: fit-content; min-height: 26px; padding: 2px 6px;
+  border: 1px solid var(--ac-border); border-radius: 6px; color: var(--ac-text); cursor: pointer; list-style: none;
+}
+.copilot-evidence summary:hover { background: var(--ac-glass-hover); }
+.copilot-evidence summary::-webkit-details-marker { display: none; }
+.copilot-evidence summary svg { width: 12px; height: 12px; }
+.copilot-evidence summary svg:last-child { transition: transform 150ms var(--ac-ease); }
+.copilot-evidence[open] summary svg:last-child { transform: rotate(180deg); }
+.copilot-evidence > section, .copilot-evidence ol, .copilot-evidence > div:not(.copilot-source-list) { margin: 7px 0; }
+.copilot-evidence ol { list-style: none; padding: 0; }
+.copilot-evidence ol li { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 7px; border-bottom: 1px solid var(--ac-border); }
+.copilot-evidence ol button, .copilot-source-link {
+  padding: 3px 5px; min-height: 24px; border: 0; border-radius: 5px; background: transparent;
+  color: var(--ac-text); text-align: start; font: inherit; overflow-wrap: anywhere; cursor: pointer;
+}
+.copilot-source-list { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 7px; }
+.copilot-source-link { border: 1px solid var(--ac-border); background: var(--ac-surface-soft); }
+.copilot-followups { display: flex; flex-wrap: wrap; gap: 6px; max-width: 788px; margin: 0 auto 10px; }
+.copilot-candidate { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.copilot-followups button {
+  min-height: 26px; padding: 4px 8px; border: 1px solid var(--ac-glass-line); border-radius: 8px;
+  background: var(--ac-surface); color: var(--ac-text); font: inherit; font-size: 12px; cursor: pointer;
+}
+.copilot-followups button:hover:enabled { background: var(--ac-glass-hover); }
+.copilot-followups button:disabled { opacity: .55; cursor: not-allowed; }
+
+.copilot-has-source { grid-template-areas: "context" "source" "composer"; }
+.copilot-has-source .copilot-thread { visibility: hidden; grid-area: source; }
+.copilot-source {
+  grid-area: source; z-index: 1; min-width: 0; min-height: 0; overflow: auto; outline: none;
+  overscroll-behavior: contain; padding: 15px 17px; background: var(--ac-surface);
+}
+.copilot-source-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 9px; }
+.copilot-source h3 { margin: 0; color: var(--ac-ink); font-size: 16px; line-height: 1.5; overflow-wrap: anywhere; }
+.copilot-source p, .copilot-source summary { font-size: 12px; line-height: 1.65; color: var(--ac-muted); }
+.copilot-source pre, .copilot-source code { font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.copilot-source summary { min-height: 24px; cursor: pointer; }
+
+.copilot-composer {
+  grid-area: composer; min-width: 0; max-height: calc(var(--assistant-viewport-height, 100dvh) * .49);
+  overflow-y: auto; overscroll-behavior: contain; padding: 10px max(15px, calc((100% - 788px) / 2)) max(10px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--ac-glass-line); background: var(--ac-surface);
+}
+.copilot-input-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.copilot-input-shell {
+  display: grid; gap: 3px; padding: 7px 8px; border: 1px solid var(--ac-glass-line); border-radius: 13px;
+  background: var(--ac-glass-control); box-shadow: inset 0 1px var(--ac-glass-edge);
+}
+.copilot-input-shell:focus-within { border-color: var(--ac-link); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ac-link) 16%, transparent); }
+.copilot-composer :deep(.el-textarea__inner) {
+  max-height: min(144px, calc(var(--assistant-viewport-height, 100dvh) * .21)) !important;
+  resize: none; padding: 3px 4px; background: transparent; font-size: 16px; line-height: 1.55;
+}
+.copilot-input-shell :deep(.el-textarea__inner), .copilot-input-shell :deep(.el-textarea__inner:focus) {
+  background: transparent; box-shadow: none;
+}
+.copilot-budget { display: flex; flex-wrap: wrap; align-items: center; gap: 0 9px; margin-top: 3px; color: var(--ac-muted); font-size: 11px; line-height: 1.5; }
+.copilot-budget .el-button { min-height: 24px; margin: 0; padding: 0; color: var(--ac-text); font-size: 11px; }
+.copilot-send-actions { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.copilot-send-actions .el-button { margin: 0; min-height: 33px; }
+.copilot-history-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--ac-muted); font-size: 12px; }
+.copilot-history-notice, .copilot-copy-message, .copilot-notice, .copilot-disabled { margin: 5px 0; color: var(--ac-muted); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.copilot-error { margin: 5px 0; color: var(--ac-danger); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.copilot-recent-picker { display: grid; gap: 5px; margin-bottom: 12px; padding: 8px; border: 1px solid var(--ac-glass-line); border-radius: 11px; background: var(--ac-surface); }
+.copilot-recent-picker h3 { margin: 1px 5px 3px; color: var(--ac-muted); font-size: 12px; }
+.copilot-recent-picker button {
+  display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 6px 8px;
+  border: 1px solid transparent; border-radius: 8px; background: var(--ac-surface-soft); color: var(--ac-ink); font: inherit; font-size: 12px; text-align: start; cursor: pointer;
+}
+.copilot-recent-picker button:hover:enabled { border-color: var(--ac-glass-line); background: var(--ac-glass-control); }
+.copilot-recent-picker button:disabled { cursor: not-allowed; }
+.copilot-recent-picker svg { width: 15px; height: 15px; color: var(--ac-muted); }
+.copilot-recent-picker strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copilot-recent-picker small { display: block; color: var(--ac-muted); }
+.copilot-history-feedback { display: grid; justify-items: start; gap: 8px; padding: 12px; color: var(--ac-muted); font-size: 13px; }
+button:focus-visible, summary:focus-visible { outline: 2px solid var(--ac-link); outline-offset: 2px; }
+
+@container (min-width: 960px) {
+  .copilot-has-source { grid-template-columns: minmax(0, 1fr) 340px; grid-template-areas: "context context" "thread source" "composer source"; }
+  .copilot-has-source .copilot-thread { grid-area: thread; visibility: visible; }
+  .copilot-source { border-inline-start: 1px solid var(--ac-border); }
+}
+@container (max-width: 505px) {
+  .copilot-context-actions { justify-content: flex-start; margin: 0; }
+}
+@media (max-width: 760px) {
+  .copilot-candidate .el-button { min-height: 44px; min-width: 44px; }
+  .copilot-context { padding: 5px 9px; gap: 1px 7px; }
+  .copilot-context-actions .el-button { min-height: 44px; }
+  .copilot-thread { padding: 12px 9px; }
+  .copilot-result { padding: 8px 10px; }
+  .copilot-citation, .copilot-evidence summary, .copilot-actions .el-button, .copilot-copy, .copilot-followups button,
+  .copilot-source-link, .copilot-evidence ol button, .copilot-source :deep(.el-button), .copilot-send-actions .el-button, .copilot-budget .el-button { min-height: 44px; }
+  .copilot-citation {
+    position: relative; z-index: 0; min-width: 44px; margin-left: 0; border: 0;
+    background: transparent; vertical-align: middle;
+  }
+  .copilot-citation::before {
+    position: absolute; z-index: -1; inset: 11px 10px; content: '';
+    border: 1px solid var(--ac-glass-line); border-radius: 6px; background: var(--ac-glass-control);
+  }
+  .copilot-source { padding: 11px; }
+  .copilot-composer { padding: 7px 9px max(7px, env(safe-area-inset-bottom)); }
+}
+@media (max-height: 460px) {
+  .copilot-context { padding-block: 3px; }
+  .copilot-composer :deep(.el-textarea__inner) { max-height: 55px !important; }
+}
+@media (prefers-reduced-motion: reduce) { .copilot-evidence summary svg { transition: none; } }
 </style>

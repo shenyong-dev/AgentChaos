@@ -17,6 +17,8 @@ from app.executors.control import ExecutionControl
 from app.executors.service import RunService, role_configs
 from app.external.registry import is_external
 from app.faults.engine import FaultController
+from app.hosted import MODE as HOSTED_MODE
+from app.hosted import is_hosted
 
 
 def category(code):
@@ -50,6 +52,21 @@ def run_execution(engine, redis, settings, execution_uuid, *, gateway_factory=No
     thread.start()
     output = None
     try:
+        if is_hosted(claim["manifest"].get("adapter_type")):
+            from app.hosted.cases import evaluator_manifest as hosted_evaluator
+            from app.hosted.runner import execute
+
+            if gateway_factory is not None:
+                raise AgentError("hosted_offline_not_allowed", "离线执行器无法调用个人模型。", 409)
+            if claim["manifest"]["evaluation"] != hosted_evaluator():
+                raise AgentError(
+                    "evaluator_version_unavailable", "当前评价器不匹配冻结版本。", 409
+                )
+            with control.transaction() as (_, _, execution):
+                execution.timing_json = {**execution.timing_json, "gateway_mode": HOSTED_MODE}
+            status, output, error = execute(engine, settings, claim, control, recorder)
+            finished = service.finish(claim["id"], claim["token"], status, output, error)
+            return {"claimed": True, "status": finished or "lease_lost"}
         with control.transaction() as (_, _, execution):
             execution.timing_json = {
                 **execution.timing_json,

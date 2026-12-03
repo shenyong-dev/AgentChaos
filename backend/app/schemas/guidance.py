@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 PageID = Literal[
     "workspace",
     "targets",
+    "external-agents",
     "library",
     "workbench",
     "runs",

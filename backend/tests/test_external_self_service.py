@@ -1,7 +1,9 @@
 """Personal onboarding guards and the shared scheduler path."""
 # ruff: noqa: F811
 
+import json
 import os
+from contextlib import contextmanager
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -25,6 +27,7 @@ from app.executors.runner import run_execution
 from app.executors.service import RunService
 from app.external import self_service as personal
 from app.external.cases import CaseFile
+from app.external.dify import input_form, validate_inputs
 from app.external.registry import credential, entry_for
 from app.external.service import ExternalService
 from app.external.transport import Client
@@ -278,3 +281,288 @@ def agent_secret():
     from pydantic import SecretStr
 
     return SecretStr(Fernet.generate_key().decode())
+
+
+def test_dify_required_fields_are_projected_without_remote_defaults():
+    schema = input_form(
+        {
+            "user_input_form": [
+                {
+                    "text-input": {
+                        "variable": "topic",
+                        "label": "主题",
+                        "required": True,
+                        "max_length": 10,
+                        "default": "synthetic-private-default",
+                    }
+                },
+                {"paragraph": {"variable": "context", "required": True}},
+                {"number": {"variable": "count", "required": True}},
+                {"select": {"variable": "team", "required": True, "options": ["a", "b"]}},
+                {"checkbox": {"variable": "confirmed", "required": True}},
+                {"file": {"variable": "optional_file", "required": False}},
+            ]
+        }
+    )
+    assert schema == {
+        "status": "available",
+        "fields": [
+            {"variable": "topic", "label": "主题", "type": "text-input", "max_length": 10},
+            {"variable": "context", "label": "context", "type": "paragraph"},
+            {"variable": "count", "label": "count", "type": "number"},
+            {"variable": "team", "label": "team", "type": "select", "options": ["a", "b"]},
+            {"variable": "confirmed", "label": "confirmed", "type": "checkbox"},
+        ],
+    }
+    inputs = {"topic": "测试", "context": "示例", "count": 0, "team": "b", "confirmed": False}
+    validate_inputs(schema, inputs)
+    for key, invalid in [
+        ("topic", "   "),
+        ("topic", "x" * 11),
+        ("context", None),
+        ("count", True),
+        ("count", "0"),
+        ("count", float("inf")),
+        ("team", "unknown"),
+        ("confirmed", "false"),
+    ]:
+        with pytest.raises(AgentError, match=key):
+            validate_inputs(schema, {**inputs, key: invalid})
+    assert input_form({"user_input_form": []}) == {"status": "available", "fields": []}
+
+
+@pytest.mark.parametrize(
+    ("form", "reason"),
+    [
+        (None, "invalid_form"),
+        ([{"text-input": {"variable": "a"}}], "invalid_form"),
+        ([{"text-input": {"variable": "a", "required": "false"}}], "invalid_form"),
+        ([{"text-input": {"variable": "__proto__", "required": True}}], "invalid_form"),
+        (
+            [
+                {"text-input": {"variable": "a", "required": True}},
+                {"number": {"variable": "a", "required": False}},
+            ],
+            "invalid_form",
+        ),
+        ([{"select": {"variable": "a", "required": True, "options": ["a", "a"]}}], "invalid_form"),
+        (
+            [{"select": {"variable": "a", "required": True, "options": ["[REDACTED]"]}}],
+            "invalid_form",
+        ),
+        ([{"text-input": {"variable": "a", "required": True, "hide": True}}], "unsupported_field"),
+        ([{"file": {"variable": "file", "required": True}}], "unsupported_field"),
+    ],
+)
+def test_dify_discovery_does_not_guess_an_uncertain_form(form, reason):
+    assert input_form({"user_input_form": form}) == {"status": "unavailable", "reason": reason}
+
+
+@pytest.mark.parametrize("inputs", [None, [], "{}", True])
+def test_invalid_dify_inputs_shape_stops_before_dns(agent_settings, monkeypatch, inputs):
+    monkeypatch.setattr(personal, "pin_ip", lambda *_: pytest.fail("Invalid inputs triggered DNS"))
+    form = personal.Connect(
+        protocol="dify",
+        endpoint="https://api.dify.ai/v1",
+        name="Dify",
+        revision="v1",
+        access_token=TOKEN,
+        http=personal.HttpProfile(body_fields={"inputs": inputs}),
+    )
+    with pytest.raises(AgentError, match="JSON 对象"):
+        personal.candidate(agent_settings, 1, form)
+
+
+def test_dify_inputs_cannot_copy_the_connection_secret(agent_settings, monkeypatch):
+    monkeypatch.setattr(
+        personal, "pin_ip", lambda *_: pytest.fail("Copied credentials triggered DNS")
+    )
+    token = 'synthetic-key-with-"and\\'
+    form = personal.Connect(
+        protocol="dify",
+        endpoint="https://api.dify.ai/v1",
+        name="Dify",
+        revision="v1",
+        access_token=token,
+        http=personal.HttpProfile(body_fields={"inputs": {"topic": token}}),
+    )
+    with pytest.raises(AgentError, match="字段映射") as error:
+        personal.candidate(agent_settings, 1, form)
+    assert token not in str(error.value)
+
+
+@pytest.fixture
+def dify_probe(lab, monkeypatch, tmp_path):
+    engine, redis, base, *_ = lab
+    settings = base.model_copy(
+        update={
+            "mysql_database": engine.url.database,
+            "external_agent_calls_enabled": True,
+            "external_agent_registry_path": "",
+            "external_agent_web_policy_path": str(tmp_path / "policy.json"),
+            "external_agent_self_service_key": agent_secret(),
+        }
+    )
+    (tmp_path / "policy.json").write_text('{"profiles":[]}', encoding="utf-8")
+    service = ExternalService(engine, settings)
+    app = create_app()
+    app.dependency_overrides[get_case_service] = lambda: CaseService(engine, redis, settings)
+    app.dependency_overrides[get_external_service] = lambda: service
+    limits, queries, requests = [], [], []
+    reply = {"status": 200, "body": {"user_input_form": []}}
+
+    def resolve(name, kind, *, lifetime, search):
+        assert lifetime == 3 and search is False
+        queries.append((name, kind))
+        if kind == "TXT":
+            return [SimpleNamespace(strings=(reply["proof"].encode(),))]
+        assert kind == "A"
+        return [SimpleNamespace(address=PUBLIC_IP)]
+
+    class ParametersPool:
+        def __init__(self, *, retries, network_backend, **_):
+            assert retries == 0 and network_backend.ip == PUBLIC_IP
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        @contextmanager
+        def stream(self, method, url, *, headers, content, **_):
+            assert method == "GET" and url == reply["url"] and not content
+            assert headers["Authorization"] == "Bearer " + TOKEN
+            requests.append(url)
+            yield SimpleNamespace(
+                status=reply["status"],
+                headers=[(b"Content-Type", b"application/json")],
+                iter_stream=lambda: iter([json.dumps(reply["body"]).encode()]),
+            )
+
+    monkeypatch.setattr(personal, "resolve", resolve)
+    monkeypatch.setattr(personal, "limited", lambda _settings, owner: limits.append(owner))
+    monkeypatch.setattr("app.external.transport.httpcore.ConnectionPool", ParametersPool)
+    with TestClient(app) as api:
+        yield api, settings, reply, queries, requests, limits
+
+
+@pytest.mark.skipif(os.getenv("AC_INTEGRATION") != "1", reason="needs disposable MySQL/Redis")
+def test_dify_discovery_and_save_share_guarded_parameters_read(dify_probe, tmp_path):
+    api, settings, reply, queries, requests, limits = dify_probe
+    endpoint = "https://dify.example.org/team/v1"
+    auth = ("demo_operator", TEST_PASSWORD)
+    prefix = "/api/v1/external-agents/self-service"
+    body = {
+        "protocol": "dify",
+        "endpoint": endpoint,
+        "name": "我的 Dify",
+        "revision": "v1",
+        "access_token": TOKEN,
+    }
+    reply["url"] = endpoint + "/parameters"
+    reply["body"] = {
+        "user_input_form": [
+            {
+                "text-input": {
+                    "variable": "topic",
+                    "label": "主题",
+                    "required": True,
+                    "default": "upstream-private-default",
+                }
+            }
+        ],
+        "opening_statement": TOKEN,
+    }
+    assert api.post(prefix + "/dify-inputs", json=body).status_code == 401
+    assert (
+        api.post(
+            prefix + "/dify-inputs", json={**body, "protocol": "http-json"}, auth=auth
+        ).status_code
+        == 400
+    )
+    reply["proof"] = "invalid-dns-proof"
+    rejected = api.post(prefix + "/dify-inputs", json=body, auth=auth)
+    assert rejected.json()["error"]["code"] == "external_dns_unverified"
+    assert requests == []
+    reply["proof"] = personal.challenge(settings, 1, endpoint, protocol="dify")["value"]
+    result = api.post(prefix + "/dify-inputs", json=body, auth=auth)
+    assert (
+        result.status_code == 200
+        and TOKEN not in result.text
+        and "upstream-private-default" not in result.text
+    )
+    schema = result.json()["data"]
+    assert schema["fields"] == [{"variable": "topic", "label": "主题", "type": "text-input"}]
+    assert requests == [reply["url"]] and not list(tmp_path.rglob("*.agent"))
+    invalid = api.post(prefix + "/connect", json=body, auth=auth)
+    assert invalid.json()["error"]["code"] == "external_dify_inputs_invalid"
+    payload = {
+        **body,
+        "expected_inputs_hash": schema["schema_hash"],
+        "http": {"body_fields": {"inputs": {"topic": "测试用语"}}},
+    }
+    reply["body"]["user_input_form"].append({"number": {"variable": "new_count", "required": True}})
+    changed = api.post(prefix + "/connect", json=payload, auth=auth)
+    assert changed.json()["error"]["code"] == "external_dify_inputs_changed"
+    assert not list(tmp_path.rglob("*.agent"))
+    reply["body"]["user_input_form"].pop()
+    accepted = api.post(prefix + "/connect", json=payload, auth=auth)
+    assert accepted.status_code == 200 and TOKEN not in accepted.text
+    record = personal.read(settings, 1, accepted.json()["data"]["registered_id"])
+    assert record.entry.http.body_fields["inputs"] == {"topic": "测试用语"}
+    assert set(requests) == {reply["url"]} and len(requests) == 4
+    assert queries[0] == ("_agentchaos.dify.example.org.", "TXT") and limits == [1] * 5
+
+
+@pytest.mark.skipif(os.getenv("AC_INTEGRATION") != "1", reason="needs disposable MySQL/Redis")
+@pytest.mark.parametrize(
+    ("parameters", "reason"),
+    [
+        (
+            {"user_input_form": [{"file": {"variable": "file", "required": True}}]},
+            "unsupported_field",
+        ),
+        ({"opening_statement": "", "system_parameters": {"file_size_limit": 10}}, "invalid_form"),
+    ],
+)
+def test_dify_manual_fallback_still_requires_a_valid_parameters_response(
+    dify_probe, tmp_path, parameters, reason
+):
+    api, settings, reply, queries, requests, _ = dify_probe
+    auth = ("demo_operator", TEST_PASSWORD)
+    prefix = "/api/v1/external-agents/self-service"
+    body = {
+        "protocol": "dify",
+        "endpoint": "https://api.dify.ai/v1",
+        "name": "Dify Cloud",
+        "revision": "v1",
+        "access_token": TOKEN,
+        "http": {
+            "body_fields": {
+                "inputs": {
+                    "file": {
+                        "transfer_method": "local_file",
+                        "upload_file_id": "sample-fixture-id",
+                    },
+                }
+            }
+        },
+    }
+    reply.update(status=401, body={"message": TOKEN}, url="https://api.dify.ai/v1/parameters")
+    unauthorized = api.post(prefix + "/dify-inputs", json=body, auth=auth)
+    assert unauthorized.status_code == 503 and TOKEN not in unauthorized.text
+    assert api.post(prefix + "/connect", json=body, auth=auth).status_code == 503
+    assert not list(tmp_path.rglob("*.agent"))
+    reply.update(status=200, body=parameters)
+    result = api.post(prefix + "/dify-inputs", json=body, auth=auth)
+    assert result.json()["data"]["reason"] == reason
+    accepted = api.post(prefix + "/connect", json=body, auth=auth)
+    assert accepted.status_code == 200
+    assert (
+        personal.read(settings, 1, accepted.json()["data"]["registered_id"]).entry.http.body_fields[
+            "inputs"
+        ]
+        == body["http"]["body_fields"]["inputs"]
+    )
+    assert queries == [("api.dify.ai.", "A")] * 4 and len(requests) == 4

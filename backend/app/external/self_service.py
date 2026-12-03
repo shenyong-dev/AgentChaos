@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet, InvalidToken
 from dns.exception import DNSException
 from dns.resolver import resolve
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, ValidationError
 from redis import Redis
 from redis.exceptions import RedisError
 
@@ -63,6 +63,7 @@ class Connect(Address):
     access_token: SecretStr
     cost_upper_microusd: int = Field(default=0, ge=0, le=100_000)
     http: HttpProfile | None = None
+    expected_inputs_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class Saved(Strict):
@@ -239,7 +240,7 @@ def candidate(settings, owner, form):
         )
     profile = http_profile(form, url)
     if profile and (
-        token in profile.model_dump_json()
+        json.dumps(token)[1:-1] in profile.model_dump_json()
         or profile.readback_path
         and urlsplit(url).path.rstrip("/") == profile.readback_path.rstrip("/")
     ):
@@ -317,16 +318,23 @@ def http_profile(form, url):
         raise AgentError("external_readback_origin", "托管 Dify 地址仅用于 Chat API。", 400)
     if {"query", "conversation_id", "user"}.intersection(profile.body_fields):
         raise AgentError("external_mapping_invalid", "Dify 会自动填写消息、会话与用户字段。", 400)
-    return HttpProfile(
-        message_field="query",
-        session_field="conversation_id",
-        session_path="conversation_id",
-        retrieval_path="metadata.retriever_resources",
-        readback_path=profile.readback_path,
-        readback_id_path=profile.readback_id_path,
-        sandbox_tool_fault=profile.sandbox_tool_fault,
-        body_fields={"inputs": {}, **profile.body_fields, "response_mode": "streaming"},
-    )
+    if not isinstance(profile.body_fields.get("inputs", {}), dict):
+        raise AgentError("external_dify_inputs_invalid", "Dify inputs 需填写 JSON 对象。", 400)
+    try:
+        return HttpProfile(
+            message_field="query",
+            session_field="conversation_id",
+            session_path="conversation_id",
+            retrieval_path="metadata.retriever_resources",
+            readback_path=profile.readback_path,
+            readback_id_path=profile.readback_id_path,
+            sandbox_tool_fault=profile.sandbox_tool_fault,
+            body_fields={"inputs": {}, **profile.body_fields, "response_mode": "streaming"},
+        )
+    except ValidationError:
+        raise AgentError(
+            "external_mapping_invalid", "Dify inputs 与附加字段超过配置限制。", 400
+        ) from None
 
 
 def within_quota(settings, owner):

@@ -11,6 +11,125 @@ from app.agents.errors import AgentError
 from app.external.registry import address, credential
 from app.external.schema import Envelope, unique_json
 
+# Only known media types enter saved diagnostics. Other header values can be arbitrary text.
+DIAGNOSTIC_MEDIA_TYPES = {
+    b"application/json",
+    b"application/problem+json",
+    b"application/octet-stream",
+    b"application/xml",
+    b"text/event-stream",
+    b"text/html",
+    b"text/plain",
+}
+HTTP_STATUS_HINTS = {
+    400: "外部服务拒绝了请求。请核对必填字段和服务支持的响应模式。",
+    401: "外部服务拒绝鉴权。请核对服务访问令牌。",
+    403: "外部服务拒绝访问。请核对令牌权限和服务访问规则。",
+    404: "外部服务未找到对应接口。请核对服务地址和路径。",
+    429: "外部服务触发了限流。请查看服务配额，并查证原请求的结果。",
+}
+RECEIPT_HINTS = {
+    "encoding": "外部服务返回了不支持的响应编码。请核对接口的压缩设置。",
+    "media_type": "外部服务返回了不支持的响应类型。请核对接口的响应格式。",
+    "invalid_response": "外部响应无法解析。请核对响应格式和大小。",
+    "timeout": "等待外部服务响应超时。请按原请求查证。",
+    "network": "外部服务通信中断。请核对服务可用性，并按原请求查证。",
+    "answer_mapping": "回复字段缺失或格式不符。请核对回复路径及字段类型。",
+    "session_mapping": "返回的会话标识缺失或发生变化。请核对会话字段映射。",
+    "simulated_timeout": "故障组已模拟回执超时。",
+    "unknown": "外部调用未取得可信回执，保留原请求标识，请先查证。",
+}
+LOCAL_CALL_HINTS = {
+    "external_address_invalid": "外部对象地址未满足服务端登记策略。",
+    "external_calls_disabled": "外部对象调用开关尚未开启。",
+    "external_credential_missing": "找不到该 Agent 的凭据。请核对凭据配置。",
+    "external_input_limit": "外部对象请求超过输入上限。",
+}
+MAPPING_CODES = {
+    "answer_mapping": "external_response_mapping",
+    "session_mapping": "external_session_mapping",
+}
+DIAGNOSTIC_TYPES = {item.decode("ascii") for item in DIAGNOSTIC_MEDIA_TYPES}
+LEGACY_KINDS = {code: kind for kind, code in MAPPING_CODES.items()}
+LEGACY_HINTS = {hint: kind for kind, hint in RECEIPT_HINTS.items() if kind != "simulated_timeout"}
+
+
+def receipt_diagnostic(request_id, kind, *, http_status=None, content_type=None):
+    """Project only platform-defined diagnostic fields, even when recovering an older intent."""
+    status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
+    if kind == "http_status":
+        reason = HTTP_STATUS_HINTS.get(
+            status, "外部服务返回了非预期的 HTTP 状态。请查看服务端记录。"
+        )
+    elif kind in LOCAL_CALL_HINTS:
+        reason = LOCAL_CALL_HINTS[kind]
+    else:
+        reason = RECEIPT_HINTS[kind]
+    diagnostic = {
+        "request_id": request_id,
+        "status": "receipt_timeout" if kind == "simulated_timeout" else "unknown",
+        "error_kind": kind,
+        "reason": reason,
+    }
+    if kind != "simulated_timeout":
+        diagnostic["code"] = (
+            kind if kind in LOCAL_CALL_HINTS else MAPPING_CODES.get(kind, "external_result_unknown")
+        )
+    if status is not None:
+        diagnostic["http_status"] = status
+    if isinstance(content_type, str) and content_type in DIAGNOSTIC_TYPES:
+        diagnostic["content_type"] = content_type
+    return diagnostic
+
+
+class HttpReceiptError(AgentError):
+    def __init__(self, kind, *, http_status=None, content_type=None):
+        self.kind = kind
+        self.http_status = http_status
+        self.content_type = content_type
+        diagnostic = self.diagnostic(None)
+        super().__init__(
+            diagnostic["code"], diagnostic["reason"], 409 if kind in MAPPING_CODES else 503
+        )
+
+    def diagnostic(self, request_id):
+        return receipt_diagnostic(
+            request_id, self.kind, http_status=self.http_status, content_type=self.content_type
+        )
+
+
+def call_diagnostic(error, request_id):
+    if isinstance(error, HttpReceiptError):
+        return error.diagnostic(request_id)
+    kind = error.code if error.code in LOCAL_CALL_HINTS else "unknown"
+    return receipt_diagnostic(request_id, kind)
+
+
+def saved_diagnostic(value, request_id):
+    if not isinstance(value, dict) or value.get("request_id") != request_id:
+        return None
+    status = value.get("status")
+    if status == "receipt_timeout":
+        return receipt_diagnostic(request_id, "simulated_timeout")
+    if status != "unknown":
+        return None
+    kind = value.get("error_kind")
+    http_status = value.get("http_status")
+    if type(http_status) is int and 100 <= http_status <= 599 and http_status != 200:
+        kind = "http_status"
+    elif (
+        not isinstance(kind, str)
+        or (kind not in RECEIPT_HINTS and kind not in LOCAL_CALL_HINTS)
+        or kind == "simulated_timeout"
+    ):
+        code, reason = value.get("code"), value.get("reason")
+        kind = LEGACY_HINTS.get(reason, "unknown") if isinstance(reason, str) else "unknown"
+        if isinstance(code, str):
+            kind = code if code in LOCAL_CALL_HINTS else LEGACY_KINDS.get(code, kind)
+    return receipt_diagnostic(
+        request_id, kind, http_status=http_status, content_type=value.get("content_type")
+    )
+
 
 class DeadlineStream(httpcore.NetworkStream):
     def __init__(self, stream, deadline):
@@ -64,7 +183,10 @@ class Client:
         self.owner, self._access_token = owner, access_token
 
     def call(self, request, *, deadline=None):
-        decoded = self.json("POST", body=request, deadline=deadline)
+        try:
+            decoded = self.json("POST", body=request, deadline=deadline)
+        except HttpReceiptError:
+            raise unknown() from None
         try:
             value = Envelope.model_validate(decoded)
             data = value.model_dump()
@@ -86,6 +208,7 @@ class Client:
         deadline=None,
         response_limit=65536,
         event_reader=None,
+        include_media_type=False,
     ):
         if not self.settings.external_agent_calls_enabled:
             raise AgentError("external_calls_disabled", "外部对象调用开关尚未开启。", 403)
@@ -112,6 +235,7 @@ class Client:
             "Connection": "close",
             **(extra_headers or {}),
         }
+        http_status = content_type = None
         try:
             with (
                 httpcore.ConnectionPool(
@@ -136,40 +260,67 @@ class Client:
                     },
                 ) as response,
             ):
-                if response.status != 200:
-                    raise ValueError("Invalid HTTP response")
+                http_status = response.status
                 response_headers = {k.lower(): v for k, v in response.headers}
                 media_type = (
                     response_headers.get(b"content-type", b"").split(b";")[0].strip().lower()
                 )
+                if media_type in DIAGNOSTIC_MEDIA_TYPES:
+                    content_type = media_type.decode("ascii")
+                if http_status != 200:
+                    raise HttpReceiptError(
+                        "http_status",
+                        http_status=http_status,
+                        content_type=content_type,
+                    )
                 if response_headers.get(b"content-encoding", b"identity").lower() != b"identity":
-                    raise ValueError("Response format not supported")
+                    raise HttpReceiptError(
+                        "encoding",
+                        http_status=http_status,
+                        content_type=content_type,
+                    )
                 chunks = bounded_chunks(response, deadline, response_limit)
                 if media_type == b"text/event-stream" and event_reader:
                     decoded = event_reader(chunks)
                 elif media_type == b"application/json":
                     decoded = decode_json(b"".join(chunks))
                 else:
-                    raise ValueError("Response format not supported")
-            return without_credentials(decoded, (token,))
-        except (
-            httpcore.NetworkError,
-            httpcore.TimeoutException,
-            httpcore.ProtocolError,
-            ValueError,
-            OSError,
-            RecursionError,
-        ):
-            # Never expose remote error bodies, endpoint, headers or provider exception text.
-            raise unknown() from None
+                    raise HttpReceiptError(
+                        "media_type",
+                        http_status=http_status,
+                        content_type=content_type,
+                    )
+            result = without_credentials(decoded, (token,))
+            return (result, content_type) if include_media_type else result
+        except httpcore.TimeoutException:
+            raise HttpReceiptError(
+                "timeout",
+                http_status=http_status,
+                content_type=content_type,
+            ) from None
+        except (ValueError, RecursionError):
+            raise HttpReceiptError(
+                "invalid_response",
+                http_status=http_status,
+                content_type=content_type,
+            ) from None
+        except (httpcore.NetworkError, httpcore.ProtocolError, OSError):
+            # Keep provider exception text, bodies and arbitrary headers out of evidence.
+            raise HttpReceiptError(
+                "network",
+                http_status=http_status,
+                content_type=content_type,
+            ) from None
 
 
 def bounded_chunks(response, deadline, limit):
     remaining = limit
     for chunk in response.iter_stream():
         remaining -= len(chunk)
-        if time.monotonic() >= deadline or remaining < 0:
-            raise ValueError("Response exceeds time/size limit")
+        if time.monotonic() >= deadline:
+            raise httpcore.ReadTimeout("External request deadline reached")
+        if remaining < 0:
+            raise ValueError("Response exceeds size limit")
         yield chunk
 
 

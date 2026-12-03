@@ -9,6 +9,7 @@ from app.agents.errors import AgentError
 from app.external import otel
 from app.external.http_port import HttpPort
 from app.external.runner import Calls, execution_state, request
+from app.external.transport import call_diagnostic, receipt_diagnostic, saved_diagnostic
 
 
 def trace_context(redis, settings, owner, entry, identifier, names):
@@ -180,24 +181,23 @@ def perform(
                 tool_fault=fault == "tool_error",
             )
         except AgentError as exc:
-            transport = {
-                "status": "unknown",
-                "request_id": identifier,
-                "reason": exc.message,
-                "code": exc.code,
-            }
-            calls.record(original)
+            transport = call_diagnostic(exc, identifier)
+            calls.record(original, transport_error=transport)
         else:
             if fault == "response_timeout":
                 # The response is deliberately discarded at the client boundary. Keep the
                 # original ID, settle the observed send, and never send another POST.
-                calls.record(original, transport_received=True)
+                transport = receipt_diagnostic(identifier, "simulated_timeout")
+                calls.record(original, transport_received=True, transport_error=transport)
                 response = None
-                transport.update(status="receipt_timeout", reason="故障组已模拟回执超时。")
             else:
                 calls.record(original, response)
     elif response is None:
-        transport.update(status="unknown", reason="检测到已保存的原请求，等待只读查证。")
+        transport = saved_diagnostic(intent.get("transport_error"), identifier) or {
+            "status": "unknown",
+            "request_id": identifier,
+            "reason": "检测到已保存的原请求，等待只读查证。",
+        }
     control.check()
     trace = otel.collect(
         redis,

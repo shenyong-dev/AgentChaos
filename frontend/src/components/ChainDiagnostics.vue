@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElButton, ElTag } from 'element-plus'
-import { Connection, Download, Warning, CircleCheck, ArrowRight } from '@element-plus/icons-vue'
+import { Download, Warning, CircleCheck, ArrowRight } from '@element-plus/icons-vue'
+import { moduleIcons } from '../icons'
 import InfoHint from './InfoHint.vue'
 import { evidenceGet } from '../api/evidence'
 import { formatMicroCny } from '../money'
@@ -9,8 +10,8 @@ import { diagnosticNodes, bookingObservation, eventNames as traceEventNames, non
 import { statuses } from '../types/workbench'
 import type { RunSnapshot, TraceFact } from '../types/evidence'
 import type { AssertionPage, AssertionResult, EvaluationSummary } from '../types/evaluation'
-const props=defineProps<{ snapshot:RunSnapshot; facts:TraceFact[]; executionId:string; authorization:string; connection:string; more:boolean; busy:boolean; hideSemantic?:boolean }>()
-const emit=defineEmits<{ execution:[id:string]; locate:[id:string]; head:[]; next:[]; assertions:[]; semantic:[]; download:[reference:string] }>()
+const props=defineProps<{ snapshot:RunSnapshot; facts:TraceFact[]; executionId:string; authorization:string; more:boolean; busy:boolean; showAnalysis?:boolean }>()
+const emit=defineEmits<{ execution:[id:string]; locate:[id:string]; head:[]; next:[]; assertions:[]; analysis:[]; download:[reference:string] }>()
 const chosen=ref(''), eventId=ref(''), onlyAttention=ref(false), inspector=ref<HTMLElement>()
 const rows=ref<AssertionResult[]>([]), summary=ref<EvaluationSummary|null>(null), ruleError=ref(''), ruleBusy=ref(false), exportNotice=ref('')
 let generation=0
@@ -30,7 +31,14 @@ const checks=computed(()=>buckets.map(([name,types])=>{const group=rows.value.fi
 const attention=computed(()=>rows.value.filter(r=>['failed','error','inconclusive'].includes(r.verdict)))
 function eventTrail(events:TraceFact[]){return events.map(f=>traceEventNames[f.event.type]??f.event.type).join(' · ')}
 watch(visible,list=>{if(!list.some(n=>n.id===chosen.value)){chosen.value=list.find(n=>n.fault||n.error)?.id??list[0]?.id??'';eventId.value=''}},{immediate:true})
-async function choose(id:string){chosen.value=id;const n=selected.value;eventId.value=(n?.events.find(f=>f.event.type==='fault.injected'||f.event.type.endsWith('.error'))??n?.events[0])?.event.event_id??'';await nextTick();inspector.value?.focus({preventScroll:true})}
+async function choose(id: string) {
+  chosen.value = id
+  const node = selected.value
+  eventId.value = (node?.events.find(f => f.event.type === 'fault.injected' || f.event.type.endsWith('.error')) ?? node?.events[0])?.event.event_id ?? ''
+  await nextTick()
+  inspector.value?.focus({ preventScroll: true })
+  inspector.value?.scrollIntoView({ block: 'nearest', behavior: 'instant' })
+}
 async function loadRules(){
  const ticket=++generation,id=props.executionId,run=props.snapshot.run_id,auth=props.authorization
  rows.value=[];summary.value=null;ruleError.value='';exportNotice.value=''
@@ -64,15 +72,10 @@ onBeforeUnmount(()=>generation++)
  <section class="diagnostic" aria-label="链路诊断">
   <header class="diagnostic-heading">
 <div>
-<Connection aria-hidden="true"/>
+<span class="diagnostic-heading-icon"><component :is="moduleIcons.diagnosis" aria-hidden="true"/></span>
 <h2>执行链路</h2>
-<ElTag>{{ connection }}</ElTag>
 </div>
-<div>
-<RouterLink :to="`/reports?run=${snapshot.run_id}`">缺陷与报告 <ArrowRight aria-hidden="true"/>
-</RouterLink>
-<ElButton :disabled="!current" :icon="Download" @click="exportView">导出当前视图</ElButton>
-</div>
+<ElButton class="ac-action" :disabled="!current" :icon="Download" @click="exportView">导出当前视图</ElButton>
 </header>
   <p v-if="exportNotice" role="status" class="diagnostic-note">{{ exportNotice }}</p>
  <p v-if="snapshot.pending_model_observations" class="diagnostic-window" role="status">{{ snapshot.pending_model_observations }} 笔模型回执待返回，费用与证据可能尚不完整。</p>
@@ -116,7 +119,7 @@ onBeforeUnmount(()=>generation++)
 <small>快照已注入 {{ current?.timing?.faults?.injected ?? '未采集' }} 次</small>
 </template>
 <span v-else>本次运行未配置故障</span>
-<RouterLink :to="`/workbench?source=${snapshot.run_id}&action=copy`">复制并修改条件 →</RouterLink>
+<RouterLink class="ac-action" :to="`/workbench?source=${snapshot.run_id}&action=copy`">复制并修改条件 <ArrowRight aria-hidden="true"/></RouterLink>
 </section>
    </aside>
    <div class="diagnostic-center">
@@ -225,12 +228,11 @@ onBeforeUnmount(()=>generation++)
 <pre>{{ JSON.stringify(current?.after,null,2)??'未采集' }}</pre>
 </details>
 </section>
-    <section v-if="!refund">
+    <section v-if="showAnalysis && current">
 <header>
-<h3>AI辅助评价</h3>
-<InfoHint label="AI评价边界" text="仅查看或按已有流程明确请求辅助评价。AI意见不替代规则或SQL事实，打开诊断页不会调用模型，也不会自动修复代码。"/>
+<h3>运行分析</h3>
 </header>
-<ElButton v-if="!hideSemantic" @click="emit('semantic')">查看本执行的AI记录</ElButton>
+<ElButton class="ac-action" @click="emit('analysis')">查看本次执行的分析</ElButton>
 </section>
    </aside>
   </div>
@@ -239,40 +241,43 @@ onBeforeUnmount(()=>generation++)
 <style scoped>
 .diagnostic{--d-surface:var(--ac-surface);color:var(--ac-ink)}
 .diagnostic-heading,.diagnostic-heading>div{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-.diagnostic-heading{justify-content:space-between;margin:22px 0 16px}
+.diagnostic-heading{justify-content:space-between;margin:16px 0 12px}
 .diagnostic-heading h2{font-size:18px}
-.diagnostic-heading svg{width:20px}
-.diagnostic-heading a{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ac-link)}
-.diagnostic-heading a svg{width:14px}
+.diagnostic-heading-icon{display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--ac-glass-line);border-radius:10px;background:var(--ac-glass-control)}
+.diagnostic-heading-icon svg{width:18px;height:18px}
 .diagnostic h3{font-size:13px;margin:0;display:flex;align-items:center;gap:8px}
 .diagnostic h4{font-size:12px;margin:12px 0 8px}
-.diagnostic-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
-.diagnostic-metrics>div{border:1px solid var(--ac-border);border-top:2px solid var(--ac-link);padding:16px;background:var(--d-surface);border-radius:10px;min-width:0}
+.diagnostic-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.diagnostic-metrics>div{border:1px solid var(--ac-glass-line);padding:13px 16px;background:var(--ac-glass-control);border-radius:12px;box-shadow:inset 0 1px var(--ac-glass-edge);min-width:0}
 .diagnostic-metrics small{display:block;color:var(--ac-muted);font-size:11px}
 .diagnostic-metrics strong{display:block;margin-top:8px;font-size:23px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .diagnostic-metrics strong span{font-size:12px;margin-left:6px;color:var(--ac-muted)}
-.diagnostic-layout{display:grid;grid-template-columns:190px minmax(0,1fr) 290px;gap:16px;align-items:start}
-.diagnostic-rail,.diagnostic-flow,.diagnostic-inspector,.diagnostic-results>section{border:1px solid var(--ac-border);border-radius:12px;background:var(--d-surface);overflow:hidden}
-.diagnostic-rail{padding:16px}
+.diagnostic-layout{display:grid;grid-template-columns:minmax(145px,.43fr) minmax(0,1.15fr) minmax(0,1fr);gap:12px;align-items:start}
+.diagnostic-rail,.diagnostic-flow,.diagnostic-inspector,.diagnostic-results>section{min-width:0;border:1px solid var(--ac-border);border-radius:14px;background:var(--d-surface);overflow:hidden;box-shadow:var(--ac-glass-depth)}
+.diagnostic-rail{padding:12px}
 .diagnostic-rail>h3{margin-bottom:16px}
 .diagnostic-rail>h3 span{margin-left:auto;color:var(--ac-muted)}
-.diagnostic-rail>button{display:grid;gap:7px;width:100%;padding:12px;text-align:left;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ac-text);cursor:pointer}
-.diagnostic-rail>button[aria-pressed=true]{border-color:var(--ac-border);background:var(--ac-accent-soft);color:var(--ac-link)}
+.diagnostic-rail>button{display:grid;gap:7px;width:100%;padding:12px;text-align:left;border:1px solid transparent;border-radius:9px;background:transparent;color:var(--ac-text);cursor:pointer;transition:transform 150ms var(--ac-ease)}
+.diagnostic-rail>button:hover{background:var(--ac-glass-face)}
+.diagnostic-rail>button[aria-pressed=true]{border-color:var(--ac-glass-line);background:var(--ac-glass-control);box-shadow:inset 2px 0 var(--ac-link);color:var(--ac-ink)}
 .diagnostic-rail>button strong{font-size:12px;overflow-wrap:anywhere}
 .diagnostic-rail>button span,.diagnostic-rail>button small{font-size:11px}
 .diagnostic-rail>button small{color:var(--ac-muted)}
 .diagnostic-profile{display:grid;gap:10px;border-top:1px solid var(--ac-border);margin-top:18px;padding-top:18px;font-size:12px;overflow-wrap:anywhere}
 .diagnostic-profile small{color:var(--ac-muted)}
-.diagnostic-profile a{font-size:11px;color:var(--ac-link)}
-.diagnostic-center,.diagnostic-results{display:grid;gap:16px;min-width:0}
-.diagnostic header:not(.diagnostic-heading){display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:16px;border-bottom:1px solid var(--ac-border)}
-.diagnostic-flow header>button,.diagnostic-event-choices button,.diagnostic-results article button{border:1px solid var(--ac-border);background:var(--d-surface);color:var(--ac-link);border-radius:6px;padding:6px 9px;font:inherit;font-size:11px;cursor:pointer}
-.diagnostic-flow header>button[aria-pressed=true],.diagnostic-event-choices button[aria-pressed=true]{background:var(--ac-accent-soft);border-color:var(--ac-link)}
-.diagnostic-flow ol{list-style:none;padding:16px;margin:0;max-height:650px;overflow:auto}
-.diagnostic-flow li{position:relative;padding-bottom:18px}
-.diagnostic-flow li:not(:last-child):after{content:'';position:absolute;left:25px;bottom:0;height:18px;width:1px;background:var(--ac-border)}
-.diagnostic-node{display:flex;align-items:start;gap:12px;width:100%;padding:14px;text-align:left;border:1px solid var(--ac-border);background:var(--ac-surface-soft);border-radius:9px;color:var(--ac-text);cursor:pointer;transition:transform .15s,border-color .15s,box-shadow .15s}
-.diagnostic-node:hover{transform:translateY(-2px);border-color:var(--ac-link);box-shadow:var(--ac-shadow)}
+.diagnostic-profile a{padding-inline:6px;font-size:12px}
+.diagnostic-center{display:contents}
+.diagnostic-results{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:12px;min-width:0}
+.diagnostic header:not(.diagnostic-heading){display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:12px 14px;border-bottom:1px solid var(--ac-border)}
+.diagnostic-flow>header,.diagnostic-inspector>header{background:var(--ac-glass-control)}
+.diagnostic-flow header>button,.diagnostic-event-choices button,.diagnostic-results article button{border:1px solid var(--ac-glass-line);background:var(--ac-glass-control);color:var(--ac-ink);border-radius:8px;padding:6px 9px;font:inherit;font-size:12px;cursor:pointer}
+.diagnostic-flow header>button[aria-pressed=true],.diagnostic-event-choices button[aria-pressed=true]{background:var(--ac-glass-hover);border-color:var(--ac-link)}
+.diagnostic-flow ol{list-style:none;padding:12px;margin:0;max-height:550px;overflow:auto;scrollbar-gutter:stable}
+.diagnostic-flow li{position:relative;padding-bottom:11px}
+.diagnostic-flow li:not(:last-child):after{content:'';position:absolute;left:25px;bottom:0;height:11px;width:1px;background:var(--ac-glass-line)}
+.diagnostic-node{display:flex;align-items:start;gap:9px;width:100%;padding:11px;text-align:left;border:1px solid var(--ac-border);background:var(--ac-surface);border-radius:10px;color:var(--ac-text);cursor:pointer;transition:transform 150ms var(--ac-ease)}
+.diagnostic-node:hover,.diagnostic-node.selected{border-color:var(--ac-glass-line);background:var(--ac-glass-face)}
+.diagnostic-node:active,.diagnostic-rail>button:active{transform:scale(.985)}
 .diagnostic-node.selected{outline:2px solid var(--ac-link);outline-offset:-2px}
 .diagnostic-node.fault{border-left:3px solid var(--ac-warning)}
 .diagnostic-node.issue{border-left:3px solid var(--el-color-danger)}
@@ -288,7 +293,8 @@ onBeforeUnmount(()=>generation++)
 .diagnostic-empty{font-size:12px;line-height:1.9;color:var(--ac-muted);padding:20px}
 .diagnostic-inspector>div,.diagnostic-inspector>p{margin:14px 16px}
 .diagnostic-inspector>.el-button{margin:4px 16px 16px}
-.diagnostic-inspector:focus-visible{outline:2px solid var(--ac-link)}
+.diagnostic-inspector{scroll-margin-top:135px}
+.diagnostic-inspector:focus-visible{outline:2px solid var(--ac-link);outline-offset:-2px}
 .diagnostic-event-choices{display:flex;gap:6px;flex-wrap:wrap}
 .diagnostic-id{font:10px/1.8 monospace;color:var(--ac-muted);overflow-wrap:anywhere}
 .diagnostic-pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
@@ -300,7 +306,9 @@ onBeforeUnmount(()=>generation++)
 .diagnostic-business>strong small{font-size:12px;color:var(--ac-muted);margin-left:8px}
 .diagnostic-verdict{display:flex;align-items:center;gap:8px;margin:18px 0;font-size:18px}
 .diagnostic-verdict svg{width:22px}
-.diagnostic-verdict[data-verdict=failed],.diagnostic-verdict[data-verdict=error]{color:var(--el-color-danger)}
+.diagnostic-verdict[data-verdict=passed]{color:var(--ac-success)}
+.diagnostic-verdict[data-verdict=inconclusive]{color:var(--ac-warning)}
+.diagnostic-verdict[data-verdict=failed],.diagnostic-verdict[data-verdict=error]{color:var(--ac-danger)}
 .diagnostic-check{margin:18px 0}
 .diagnostic-check>div:first-child{display:flex;justify-content:space-between;gap:8px;font-size:11px}
 .diagnostic-check span,.diagnostic-check small{color:var(--ac-muted);font-size:10px}
@@ -310,18 +318,24 @@ onBeforeUnmount(()=>generation++)
 .diagnostic-results article{padding:12px 0;border-bottom:1px solid var(--ac-border);font-size:11px}
 .diagnostic-results article button{margin:4px}
 .diagnostic button:focus-visible{outline:2px solid var(--ac-link);outline-offset:2px}
-.diagnostic-center,.diagnostic-results,.diagnostic-rail{min-width:0}@media(min-width:1650px){.diagnostic-layout{grid-template-columns:220px minmax(0,1fr) 330px}}@media(max-width:1250px){.diagnostic-layout{grid-template-columns:170px minmax(0,1fr)}
-.diagnostic-results{grid-column:1/-1;grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:760px){.diagnostic-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:1150px){.diagnostic-layout{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}
+.diagnostic-rail{grid-column:1/-1;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.diagnostic-rail>h3,.diagnostic-profile{width:100%;margin-bottom:0}
+.diagnostic-rail>button{width:auto;min-width:140px}
+.diagnostic-profile{margin-top:5px;padding-top:8px}
+.diagnostic-profile .ac-action{width:fit-content}}
+@media(max-width:760px){.diagnostic-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
 .diagnostic-layout{grid-template-columns:minmax(0,1fr)}
 .diagnostic-results{grid-template-columns:minmax(0,1fr)}
-.diagnostic-rail{display:flex;gap:8px;flex-wrap:wrap}
-.diagnostic-rail>h3,.diagnostic-profile{width:100%}
 .diagnostic-rail>button{width:auto;flex:1;min-width:140px}
 .diagnostic-pair{grid-template-columns:minmax(0,1fr)}
-.diagnostic-flow ol{max-height:520px}
+.diagnostic-flow ol{max-height:390px}
 .diagnostic-node{gap:8px;padding:12px}
 .node-state{max-width:72px}
 .diagnostic-heading .el-button{margin-left:0}
-.diagnostic-metrics strong{font-size:20px}}@media(prefers-reduced-motion:reduce){.diagnostic-node{transition:none}
-.diagnostic-node:hover{transform:none}}
+.diagnostic-metrics strong{font-size:20px}
+.diagnostic-inspector{scroll-margin-top:72px}
+.diagnostic button,.diagnostic summary{min-height:44px}}
+@media(prefers-reduced-motion:reduce){.diagnostic-node,.diagnostic-rail>button{transition:none}
+.diagnostic-node:active,.diagnostic-rail>button:active{transform:none}}
 </style>

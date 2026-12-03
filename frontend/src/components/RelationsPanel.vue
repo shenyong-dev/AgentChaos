@@ -32,7 +32,7 @@ onBeforeUnmount(() => generation++)
   <section class="relations-panel" aria-label="变形关系对照">
     <header class="relation-header">
       <div><h2>等价改写与条件变更</h2></div>
-      <ElButton :loading="busy" @click="load">刷新关系</ElButton>
+      <ElButton class="ac-action" :loading="busy" @click="load">刷新关系</ElButton>
     </header>
     <p v-if="error" role="alert" class="evidence-error">{{ error }}</p>
     <p v-if="busy" role="status">正在核对封存的字段、工具与业务事实…</p>
@@ -61,16 +61,23 @@ onBeforeUnmount(() => generation++)
 </template>
 
 <style scoped>
-.relations-panel { padding: 24px; background: #fff; border: 1px solid var(--border); border-radius: 12px; min-width: 0; }
+.relations-panel { padding: clamp(13px, 2.1vw, 22px); background: var(--ac-surface); border: 1px solid var(--ac-border); border-radius: 15px; min-width: 0; box-shadow: var(--ac-glass-depth); }
 .relation-header,.relation-title,.relation-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-h2 { font-size:22px; margin: 6px 0 20px; } h3 { margin: 0; } h3 small,.relation-summary strong span { font-weight: 400; font-size:13px; color: var(--ac-text); }
-.relation-summary { justify-content: flex-start; border-block: 1px solid var(--ac-border); padding: 14px 0; }
-.relation-count { padding: 5px 9px; border-radius: 6px; background: var(--ac-surface-soft); font-size:14px; white-space: nowrap; }
-.relation-count.passed { color: #176045; background: var(--ac-surface-soft); } .relation-count.failed,.check-failed { color: #a2372a; } .relation-count.error { color: #a2372a; background: #fff1eb; }
+h2 { font-size:20px; margin: 0; } h3 { margin: 0; } h3 small,.relation-summary strong span { font-weight: 400; font-size:13px; color: var(--ac-text); }
+.relation-summary { justify-content: flex-start; gap: 8px; margin: 14px 0 10px; border: 1px solid var(--ac-glass-line); border-radius: 12px; padding: 10px 12px; background: var(--ac-glass-control); }
+.relation-count { padding: 5px 9px; border: 1px solid var(--ac-border); border-radius: 8px; background: var(--ac-surface-soft); font-size:13px; white-space: nowrap; }
+.relation-count.passed { color: var(--ac-success); background: var(--el-color-success-light-9); }
+.relation-count.failed, .relation-count.error, .check-failed { color: var(--ac-danger); }
+.relation-count.error { background: var(--el-color-danger-light-9); }
+.relation-count.inconclusive { color: var(--ac-warning); }
 .relation-review { color: var(--ac-text); font-size:14px; overflow-wrap: anywhere; }.relation-selector { display: grid; gap: 8px; margin: 22px 0; font-size:14px; }
-select { padding: 12px; border: 1px solid var(--ac-muted); background: white; border-radius: 6px; color: var(--ac-ink); font: inherit; width: 100%; min-width: 0; }
-.relation-detail { border-top: 1px solid var(--ac-border); padding-top: 22px; } .relation-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin: 18px 0; }.relation-inputs section { padding: 16px; background: var(--ac-surface-soft); border-radius: 8px; min-width: 0; }.relation-inputs h4 { margin: 0 0 12px; font-size:14px; }.relation-inputs p,.relation-inputs li { font-size:14px; line-height: 1.7; overflow-wrap: anywhere; }.relation-inputs ul { padding-left: 16px; }.check-ok { color: var(--ac-text); }
-.relation-table-wrap { overflow-x: auto; }.relation-table { width: 100%; border-collapse: collapse; font-size:14px; text-align: left; }.relation-table th,.relation-table td { padding: 12px 8px; border-bottom: 1px solid var(--ac-border); white-space: nowrap; }.relation-table thead { color: var(--ac-text); }
+.relation-detail { border-top: 1px solid var(--ac-border); padding-top: 14px; } .relation-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }.relation-inputs section { padding: 13px; background: var(--ac-glass-control); border: 1px solid var(--ac-glass-line); border-radius: 11px; min-width: 0; }.relation-inputs h4 { margin: 0 0 8px; font-size:14px; }.relation-inputs p,.relation-inputs li { font-size:13px; line-height: 1.7; overflow-wrap: anywhere; }.relation-inputs ul { padding-left: 16px; }.check-ok { color: var(--ac-text); }
+.relation-table-wrap { overflow-x: auto; border: 1px solid var(--ac-border); border-radius: 11px; }.relation-table { width: 100%; border-collapse: collapse; font-size:14px; text-align: left; }.relation-table th,.relation-table td { padding: 10px; border-bottom: 1px solid var(--ac-border); white-space: nowrap; }.relation-table thead { color: var(--ac-ink); background: var(--ac-glass-face); }.relation-table tbody tr:last-child > * { border-bottom: 0; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size:13px; }.relation-refs { display: flex; gap: 8px; flex-wrap: wrap; }.relation-refs :deep(button) { margin-left: 0; }.relation-meta { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--ac-border); font-size:13px; overflow-wrap: anywhere; } summary { cursor: pointer; }
-@media (max-width: 700px) { .relations-panel { padding: 16px; }.relation-inputs { grid-template-columns: 1fr; } h2 { font-size:19px; }.relation-table th,.relation-table td { padding: 10px 6px; font-size:13px; } }
+@media (max-width: 760px) {
+  .relation-inputs { grid-template-columns: minmax(0, 1fr); }
+  .relations-panel .el-button, .relations-panel summary, :deep(.el-select__wrapper) { min-height: 44px; }
+  :deep(.el-select__selected-item) { font-size: 16px; }
+  .relation-table th,.relation-table td { padding: 9px 6px; font-size:13px; }
+}
 </style>

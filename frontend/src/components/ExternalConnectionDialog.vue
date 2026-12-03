@@ -6,10 +6,10 @@ import { workspace, workspacePost } from '../api/workspace'
 import ExternalSelfConnect from './ExternalSelfConnect.vue'
 
 export type ConnectionProfile = { id: string; label: string; endpoint: string; default_timeout_seconds: number; billing: string }
-const props = defineProps<{ profiles: ConnectionProfile[]; enabled: boolean; selfService?: boolean }>()
+const props = defineProps<{ profiles: ConnectionProfile[]; enabled: boolean; selfService?: boolean; initialProtocol?: 'http-json' | 'dify'; preferShared?: boolean }>()
 const open = defineModel<boolean>({ required: true })
-const emit = defineEmits<{ registered: [id: string, version: number] }>()
-const useSelf = ref(props.selfService ?? false)
+const emit = defineEmits<{ registered: [id: string, version: number]; closed: [] }>()
+const useSelf = ref(Boolean(props.selfService && !props.preferShared))
 const selfConnect = ref<InstanceType<typeof ExternalSelfConnect>>()
 const selfBusy = computed(() => selfConnect.value?.busy ?? false)
 const profileId = ref(props.profiles[0]?.id ?? '')
@@ -54,13 +54,13 @@ async function verify(register: boolean) {
 </script>
 
 <template>
-  <ElDialog v-model="open" title="接入 Agent" width="min(580px, calc(100vw - 32px))" append-to-body :close-on-click-modal="false"
-    :close-on-press-escape="!busy && !selfBusy" :show-close="!busy && !selfBusy">
+  <ElDialog v-model="open" title="接入 Agent" class="ac-inspect-dialog external-connection-dialog" modal-class="ac-inspect-overlay" width="min(620px, calc(100vw - 28px))" append-to-body :close-on-click-modal="false"
+    :close-on-press-escape="!busy && !selfBusy" :show-close="!busy && !selfBusy" @closed="emit('closed')">
     <div v-if="selfService && profiles.length" class="connection-mode">
       <ElButton :type="useSelf ? 'primary' : 'default'" :disabled="busy || selfBusy" @click="useSelf = true">接入自己的 Agent</ElButton>
       <ElButton :type="!useSelf ? 'primary' : 'default'" :disabled="busy || selfBusy" @click="useSelf = false">选择共享服务</ElButton>
     </div>
-    <ExternalSelfConnect v-if="useSelf" ref="selfConnect" :enabled="enabled"
+    <ExternalSelfConnect v-if="useSelf" ref="selfConnect" :enabled="enabled" :initial-protocol="initialProtocol"
       @registered="(id, version) => emit('registered', id, version)" />
     <form v-else-if="profiles.length" id="external-connection-form" class="connection-fields" @submit.prevent="verify(false)">
       <div class="connection-service">
@@ -94,6 +94,9 @@ async function verify(register: boolean) {
 </template>
 
 <style scoped>
+:global(.el-dialog.external-connection-dialog) { display: flex; flex-direction: column; }
+:global(.external-connection-dialog .el-dialog__body) { min-height: 0; overflow: auto; padding-top: 14px; }
+:global(.external-connection-dialog .el-dialog__header), :global(.external-connection-dialog .el-dialog__footer) { flex: none; }
 .connection-mode { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
 .connection-mode :deep(.el-button + .el-button) { margin-left: 0; }
 .connection-fields, .connection-fields label { display: grid; gap: 8px; min-width: 0; }
@@ -112,4 +115,8 @@ async function verify(register: boolean) {
 .connection-verified { color: var(--ac-success); }
 .connection-footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .connection-footer :deep(.el-button + .el-button) { margin-left: 0; }
+@media (max-width: 760px) {
+  .connection-fields :is(input, select), .connection-mode .el-button { min-height: 44px; }
+  .connection-fields :is(input, select) { font-size: 16px; }
+}
 </style>

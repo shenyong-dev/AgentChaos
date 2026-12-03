@@ -1,6 +1,100 @@
-"""Read a bounded Dify chat event stream and assemble its final reply."""
+"""Read Dify app inputs and assemble bounded chat receipts."""
 
+import re
+
+from app.agents.errors import AgentError
 from app.external.transport import decode_json
+
+INPUT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
+GUIDED_TYPES = {"text-input", "paragraph", "number", "select", "checkbox"}
+
+
+def input_form(parameters):
+    """Return only metadata the onboarding form can reliably use."""
+    rows = parameters.get("user_input_form")
+    invalid = {"status": "unavailable", "reason": "invalid_form"}
+    unsupported = {"status": "unavailable", "reason": "unsupported_field"}
+    if not isinstance(rows, list) or len(rows) > 64:
+        return invalid
+    fields, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict) or len(row) != 1:
+            return invalid
+        kind, spec = next(iter(row.items()))
+        if not isinstance(spec, dict) or type(spec.get("required")) is not bool:
+            return invalid
+        key = spec.get("variable")
+        if (
+            not isinstance(key, str)
+            or not INPUT_NAME.fullmatch(key)
+            or key in {"__proto__", "constructor", "prototype"}
+            or key in seen
+        ):
+            return invalid
+        seen.add(key)
+        if not spec["required"]:
+            continue
+        if kind not in GUIDED_TYPES or spec.get("hide", False) is not False:
+            return unsupported
+        label = spec.get("label")
+        field = {
+            "variable": key,
+            "label": label.strip()
+            if isinstance(label, str) and 0 < len(label.strip()) <= 100 and label.isprintable()
+            else key,
+            "type": kind,
+        }
+        if kind in {"text-input", "paragraph"}:
+            limit = spec.get("max_length")
+            if limit is not None and (type(limit) is not int or limit < 0):
+                return invalid
+            if limit:
+                field["max_length"] = min(limit, 4096)
+        if kind == "select":
+            options = spec.get("options")
+            if (
+                not isinstance(options, list)
+                or not 1 <= len(options) <= 50
+                or any(
+                    not isinstance(item, str)
+                    or not item.strip()
+                    or len(item) > 256
+                    or not item.isprintable()
+                    or "[REDACTED]" in item
+                    for item in options
+                )
+                or len(set(options)) != len(options)
+            ):
+                return invalid
+            field["options"] = options
+        fields.append(field)
+    return {"status": "available", "fields": fields}
+
+
+def validate_inputs(schema, inputs):
+    if schema["status"] != "available":
+        return
+    for field in schema["fields"]:
+        key, kind = field["variable"], field["type"]
+        value = inputs.get(key)
+        if kind == "select":
+            valid = isinstance(value, str) and value in field["options"]
+        elif kind == "number":
+            valid = type(value) in (int, float) and abs(value) <= 2**53 - 1
+        elif kind == "checkbox":
+            valid = type(value) is bool
+        else:
+            valid = (
+                type(value) is str
+                and bool(value.strip())
+                and len(value) <= field.get("max_length", 4096)
+            )
+        if not valid:
+            raise AgentError(
+                "external_dify_inputs_invalid",
+                f"请核对 Dify 必填字段 {key} 的值和类型。可重新识别字段。",
+                400,
+            )
 
 
 def _events(chunks):

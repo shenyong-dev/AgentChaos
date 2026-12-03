@@ -5,27 +5,40 @@ import { session, sessionFetch, onSessionReset } from './api/session'
 
 export type PageID = keyof typeof raw.pages
 export type Selection = { kind: 'case' | 'run' | 'execution' | 'version' | 'generation' | 'calibration' | 'interaction'; id: string }
+export type AssistantCue = {
+  key: string; pose: 'alert' | 'ready' | 'inspect' | 'nod'; message?: string
+  action?: { label: string; run: () => void }
+}
 export interface GuideAction { label: string; path: string; hash?: string; roles: string[]; public?: boolean; object_kind: string | null; query_key?: string; view?: string }
 export interface GuidePage { title: string; purpose: string; prerequisites: string[]; inputs: string; outputs: string; empty: string; actions: string[]; roles: string[] }
 export const catalog = raw as unknown as { version: string; boundary: string; pages: Record<PageID, GuidePage>; actions: Record<string, GuideAction>; terms: Record<string, string> }
 export const guideOpen = ref(false), guideTab = ref<'page' | 'selection' | 'next' | 'terms' | 'chat'>('page')
 export const assistantOpen = ref(false)
+export const assistantHintsEnabled = ref(true)
 export const guideNotice = ref('')
-const selection = shallowRef<{ owner: symbol; path: string; epoch: number; value?: Selection }>()
+const selection = shallowRef<{ owner: symbol; path: string; epoch: number; value?: Selection; cue?: AssistantCue }>()
 onSessionReset(() => { guideOpen.value = false; assistantOpen.value = false; selection.value = undefined })
-export function pageID(path: string): PageID { const value = path.split('/')[1]; return value && value in catalog.pages ? value as PageID : 'workspace' }
+export function pageID(path: string): PageID { const value = path === '/hosted-agents' ? 'targets' : path.split('/')[1]; return value && value in catalog.pages ? value as PageID : 'workspace' }
 export function selectedFor(path: string) { return selection.value?.path === path && selection.value.epoch === session.epoch.value ? selection.value.value : undefined }
 export function openAssistant() { guideOpen.value = false; assistantOpen.value = true }
 export function openGuide(tab: typeof guideTab.value) {
   if (tab === 'chat') { openAssistant(); return }
   assistantOpen.value = false; guideTab.value = tab; guideOpen.value = true
 }
-export function useGuideSelection(read: () => Selection | undefined) {
+export function useGuideSelection(read: () => Selection | undefined, readCue?: () => AssistantCue | undefined) {
   const route = useRoute(), owner = Symbol('page selection')
-  watch([read, () => route.fullPath, session.epoch], () => { selection.value = { owner, path: route.fullPath, epoch: session.epoch.value, value: read() } }, { immediate: true })
+  watch([read, () => readCue?.(), () => route.fullPath, session.epoch], ([value, cue, path, epoch]) => {
+    selection.value = { owner, path, epoch, value, cue }
+  }, { immediate: true })
   onScopeDispose(() => { if (selection.value?.owner === owner) selection.value = undefined })
 }
-export function useCurrentGuide() { const route = useRoute(); return { page: computed(() => pageID(route.path)), selected: computed(() => selectedFor(route.fullPath)) } }
+export function useCurrentGuide() {
+  const route = useRoute()
+  return {
+    page: computed(() => pageID(route.path)), selected: computed(() => selectedFor(route.fullPath)),
+    cue: computed(() => selection.value?.path === route.fullPath && selection.value.epoch === session.epoch.value ? selection.value.cue : undefined),
+  }
+}
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
   if (value && typeof value === 'object') return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonical((value as Record<string, unknown>)[k])).join(',') + '}'
