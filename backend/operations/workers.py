@@ -182,7 +182,10 @@ def snapshot(folder, settings):
             EXTERNAL_WEB_MOUNT + "/" + Path(values["external_agent_web_policy_path"]).name
         )
     values.pop("demo_seed_password", None)
-    for key in ("mysql_password", "redis_password", "deepseek_api_key"):
+    for key in (
+        "mysql_password", "redis_password", "deepseek_api_key", "hosted_model_encryption_key",
+        "external_agent_self_service_key",
+    ):
         values[key] = getattr(settings, key).get_secret_value()
     for key in ("mysql_host", "redis_host"):
         if values[key] in ("localhost", "127.0.0.1"):
@@ -321,7 +324,13 @@ def start(folder, profile, config, image, docker, *, control=False):
     with lock(folder):
         docker.ready()
         current = load(folder)
-        settings = Settings(_env_file=config)
+        local_api_env = PROJECT_ROOT / ".local" / "api-external.env"
+        env_files = (
+            (config, local_api_env)
+            if profile == "main" and config == PROJECT_ROOT / ".env" and local_api_env.is_file()
+            else config
+        )
+        settings = Settings(_env_file=env_files)
         observed = binding(settings)
         if current.get("desired") == "running" and time.time() - current.get("heartbeat", 0) < 15:
             if current.get("binding") != observed or bool(current.get("control")) != control:

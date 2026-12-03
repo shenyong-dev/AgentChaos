@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.schemas.guidance import GuideContext
+from app.schemas.guidance import GuideContext, PageID
 
 
 class CopilotContext(GuideContext):
@@ -27,6 +27,19 @@ class CopilotAsk(BaseModel):
     request_id: UUID
     context_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     question: str = Field(min_length=1, max_length=1500)
+    hosted_session_id: UUID | None = None
+    context: CopilotContext | None = None
+
+
+class OfficialReferenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    page: PageID
+    topic: str = Field(pattern=r"^[a-z][a-z0-9-]{2,30}$")
+
+
+class ExecutionAnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    evidence_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class CitedStatement(BaseModel):
@@ -43,3 +56,9 @@ class CopilotAnswer(BaseModel):
     next_steps: list[CitedStatement] = Field(max_length=4)
     action_ids: list[str] = Field(max_length=4)
     certainty: Literal["limited", "insufficient"]
+
+
+class GeneralAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    text: str = Field(min_length=1, max_length=1600)
+    citations: list[str] = Field(default_factory=list, max_length=4)

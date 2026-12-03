@@ -26,7 +26,7 @@ test.afterEach(() => { expect(errors).toEqual([]); expect(writes).toEqual([]) })
 
 test('all primary pages retain one clear functional heading and usable help without descriptive header paragraphs', async ({ page }) => {
   test.setTimeout(90000)
-  for (const [path, heading] of Object.entries({ '/workspace':'项目概览','/targets':'对象与版本','/library':'开发用例库','/workbench':'测试工作台','/runs':'运行证据','/interactive':'预约 Agent 调试','/cases':'AI生成与审核','/judging':'辅助评价与校准','/semantic':'独立语义复核','/reports':'缺陷与报告','/environment':'工程环境' })) {
+  for (const [path, heading] of Object.entries({ '/workspace':'开始一次测试','/targets':'对象与版本','/library':'开发用例库','/workbench':'测试工作台','/runs':'运行证据','/interactive':'预约 Agent 调试','/cases':'AI生成与审核','/judging':'辅助评价与校准','/semantic':'独立语义复核','/reports':'缺陷与报告','/environment':'工程环境' })) {
     await page.goto(path); await expect(page.getByRole('heading', { name:heading, exact:true, level:1 })).toBeVisible()
     await expect(page.locator('.page-heading p,.page-heading .eyebrow')).toHaveCount(0)
     await expect(page.getByRole('button',{name:'打开页面使用指引',exact:true})).toBeVisible()

@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElButton, ElDialog, ElInput, ElOption, ElSelect, ElSwitch, ElTabPane, ElTabs, ElTag } from 'element-plus'
 import 'element-plus/es/components/switch/style/css'
 import 'element-plus/es/components/tabs/style/css'
 import 'element-plus/es/components/tag/style/css'
-import { Plus, Refresh, Search } from '@element-plus/icons-vue'
+import { Clock, Cpu, DataAnalysis, EditPen, Plus, Reading, Refresh, Search, Tickets, User } from '@element-plus/icons-vue'
+import { Activity, Badge, Boxes, Fingerprint, ListVideo, ScrollText, UsersRound } from '@lucide/vue'
+import { moduleIcons } from '../icons'
 import { session, sessionFetch } from '../api/session'
 import LoginAuditPanel from '../components/LoginAuditPanel.vue'
 import { roleLabel } from '../roles'
@@ -22,7 +24,20 @@ type Summary = {
 
 const roles = ['user', 'operator', 'reviewer', 'admin']
 const states: Record<string, string> = { queued: '排队中', running: '运行中', cancelling: '正在取消', completed: '已结束', failed: '运行失败', cancelled: '已取消' }
+const sections = {
+  accounts: { label: '用户管理', title: '账号列表', detail: '查看角色、账号状态与模型调用权限。', icon: UsersRound },
+  'login-events': { label: '登录日志', title: '登录记录', detail: '按账号、结果与时间筛选，打开明细核对单次登录。', icon: ScrollText },
+  sessions: { label: '登录会话', title: '在线会话', detail: '核对登录时间和空闲过期时间，可撤销其他会话。', icon: Fingerprint },
+  runs: { label: '全站运行', title: '测试运行', detail: '从运行查看每条用例的执行状态和尝试次数。', icon: Activity },
+} satisfies Record<Section, { label: string; title: string; detail: string; icon: typeof UsersRound }>
 const section = ref<Section>('accounts'), summary = ref<Summary>()
+const currentSection = computed(() => sections[section.value])
+const metrics = computed(() => summary.value ? [
+  { label: '平台账号', value: summary.value.accounts, icon: Badge },
+  { label: '普通用户', value: summary.value.roles.user ?? 0, icon: User },
+  { label: '测试对象', value: summary.value.targets, icon: Boxes },
+  { label: '测试运行', value: summary.value.runs, icon: ListVideo },
+] : [])
 const accounts = ref<Account[]>([]), sessions = ref<Login[]>([]), runs = ref<Run[]>([])
 const cursor = ref<string | number | null>(null), query = ref(''), appliedQuery = ref('')
 const loading = ref(false), error = ref(''), notice = ref('')
@@ -36,6 +51,13 @@ const savingSwitch = ref<number | 'global'>()
 const auditPanel = ref<InstanceType<typeof LoginAuditPanel>>()
 const auditAccount = ref<Account>()
 let revision = 0
+
+function runTone(status: string) {
+  if (status === 'running') return 'primary'
+  if (status === 'failed') return 'danger'
+  if (status === 'queued' || status === 'cancelling') return 'warning'
+  return 'info'
+}
 
 async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const response = await sessionFetch(`/api/v1/admin/${path}`, {
@@ -188,79 +210,106 @@ onMounted(() => void load())
 
 <template>
   <div class="admin-page">
-    <header class="admin-header"><h1>平台管理</h1><ElButton :icon="Refresh"
-      :disabled="section === 'login-events' ? auditPanel?.loading : loading" @click="load()">刷新</ElButton></header>
-    <dl v-if="summary" class="admin-metrics">
-      <div><dt>平台账号</dt><dd>{{ summary.accounts }}</dd></div>
-      <div><dt>普通用户</dt><dd>{{ summary.roles.user ?? 0 }}</dd></div>
-      <div><dt>测试对象</dt><dd>{{ summary.targets }}</dd></div>
-      <div><dt>测试运行</dt><dd>{{ summary.runs }}</dd></div>
-    </dl>
-    <section class="admin-panel">
-      <ElTabs v-model="section">
-        <ElTabPane name="accounts" label="用户管理" />
-        <ElTabPane name="login-events" label="登录日志" />
-        <ElTabPane name="sessions" label="登录会话" />
-        <ElTabPane name="runs" label="全站运行" />
-      </ElTabs>
-      <LoginAuditPanel v-if="section === 'login-events'" ref="auditPanel" :account="auditAccount"
-        @clear-account="auditAccount = undefined" />
-      <template v-else>
-      <section v-if="section === 'accounts' && summary" class="model-call-policy" aria-label="模型调用权限">
-        <div>
-          <h2>真实模型调用</h2>
-          <p>适用于场地预约、模拟退款和批量测试。全局与账号均开启后才可发起新调用。</p>
-          <small v-if="!summary.interactive_configured || !summary.batch_configured">
-            {{ !summary.interactive_configured && !summary.batch_configured ? '对话和批量测试的模型配置尚未就绪。' : !summary.interactive_configured ? '对话测试的模型配置尚未就绪。' : '批量测试的模型配置尚未就绪。' }}
-          </small>
+    <section class="admin-overview" aria-labelledby="admin-heading">
+      <header class="admin-header">
+        <div class="admin-heading">
+          <span class="admin-heading-icon"><component :is="moduleIcons.admin" aria-hidden="true" /></span>
+          <div><h1 id="admin-heading">平台管理</h1><p>管理账号、登录安全与全站测试运行</p></div>
         </div>
-        <div class="model-global-switch">
-          <span>全局开关</span>
-          <ElSwitch :model-value="summary.model_calls_enabled" :loading="savingSwitch === 'global'"
-            :disabled="loading || savingSwitch !== undefined" aria-label="全局真实模型调用"
-            @update:model-value="value => changeModelCalls(value === true)" />
+        <ElButton class="admin-refresh" :icon="Refresh" :loading="section === 'login-events' ? auditPanel?.loading : loading" @click="load()">刷新</ElButton>
+      </header>
+      <dl v-if="metrics.length" class="admin-metrics" aria-label="平台概览">
+        <div v-for="item in metrics" :key="item.label">
+          <dt>{{ item.label }}</dt><dd>{{ item.value }}</dd>
+          <span class="admin-metric-icon"><component :is="item.icon" aria-hidden="true" /></span>
         </div>
-      </section>
-      <div v-if="section === 'accounts'" class="admin-tools">
-        <form class="admin-search" @submit.prevent="search"><ElInput v-model="query" aria-label="搜索账号" placeholder="搜索账号" maxlength="32" clearable /><ElButton :icon="Search" native-type="submit" :disabled="loading">查找</ElButton></form>
-        <ElButton type="primary" :icon="Plus" @click="edit()">添加账号</ElButton>
-      </div>
-      <p v-if="notice" role="status" class="admin-success">{{ notice }}</p>
-      <p v-if="error" role="alert" class="evidence-error">{{ error }}</p>
-      <div class="admin-table" :aria-busy="loading">
-        <table v-if="section === 'accounts'">
-          <thead><tr><th>账号</th><th>角色</th><th>状态</th><th>模型调用</th><th>操作</th></tr></thead>
-          <tbody><tr v-for="row in accounts" :key="row.id">
-            <td><strong>{{ row.username }}</strong><small v-if="row.id === session.identity.value?.user_id">当前账号</small></td>
-            <td>{{ roleLabel(row.role) }}</td>
-            <td><ElTag :type="row.enabled ? 'success' : 'info'">{{ row.enabled ? '已启用' : '已停用' }}</ElTag></td>
-            <td><ElSwitch :model-value="row.model_calls_enabled" :loading="savingSwitch === row.id"
-              :disabled="loading || savingSwitch !== undefined" :aria-label="`${row.username} 真实模型调用`"
-              @update:model-value="value => changeModelCalls(value === true, row)" /></td>
-            <td>
-              <div class="admin-account-actions">
-                <ElButton link type="primary" :aria-label="`登录日志 · ${row.username}`" @click="showLoginEvents(row)">登录日志</ElButton>
-                <template v-if="row.id !== session.identity.value?.user_id">
-                  <ElButton link type="primary" @click="edit(row)">编辑</ElButton>
-                  <ElButton link :type="row.enabled ? 'danger' : 'primary'" @click="confirm({ account: row })">{{ row.enabled ? '停用' : '启用' }}</ElButton>
-                </template>
+      </dl>
+    </section>
+
+    <section class="admin-panel" aria-label="管理工具">
+      <ElTabs v-model="section" class="admin-tabs">
+        <ElTabPane v-for="(item, id) in sections" :key="id" :name="id">
+          <template #label><span class="admin-tab-label"><component :is="item.icon" aria-hidden="true" />{{ item.label }}</span></template>
+          <div v-if="section === id" class="admin-panel-body">
+            <header class="admin-section-heading">
+              <div><h2>{{ currentSection.title }}</h2><p>{{ currentSection.detail }}</p></div>
+              <ElButton v-if="section === 'accounts'" type="primary" :icon="Plus" @click="edit()">添加账号</ElButton>
+            </header>
+
+            <LoginAuditPanel v-if="section === 'login-events'" ref="auditPanel" :account="auditAccount"
+              @clear-account="auditAccount = undefined" />
+            <template v-else>
+              <section v-if="section === 'accounts' && summary" class="model-call-policy" aria-label="模型调用权限">
+                <span class="admin-policy-icon"><Cpu aria-hidden="true" /></span>
+                <div class="admin-policy-copy">
+                  <h3>真实模型调用</h3>
+                  <p>适用于场地预约、模拟退款和批量测试。全局与账号均开启后才可发起新调用。</p>
+                  <small v-if="!summary.interactive_configured || !summary.batch_configured">
+                    {{ !summary.interactive_configured && !summary.batch_configured ? '对话和批量测试的模型配置尚未就绪。' : !summary.interactive_configured ? '对话测试的模型配置尚未就绪。' : '批量测试的模型配置尚未就绪。' }}
+                  </small>
+                </div>
+                <div class="model-global-switch">
+                  <span>{{ summary.model_calls_enabled ? '全局已开启' : '全局已关闭' }}</span>
+                  <ElSwitch :model-value="summary.model_calls_enabled" :loading="savingSwitch === 'global'"
+                    :disabled="loading || savingSwitch !== undefined" aria-label="全局真实模型调用"
+                    @update:model-value="value => changeModelCalls(value === true)" />
+                </div>
+              </section>
+              <form v-if="section === 'accounts'" class="admin-search" @submit.prevent="search">
+                <ElInput v-model="query" :prefix-icon="Search" aria-label="搜索账号" placeholder="按账号名称查找" maxlength="32" clearable />
+                <ElButton native-type="submit" :disabled="loading">查找</ElButton>
+              </form>
+              <p v-if="notice" role="status" class="admin-success">{{ notice }}</p>
+              <p v-if="error" role="alert" class="evidence-error">{{ error }}</p>
+
+              <div class="admin-table" :aria-busy="loading">
+                <table v-if="section === 'accounts' && accounts.length" role="table" aria-label="账号列表">
+                  <thead role="rowgroup"><tr role="row"><th scope="col">账号</th><th scope="col">角色</th><th scope="col">状态</th><th scope="col">模型调用</th><th scope="col">操作</th></tr></thead>
+                  <tbody role="rowgroup"><tr v-for="row in accounts" :key="row.id" role="row">
+                    <td class="admin-row-primary" role="cell"><span class="admin-row-icon"><User aria-hidden="true" /></span><div><strong>{{ row.username }}</strong><small v-if="row.id === session.identity.value?.user_id">当前账号</small></div></td>
+                    <td role="cell"><span class="admin-mobile-label">角色</span>{{ roleLabel(row.role) }}</td>
+                    <td role="cell"><span class="admin-mobile-label">账号状态</span><ElTag round :type="row.enabled ? 'success' : 'info'">{{ row.enabled ? '已启用' : '已停用' }}</ElTag></td>
+                    <td role="cell"><span class="admin-mobile-label">模型调用</span><ElSwitch :model-value="row.model_calls_enabled" :loading="savingSwitch === row.id"
+                      :disabled="loading || savingSwitch !== undefined" :aria-label="`${row.username} 真实模型调用`"
+                      @update:model-value="value => changeModelCalls(value === true, row)" /></td>
+                    <td class="admin-row-footer" role="cell">
+                      <div class="admin-account-actions">
+                        <ElButton :icon="Tickets" :aria-label="`登录日志 · ${row.username}`" @click="showLoginEvents(row)">登录日志</ElButton>
+                        <template v-if="row.id !== session.identity.value?.user_id">
+                          <ElButton :icon="EditPen" @click="edit(row)">编辑</ElButton>
+                          <ElButton :type="row.enabled ? 'danger' : 'default'" plain @click="confirm({ account: row })">{{ row.enabled ? '停用' : '启用' }}</ElButton>
+                        </template>
+                      </div>
+                    </td>
+                  </tr></tbody>
+                </table>
+                <table v-else-if="section === 'sessions' && sessions.length" role="table" aria-label="在线会话">
+                  <thead role="rowgroup"><tr role="row"><th scope="col">账号</th><th scope="col">登录时间</th><th scope="col">空闲过期时间</th><th scope="col">操作</th></tr></thead>
+                  <tbody role="rowgroup"><tr v-for="row in sessions" :key="row.id" role="row">
+                    <td class="admin-row-primary" role="cell"><span class="admin-row-icon"><Clock aria-hidden="true" /></span><div><strong>{{ row.username }}</strong><small>{{ roleLabel(row.role) }}</small></div></td>
+                    <td role="cell"><span class="admin-mobile-label">登录时间</span>{{ date(row.created_at) }}</td>
+                    <td role="cell"><span class="admin-mobile-label">空闲过期时间</span>{{ date(row.idle_expires_at) }}</td>
+                    <td class="admin-row-footer" role="cell"><ElTag v-if="row.current" round>当前会话</ElTag><ElButton v-else type="danger" plain @click="confirm({ login: row })">撤销登录</ElButton></td>
+                  </tr></tbody>
+                </table>
+                <table v-else-if="section === 'runs' && runs.length" role="table" aria-label="测试运行">
+                  <thead role="rowgroup"><tr role="row"><th scope="col">运行</th><th scope="col">发起人</th><th scope="col">状态</th><th scope="col">执行时间</th><th scope="col">操作</th></tr></thead>
+                  <tbody role="rowgroup"><tr v-for="row in runs" :key="row.run_id" role="row">
+                    <td class="admin-row-primary" role="cell"><span class="admin-row-icon"><DataAnalysis aria-hidden="true" /></span><div><strong>{{ row.target }}</strong><small class="admin-run-id">{{ row.run_id }}</small></div></td>
+                    <td role="cell"><span class="admin-mobile-label">发起人</span>{{ row.owner }}</td>
+                    <td role="cell"><span class="admin-mobile-label">运行状态</span><ElTag round :type="runTone(row.status)">{{ states[row.status] ?? row.status }}</ElTag></td>
+                    <td role="cell"><span class="admin-mobile-label">执行时间</span>{{ date(row.started_at) }}<small v-if="row.finished_at">结束于 {{ date(row.finished_at) }}</small></td>
+                    <td class="admin-row-footer" role="cell"><div class="admin-account-actions"><ElButton :icon="Reading" @click="openRun(row)">查看执行</ElButton><ElButton v-if="['queued', 'running'].includes(row.status)" type="danger" plain @click="confirm({ run: row })">取消运行</ElButton></div></td>
+                  </tr></tbody>
+                </table>
+                <p v-if="loading" class="admin-empty" role="status">正在读取…</p>
+                <p v-else-if="!error && !(section === 'accounts' ? accounts.length : section === 'sessions' ? sessions.length : runs.length)" class="admin-empty" role="status">{{ cursor === null ? '暂无匹配记录。' : '本批暂无匹配，继续读取其余记录。' }}</p>
               </div>
-            </td>
-          </tr></tbody>
-        </table>
-        <table v-else-if="section === 'sessions'">
-          <thead><tr><th>账号</th><th>登录时间</th><th>空闲过期时间</th><th>操作</th></tr></thead>
-          <tbody><tr v-for="row in sessions" :key="row.id"><td><strong>{{ row.username }}</strong><small>{{ roleLabel(row.role) }}</small></td><td>{{ date(row.created_at) }}</td><td>{{ date(row.idle_expires_at) }}</td><td><ElTag v-if="row.current">当前会话</ElTag><ElButton v-else type="danger" link @click="confirm({ login: row })">撤销登录</ElButton></td></tr></tbody>
-        </table>
-        <table v-else>
-          <thead><tr><th>运行</th><th>发起人</th><th>状态</th><th>执行时间</th><th>操作</th></tr></thead>
-          <tbody><tr v-for="row in runs" :key="row.run_id"><td><strong>{{ row.target }}</strong><small>{{ row.run_id }}</small></td><td>{{ row.owner }}</td><td>{{ states[row.status] ?? row.status }}</td><td>{{ date(row.started_at) }}<small v-if="row.finished_at">结束于 {{ date(row.finished_at) }}</small></td><td><ElButton link type="primary" @click="openRun(row)">查看执行</ElButton><ElButton v-if="['queued', 'running'].includes(row.status)" link type="danger" @click="confirm({run: row})">取消运行</ElButton></td></tr></tbody>
-        </table>
-      </div>
-      <p v-if="loading" class="admin-empty" role="status">正在读取…</p>
-      <p v-else-if="!error && !(section === 'accounts' ? accounts.length : section === 'sessions' ? sessions.length : runs.length)" class="admin-empty" role="status">{{ cursor === null ? '暂无匹配记录。' : '本批暂无匹配，继续读取其余记录。' }}</p>
-      <footer v-if="cursor !== null" class="admin-more"><ElButton :disabled="loading" @click="load(true)">读取更多</ElButton></footer>
-      </template>
+              <footer v-if="cursor !== null" class="admin-more"><ElButton :disabled="loading" @click="load(true)">读取更多</ElButton></footer>
+            </template>
+          </div>
+        </ElTabPane>
+      </ElTabs>
     </section>
 
     <ElDialog v-model="editor" :title="editing ? `编辑 ${editing.username}` : '添加账号'" width="min(500px, calc(100vw - 32px))" append-to-body :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy" @closed="password = ''">
@@ -277,13 +326,13 @@ onMounted(() => void load())
       <p v-else-if="confirmation && 'run' in confirmation">确认取消 {{ confirmation.run.owner }} 发起的运行？已经保存的执行结果会保留。</p>
       <p v-else>撤销后，这次登录会失效。</p>
       <p v-if="dialogError" role="alert" class="evidence-error">{{ dialogError }}</p>
-      <template #footer><ElButton :disabled="busy" @click="confirmOpen = false">取消</ElButton><ElButton type="primary" :loading="busy" @click="apply">确认</ElButton></template>
+      <template #footer><ElButton :disabled="busy" @click="confirmOpen = false">取消</ElButton><ElButton :type="confirmation && 'account' in confirmation && !confirmation.account.enabled ? 'primary' : 'danger'" :loading="busy" @click="apply">确认</ElButton></template>
     </ElDialog>
     <ElDialog v-model="detailOpen" title="运行执行明细" width="min(720px, calc(100vw - 32px))" append-to-body>
       <p v-if="detailLoading" role="status">正在读取…</p>
       <p v-if="detailError" class="evidence-error" role="alert">{{ detailError }}</p>
       <div v-if="detail" class="admin-table">
-        <p>{{ selectedRun?.target }} · {{ states[detail.status] ?? detail.status }}</p>
+        <div class="admin-detail-heading"><strong>{{ selectedRun?.target }}</strong><ElTag round :type="runTone(detail.status)">{{ states[detail.status] ?? detail.status }}</ElTag></div>
         <table v-if="detail.executions.length">
           <thead><tr><th>用例</th><th>执行状态</th><th>尝试次数</th></tr></thead>
           <tbody><tr v-for="row in detail.executions" :key="row.execution_id"><td>{{ row.case_key ?? row.execution_id }}</td><td>{{ states[row.status] ?? row.status }}</td><td>{{ row.attempt }}</td></tr></tbody>
@@ -296,13 +345,119 @@ onMounted(() => void load())
 </template>
 
 <style scoped>
-.model-call-policy { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:15px 16px; margin:0 0 16px; border:1px solid var(--ac-border); border-radius:10px; background:var(--ac-surface-soft); }
-.model-call-policy h2 { font-size:15px; margin:0 0 5px; }
-.model-call-policy p,.model-call-policy small { margin:0; font-size:12px; color:var(--ac-muted); }
-.model-call-policy small { display:block; margin-top:5px; }
-.model-global-switch { display:flex; align-items:center; gap:9px; flex-shrink:0; font-size:13px; }
-.admin-account-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; }
-.admin-account-actions .el-button { margin: 0; }
-@media(max-width:520px) { .model-call-policy { align-items:flex-start; flex-direction:column; gap:8px; } }
-.admin-page{max-width:1320px;margin-inline:auto;display:grid;gap:22px}.admin-header,.admin-tools,.admin-search,.admin-more{display:flex;align-items:center;gap:10px}.admin-header,.admin-tools{justify-content:space-between}.admin-header h1{margin:0}.admin-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:0}.admin-metrics div,.admin-panel{background:var(--ac-surface);border:1px solid var(--ac-border);border-radius:14px}.admin-metrics div{padding:16px 20px}.admin-metrics dt,.admin-table small,.admin-empty{color:var(--ac-muted)}.admin-metrics dd{font-size:27px;font-weight:680;margin:4px 0 0;font-variant-numeric:tabular-nums}.admin-panel{min-width:0;padding:8px 20px 20px}.admin-tools{margin:4px 0 16px}.admin-search{flex:0 1 390px;min-width:0}.admin-table{overflow:auto}.admin-table table{width:100%;min-width:460px;border-collapse:collapse;text-align:left}.admin-table th,.admin-table td{padding:13px 12px;border-bottom:1px solid var(--ac-border)}.admin-table th{font-weight:600;color:var(--ac-muted);background:var(--ac-surface-soft)}.admin-table small{display:block;margin-top:3px;overflow-wrap:anywhere}.admin-empty{text-align:center;padding:28px 8px}.admin-more{justify-content:flex-end;padding-top:14px}.admin-success{color:var(--el-color-success)}.admin-form,.admin-form label{display:grid;gap:8px}.admin-form{gap:16px}.admin-form :deep(.el-select){width:100%}@media(max-width:720px){.admin-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.admin-panel{padding-inline:14px}.admin-tools{align-items:stretch;flex-direction:column}.admin-search{flex:auto}.admin-tools>.el-button{align-self:flex-start}}
+.admin-page { container-type: inline-size; display: grid; gap: 19px; max-width: 1320px; margin-inline: auto; min-width: 0; }
+.admin-overview, .admin-panel {
+  min-width: 0; border: 1px solid var(--ac-glass-line); border-radius: 16px;
+  background: var(--ac-surface); box-shadow: 0 1px var(--ac-glass-edge) inset, var(--ac-shadow);
+}
+.admin-overview { background: radial-gradient(ellipse at 100% 0%, color-mix(in srgb, var(--ac-glass-sky) 21%, transparent), transparent 53%), var(--ac-surface); }
+.admin-header, .admin-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.admin-header { padding: clamp(15px, 2.4cqi, 30px); }
+.admin-heading { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.admin-heading h1 { margin: 0; font-size: clamp(25px, 4cqi, 38px); line-height: 1.2; color: var(--ac-ink); }
+.admin-header p, .admin-section-heading p { margin: 5px 0 0; font-size: 13px; line-height: 1.55; color: var(--ac-muted); }
+.admin-heading-icon, .admin-metric-icon, .admin-policy-icon, .admin-row-icon {
+  display: inline-grid; place-items: center; flex: none; border: 1px solid var(--ac-glass-line);
+  border-radius: 9px; background: var(--ac-glass-control); color: var(--ac-link); box-shadow: 0 1px var(--ac-glass-edge) inset;
+}
+.admin-heading-icon { width: 48px; height: 48px; border-radius: 13px; }
+.admin-heading-icon svg { width: 22px; height: 22px; }
+.admin-refresh { flex: none; min-height: 36px; }
+.admin-metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); margin: 0; border-top: 1px solid var(--ac-border); }
+.admin-metrics > div { position: relative; min-width: 0; padding: 13px clamp(13px, 2.2cqi, 27px); }
+.admin-metrics > div + div { border-inline-start: 1px solid var(--ac-border); }
+.admin-metrics dt { padding-inline-end: 31px; color: var(--ac-muted); font-size: 12px; }
+.admin-metrics dd { margin: 4px 0 0; color: var(--ac-ink); font-size: clamp(22px, 3.9cqi, 30px); font-weight: 680; font-variant-numeric: tabular-nums; }
+.admin-metric-icon { position: absolute; top: 15px; right: clamp(11px, 1.9cqi, 24px); width: 28px; height: 28px; }
+.admin-metric-icon svg, .admin-row-icon svg { width: 15px; height: 15px; }
+
+.admin-tabs :deep(.el-tabs__header) { margin: 0; padding: 9px clamp(12px, 2cqi, 24px); border-bottom: 1px solid var(--ac-border); }
+.admin-tabs :deep(.el-tabs__nav-wrap::after), .admin-tabs :deep(.el-tabs__active-bar) { display: none; }
+.admin-tabs :deep(.el-tabs__nav) { display: flex; gap: 5px; }
+.admin-tabs :deep(.el-tabs__item) {
+  height: 40px; padding-inline: 13px; border: 1px solid transparent; border-radius: 8px;
+  color: var(--ac-muted); transition: transform 140ms var(--ac-ease);
+}
+.admin-tabs :deep(.el-tabs__item.is-active) { border-color: var(--ac-glass-line); color: var(--ac-ink); background: var(--ac-glass-control); font-weight: 680; }
+.admin-tabs :deep(.el-tabs__item:hover) { color: var(--ac-ink); background: var(--ac-glass-hover); }
+.admin-tabs :deep(.el-tabs__item:active) { transform: scale(.98); }
+.admin-tabs :deep(.el-tabs__item:focus-visible) { outline: 2px solid var(--ac-link); outline-offset: -3px; }
+.admin-tab-label { display: inline-flex; align-items: center; gap: 6px; }
+.admin-tab-label svg { width: 16px; height: 16px; flex: none; }
+.admin-panel-body { display: grid; gap: 14px; min-width: 0; padding: clamp(13px, 2.1cqi, 25px); }
+.admin-section-heading h2 { margin: 0; color: var(--ac-ink); font-size: 20px; font-weight: 670; }
+.admin-section-heading .el-button { flex: none; }
+
+.model-call-policy {
+  display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 11px; padding: 12px;
+  border: 1px solid var(--ac-glass-line); border-radius: 11px;
+  background: linear-gradient(110deg, var(--ac-glass-face), var(--ac-surface-soft));
+}
+.admin-policy-icon { width: 33px; height: 33px; }
+.admin-policy-icon svg { width: 17px; height: 17px; }
+.model-call-policy h3 { margin: 0 0 3px; color: var(--ac-ink); font-size: 14px; }
+.model-call-policy p, .model-call-policy small { margin: 0; font-size: 12px; line-height: 1.55; color: var(--ac-muted); }
+.model-call-policy small { display: block; margin-top: 4px; color: var(--el-color-warning); }
+.model-global-switch { display: flex; justify-content: flex-end; align-items: center; gap: 8px; font-size: 12px; color: var(--ac-ink); }
+.admin-search { display: flex; gap: 7px; width: min(100%, 392px); }
+.admin-search > :first-child { min-width: 0; }
+.admin-success, .admin-panel-body > .evidence-error { margin: 0; }
+.admin-success { color: var(--el-color-success); font-size: 13px; }
+
+.admin-table { min-width: 0; overflow: auto; border: 1px solid var(--ac-border); border-radius: 11px; }
+.admin-table table { width: 100%; border-collapse: collapse; text-align: start; font-size: 13px; }
+.admin-table th, .admin-table td { padding: 10px clamp(8px, 1.25cqi, 16px); vertical-align: middle; text-align: start; overflow-wrap: anywhere; }
+.admin-table th { background: var(--ac-surface-soft); color: var(--ac-muted); font-weight: 620; }
+.admin-table td { border-top: 1px solid var(--ac-border); }
+.admin-table tr:hover td { background: color-mix(in srgb, var(--ac-hover) 46%, transparent); }
+.admin-table strong { color: var(--ac-ink); font-weight: 660; }
+.admin-table small { display: block; margin-top: 3px; color: var(--ac-muted); font-size: 11px; }
+.admin-row-icon { width: 29px; height: 29px; margin: 0 7px 0 0; vertical-align: middle; }
+.admin-row-icon + div { display: inline-block; vertical-align: middle; max-width: 100%; }
+.admin-run-id { font-variant-numeric: tabular-nums; }
+.admin-account-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.admin-row-footer .el-button { min-height: 29px; margin: 0; padding-inline: 7px; font-size: 12px; }
+.admin-row-footer :deep(.el-icon) { font-size: 13px; }
+.admin-mobile-label { display: none; }
+.admin-empty { margin: 0; padding: 25px 9px; text-align: center; color: var(--ac-muted); font-size: 13px; }
+.admin-more { display: flex; justify-content: flex-end; }
+.admin-form, .admin-form label { display: grid; gap: 8px; }
+.admin-form { gap: 15px; }
+.admin-form :deep(.el-select) { width: 100%; }
+.admin-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; color: var(--ac-ink); }
+
+@container (max-width: 790px) {
+  .admin-table table[role=table], .admin-table tbody[role=rowgroup] { display: block; }
+  .admin-table thead[role=rowgroup] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .admin-table tr[role=row] { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 6px 13px; padding: 10px; }
+  .admin-table tbody tr[role=row] + tr { border-top: 1px solid var(--ac-border); }
+  .admin-table td[role=cell] { min-width: 0; padding: 0; border: 0; }
+  .admin-row-primary, .admin-row-footer { grid-column: 1 / -1; }
+  .admin-row-footer { padding-top: 4px !important; }
+  .admin-mobile-label { display: block; margin-bottom: 2px; color: var(--ac-muted); font-size: 11px; }
+}
+@container (max-width: 560px) {
+  .admin-heading { gap: 7px; }
+  .admin-heading-icon { width: 36px; height: 36px; }
+  .admin-heading-icon svg { width: 17px; height: 17px; }
+  .admin-header p, .admin-section-heading p { font-size: 12px; }
+  .admin-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .admin-metrics > div:nth-child(odd) { border-inline-start: 0; }
+  .admin-metrics > div:nth-child(n+3) { border-top: 1px solid var(--ac-border); }
+  .admin-tabs :deep(.el-tabs__nav) { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); width: 100%; }
+  .admin-tabs :deep(.el-tabs__item) { padding-inline: 6px; }
+  .admin-tabs :deep(.el-tabs__nav-next), .admin-tabs :deep(.el-tabs__nav-prev) { display: none; }
+  .admin-tabs :deep(.el-tabs__nav-wrap.is-scrollable) { padding: 0; }
+  .model-call-policy { grid-template-columns: auto minmax(0,1fr); gap: 6px 9px; }
+  .model-global-switch { grid-column: 1 / -1; padding-top: 4px; border-top: 1px solid var(--ac-border); }
+}
+@media (max-width: 760px) {
+  .admin-page { padding-bottom: 53px; }
+  .admin-tabs :deep(.el-tabs__item), .admin-page .el-button, .admin-page :deep(.el-switch) { min-height: 44px; }
+  .admin-search :deep(input), .admin-form :deep(input), .admin-form :deep(.el-select__wrapper) { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .admin-tabs :deep(.el-tabs__item) { transition: none; }
+  .admin-tabs :deep(.el-tabs__item:active) { transform: none; }
+}
 </style>

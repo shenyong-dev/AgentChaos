@@ -20,21 +20,39 @@ import './workspace.css'
 import './navigation.css'
 import './reports.css'
 import './design-system.css'
-import { pageTitle } from './navigation'
+import './materials.css'
+import './quality.css'
+import { agentManagement, agentPages, navigationPath, pageTitle } from './navigation'
 
 const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior(to, from, savedPosition) {
+    if (savedPosition) return savedPosition
+    if (navigationPath(to.path) === agentManagement.path && to.path !== from.path) {
+      return { top: 0 }
+    }
+    return false
+  },
   routes: [
     { path: '/', redirect: '/workspace' },
     { path: '/workspace', component: WorkspacePage },
     { path: '/admin', component: () => import('./pages/AdminPage.vue') },
     { path: '/targets', component: WorkspacePage },
-    { path: '/external-agents', component: () => import('./pages/ExternalAgentsPage.vue') },
+    {
+      path: agentManagement.path,
+      component: () => import('./pages/AgentManagementPage.vue'),
+      children: [
+        { path: '', redirect: agentPages.external.path },
+        { path: agentPages.external.path, component: () => import('./pages/ExternalAgentsPage.vue') },
+        { path: agentPages.hosted.path, component: () => import('./pages/HostedAgentsPage.vue') },
+      ],
+    },
     { path: '/library', component: WorkspacePage },
     { path: '/workbench', component: WorkspacePage },
     { path: '/reports', component: ReportsPage },
     { path: '/reports/research', component: () => import('./pages/ResearchPage.vue') },
     { path: '/interactive/refund/:refundSessionId?', component: AgentTestPage },
+    { path: '/interactive/hosted/:hostedSessionId?', component: AgentTestPage },
     { path: '/interactive/:sessionId?', component: AgentTestPage },
     { path: '/environment', component: EnvironmentPage },
     { path: '/runs/:runId?', component: EvidencePage },

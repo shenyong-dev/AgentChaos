@@ -4,10 +4,14 @@ from uuid import uuid4
 
 import pytest
 from agent_test_support import OfflineGateway
+from langchain_core.messages import AIMessage
+from pydantic import SecretStr
 from test_judging import lab as lab  # noqa:F401
 from test_judging import label_all
 
 from app.agents.errors import AgentError
+from app.judging import service as module
+from app.judging.budget import AUTHORIZATION, PROTOCOL_AUTHORIZATION
 from app.judging.service import JudgeService
 from app.schemas.judging import RequestID, SealLabels
 
@@ -66,3 +70,84 @@ def test_full_protocol_manifest_must_stay_frozen_before_sealing(lab):
         )
     assert exc.value.code == "judge_protocol_changed"
     assert svc.read(1, batch["batch_id"])["seal"] is None
+
+
+def test_local_approval_is_batch_bound_immutable_and_uses_its_own_budget(lab, monkeypatch):
+    engine, redis, existing_settings = lab
+    settings = existing_settings.model_copy(
+        update={
+            "app_env": "development",
+            "cloud_deployment_id": "",
+            "mysql_host": "127.0.0.1",
+            "redis_host": "127.0.0.1",
+            "judge_allow_paid_model_calls": True,
+            "judge_budget_authorization_id": AUTHORIZATION,
+            "judge_budget_unlimited": True,
+            "judge_max_output_tokens": 1536,
+            "deepseek_api_key": SecretStr("synthetic-key-only"),
+            "judge_thinking": "disabled",
+        }
+    )
+    svc = JudgeService(engine, redis, settings, dataset_task="T17B")
+
+    def seal():
+        batch = svc.create(1, RequestID(request_id=uuid4()))
+        label_all(svc, batch)
+        return batch["batch_id"], svc.seal(
+            2,
+            batch["batch_id"],
+            SealLabels(
+                request_id=uuid4(),
+                dataset_hash=batch["frozen"]["dataset"]["dataset_hash"],
+                independent_from_judge=True,
+            ),
+        )
+
+    batch_id, original = seal()
+    other, _ = seal()
+    old_keys = [f"ac:t12:budget:{value}:judge" for value in (AUTHORIZATION, PROTOCOL_AUTHORIZATION)]
+    ledgers = [redis.hgetall(key) for key in old_keys]
+    approved_key = f"ac:t17b:local-approved:{batch_id}:judge"
+    invoked = []
+
+    class Gateway:
+        def __init__(self, _settings, budget, **_):
+            self.budget = budget
+
+        def invoke(self, messages, _tools, **_):
+            assert "PRIVATE_SENTINEL" not in str(messages)
+            ticket = self.budget.reserve(100, 120)
+            usage = {"input_tokens": 50, "output_tokens": 5}
+            self.budget.settle(ticket, usage)
+            invoked.append(ticket["call_id"])
+            return AIMessage(content="{}"), {"call_id": ticket["call_id"], "usage": usage}
+
+    monkeypatch.setattr(module, "ModelGateway", Gateway)
+    try:
+        assert svc.read(1, batch_id)["evaluation_access"]["code"] == "judge_task_authorization"
+        with pytest.raises(AgentError, match="无法核对"):
+            svc.approve_local_batch(1, batch_id, "d" * 64)
+        svc.approve_local_batch(1, batch_id, original["labels_hash"])
+        grant = redis.hgetall(approved_key)
+        assert not invoked
+        assert svc.read(1, batch_id)["evaluation_access"]["allowed"]
+        assert not svc.read(1, other)["evaluation_access"]["allowed"]
+        assert redis.hgetall(approved_key) == grant
+        assert svc.read(1, batch_id)["seal"] == original
+        sid = "B001"
+        request = RequestID(request_id=uuid4())
+        evaluation = svc.evaluate(1, batch_id, sid, request)
+        assert svc.evaluate(1, batch_id, sid, request) == evaluation and len(invoked) == 1
+        posted = redis.hgetall(approved_key)
+        assert posted[b"calls_started"] == b"1"
+        svc.approve_local_batch(1, batch_id, original["labels_hash"])
+        assert redis.hgetall(approved_key) == posted
+        assert ledgers == [redis.hgetall(key) for key in old_keys]
+        redis.delete(approved_key)
+        svc.approve_local_batch(1, batch_id, original["labels_hash"])
+        assert not redis.exists(approved_key)
+        assert svc.read(1, batch_id)["evaluation_access"]["code"] == "judge_budget_unavailable"
+    finally:
+        keys = list(redis.scan_iter(approved_key + "*"))
+        if keys:
+            redis.delete(*keys)

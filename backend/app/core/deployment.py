@@ -51,6 +51,7 @@ def database_binding(settings):
 
 def execution_fingerprint(settings):
     from app.external.registry import fingerprint
+    from app.hosted.vault import binding as hosted_vault_binding
 
     keys = (
         "agent_model",
@@ -71,5 +72,6 @@ def execution_fingerprint(settings):
             "credential_present": bool(settings.deepseek_api_key.get_secret_value()),
             "external_registry": fingerprint(settings),
             "external_calls_enabled": settings.external_agent_calls_enabled,
+            "hosted_vault_binding": hosted_vault_binding(settings),
         }
     )

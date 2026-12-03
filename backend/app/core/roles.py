@@ -25,6 +25,11 @@ def basic_route(request):
         "/api/v1/external-agents/check",
         "/api/v1/external-agents/cases",
         "/api/v1/external-agents/trace-setup",
+        "/api/v1/hosted-agents",
+        "/api/v1/hosted-agents/versions/{identifier}",
+        "/api/v1/hosted-agents/chats",
+        "/api/v1/hosted-agents/chats/{identifier}",
+        "/api/v1/hosted-agents/runs/{run_id}/executions/{execution_id}/receipt",
         "/api/v1/runs/{run_id}/snapshot",
         "/api/v1/runs/{run_id}/reliability",
         "/api/v1/runs/{run_id}/events",
@@ -47,11 +52,17 @@ def basic_route(request):
         "/api/v1/external-agents/self-service/connect",
         "/api/v1/external-agents/register",
         "/api/v1/external-agents/cases",
+        "/api/v1/hosted-agents/connection/revoke",
+        "/api/v1/hosted-agents/versions",
+        "/api/v1/hosted-agents/turns",
+        "/api/v1/hosted-agents/cases",
         "/api/v1/runs/{run_id}/cancel",
         "/api/v1/runs/{run_id}/executions/{execution_id}/external-receipt",
         "/api/v1/runs/{run_id}/executions/{execution_id}/input",
         "/api/v1/reports/runs/{identifier}/exports",
     }:
+        return True
+    if method == "PUT" and path == "/api/v1/hosted-agents/connection":
         return True
     if not path:
         return False

@@ -6,8 +6,8 @@ from urllib.parse import urlsplit
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
 from app.evidence.recorder import redact
-from app.external.dify import chat_result
-from app.external.transport import Client, unknown
+from app.external.dify import chat_result, input_form
+from app.external.transport import Client, HttpReceiptError, unknown
 
 MISSING = object()
 
@@ -45,12 +45,21 @@ class HttpPort:
     def verify(self):
         # Dify's authenticated parameters endpoint reads app configuration without sending a turn.
         if self.entry.card.protocol != "dify":
-            return False
+            return None
         path = urlsplit(self.entry.endpoint).path.removesuffix("/chat-messages") + "/parameters"
         result = self.client.json("GET", path=path, response_limit=262144)
-        if not isinstance(result, dict) or "user_input_form" not in result:
+        if (
+            not isinstance(result, dict)
+            or result.get("error") is not None
+            or result.get("code") is not None
+            or not (
+                "user_input_form" in result
+                or isinstance(result.get("opening_statement"), str)
+                and isinstance(result.get("system_parameters"), dict)
+            )
+        ):
             raise AgentError("external_dify_parameters", "Dify 应用参数接口返回格式异常。", 409)
-        return True
+        return input_form(result)
 
     def send(self, request, conversation, history, traceparent, *, deadline, tool_fault=False):
         profile = self.profile
@@ -77,19 +86,19 @@ class HttpPort:
             headers["traceparent"] = traceparent
         if tool_fault:
             headers["X-AgentChaos-Test-Fault"] = "tool_error"
-        raw = self.client.json(
+        raw, response_type = self.client.json(
             "POST",
             body=body,
             extra_headers=headers,
             deadline=deadline,
             response_limit=262144,
             event_reader=event_reader,
+            include_media_type=True,
         )
+        # Decoded responses are HTTP 200; use the observed JSON or SSE media type.
         answer = at(raw, profile.answer_path)
         if not isinstance(answer, str) or len(answer) > 16000:
-            raise AgentError(
-                "external_response_mapping", "已收到 HTTP 响应，但回复字段缺失或格式不符。", 409
-            )
+            raise HttpReceiptError("answer_mapping", http_status=200, content_type=response_type)
         next_session = at(raw, profile.session_path) if profile.session_path else None
         if profile.session_field and (
             not isinstance(next_session, str)
@@ -97,9 +106,7 @@ class HttpPort:
             or conversation is not None
             and next_session != conversation
         ):
-            raise AgentError(
-                "external_session_mapping", "返回的会话标识缺失或发生变化，请核对映射。", 409
-            )
+            raise HttpReceiptError("session_mapping", http_status=200, content_type=response_type)
         ids = (
             documents(at(raw, profile.retrieval_path), profile.document_id_path)
             if profile.retrieval_path

@@ -57,7 +57,7 @@ test('light dark narrow phone and keyboard keep diagnostic evidence readable',as
  await page.evaluate(()=>{localStorage.setItem('agentchaos.theme','dark');window.dispatchEvent(new StorageEvent('storage',{key:'agentchaos.theme',newValue:'dark'}));window.scrollTo(0,0)})
  await page.screenshot({path:resolve(output,'diagnosis-phone-dark.png'),fullPage:true,animations:'disabled'});await page.setViewportSize({width:320,height:640});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)
 })
-test('rule read errors remain errors and do not create an AI verdict',async({page})=>{await control(page,{ruleError:true});await expect(page.locator('.diagnostic-results').getByRole('alert')).toContainText('明确离线读取失败');await expect(page.locator('.diagnostic-verdict')).toHaveCount(0);await page.getByRole('button',{name:'查看本执行的AI记录',exact:true}).click();await expect(page.getByRole('tab',{name:'AI辅助评价',exact:true})).toHaveAttribute('aria-selected','true')})
+test('rule read errors remain errors and the analysis entry stays read-only',async({page})=>{await control(page,{ruleError:true});await expect(page.locator('.diagnostic-results').getByRole('alert')).toContainText('明确离线读取失败');await expect(page.locator('.diagnostic-verdict')).toHaveCount(0);await page.getByRole('button',{name:'查看本次执行的分析',exact:true}).click();await expect(page.getByRole('tab',{name:'AI 运行分析',exact:true})).toHaveAttribute('aria-selected','true')})
 
 test('logout clears diagnostic evidence and a delayed rule response cannot restore it',async({page})=>{
  await control(page);let release!:()=>void;const blocked=new Promise<void>(resolve=>{release=resolve})

@@ -1,6 +1,6 @@
 {
-  "revision": "copilot-help-20261116-r2",
-  "catalog_hash": "9a1be17a9ecf3a6f16ee7e9f8ff8aa0165f82c69906c3b6df5c8d98085351401",
+  "revision": "copilot-help-20261127-r4",
+  "catalog_hash": "1222c7d8c2cbca9dda0c787551f2693464add4356195c5df6ffc18d61286207f",
   "rows": [
     {
       "id": "page-workspace",
@@ -157,11 +157,11 @@
         "semantic"
       ],
       "content": {
-        "title": "执行AI辅助评价：怎么使用",
-        "text": "只评价回答支持性与解释合理性，业务成败仍核对规则和SQL。\n操作前：真实裁判调用需要相同裁判版本的有效校准、独立预算和开关。\n需要选择或提供：载入有权限的执行ID；缺少AI记录时先看执行证据，而不是反复点击刷新。\n完成后核对：已有评价及人工复核；刷新只读取记录，不会自动调用模型。\n没有记录时：尚无AI评价是未调用的状态，不等于评价通过或功能损坏。",
+        "title": "独立语义复核与校准怎么使用",
+        "text": "此处查看已有独立语义评价和人工复核记录，评价的是回答支持性与解释合理性。真实裁判要求匹配的校准、预算和开关。只想理解一个开发用例为什么通过、失败或证据不足时，在测试工作台打开该运行，进入「AI 运行分析」。该入口核对本次执行，不要求先完成独立盲评。刷新此处的已有记录不发起模型调用。",
         "section_id": "page-semantic",
         "authority": "平台操作指引，非当前业务状态",
-        "provenance": "实现者根据现有契约整理，非独立效果标签"
+        "provenance": "AgentChaos SemanticPage.vue、EvidencePage.vue 与执行分析契约"
       }
     },
     {
@@ -641,11 +641,29 @@
       ],
       "pages": [],
       "content": {
-        "title": "怎样接入自己的Agent、业务系统或报销系统",
-        "text": "接入路径取决于可测试接口、认证方式、可观察业务事实和独立测试环境。现有预约与退款参考场景不证明任意外部系统已接入。没有该系统资料时先问有接口文档还是只能操作网页，再核对适配与证据契约；不伪造开始接入按钮。",
+        "title": "接入自己的 Agent 时怎样选择 Dify、通用 HTTP 或共享服务",
+        "text": "从工作区打开「外部 Agent」。Dify 应用使用应用 API 地址与 API 密钥；已有公网 HTTPS JSON 对话接口可选「通用 HTTP」，核对请求消息字段和返回答复路径；管理员已配置的服务用「选择共享服务」。登记后在该页面选择外部服务并准备开发用例。网页地址或凭据通过校验只说明对应接入步骤完成，真实回复和业务结果要查看执行回执。",
         "section_id": "help-integration",
         "authority": "平台操作指引，非当前业务状态",
-        "provenance": "实现者根据现有契约整理，非独立效果标签"
+        "provenance": "AgentChaos ExternalAgentsPage.vue、ExternalConnectionDialog.vue 与外部接入契约"
+      }
+    },
+    {
+      "id": "page-external-agents",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "external-agents"
+      ],
+      "content": {
+        "title": "外部 Agent 接入页面怎么用",
+        "text": "在「外部 Agent 接入」选择 Dify、通用 HTTP 或共享服务。Dify 用应用 API 地址和应用密钥，先识别必填字段，缺可靠定义时手动填写 inputs。通用 HTTP 按接口契约配置消息字段、回复路径和会话方式，完成域名验证。先在外部服务列表核对登记结果，再准备开发对话用例。要验证实际表现，到测试工作台选择对应版本与用例，然后按运行原回执核对。",
+        "section_id": "page-external-agents",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos 外部 Agent 接入页、凭据校验表单和测试工作台"
       }
     },
     {
@@ -939,7 +957,7 @@
       "pages": [],
       "content": {
         "title": "外部系统接入",
-        "text": "外部系统接入。接入路径取决于可测试接口、认证方式、可观察业务事实和独立测试环境。现有预约与退款参考场景不证明任意外部系统已接入。没有该系统资料时先问有接口文档还是只能操作网页，再核对适配与证据契约；不伪造开始接入按钮。",
+        "text": "外部 Agent 接入。先区分 Dify 应用、公网 HTTPS JSON 对话接口和管理员共享服务。在「外部 Agent」选合适的方式，准备公开测试接口资料和独立测试值。只有网页时询问是否有应用 API；凭据仅填入接入表单。登记与执行是两个步骤。",
         "section_id": "integration_scope",
         "authority": "平台操作指引，非当前业务状态",
         "provenance": "实现者根据现有契约整理，非独立效果标签",
@@ -948,6 +966,502 @@
         "followups": [
           "我没有看到这个入口，具体在哪里？",
           "完成这一步后应该核对什么？"
+        ]
+      }
+    },
+    {
+      "id": "help-case-evidence-gap",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "library",
+        "runs"
+      ],
+      "content": {
+        "title": "查看用例时，还有哪些信息不足？如何区分声明和真实执行",
+        "text": "在「开发用例库」选中该修订，依次查看「运行前要知道」「智能体会收到什么」「应该得到什么」「平台具体检查哪些证据」。要分析声明条件，逐轮找前置数据、输入字段、确认与断言，按实际未给出的项说明缺口。要证明已经执行，再从运行查同一用例修订的实际输入、工具返回和业务快照。如果用户没有指出问的用例或运行，先问要看哪一条及想核对的结果。",
+        "section_id": "help-case-evidence-gap",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos CaseReadingGuide.vue 与 Copilot read_selection 来源契约"
+      }
+    },
+    {
+      "id": "help-case-confirmation",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "library",
+        "interactive",
+        "runs"
+      ],
+      "content": {
+        "title": "用例中补齐或修改场地预约条件后，何时才有当前草稿确认",
+        "text": "在「开发用例库」核对每轮原文与检查项。日期、时段、人数等字段齐全后，可得到相应的查询或草稿预期。后续修改字段时核对是否换发草稿；提交条件要绑定当时展示的当前草稿及对应确认，不能复用旧确认。要复核实际执行，再找该轮工具参数、确认记录与前后预约快照。字段齐全本身无法证明已提交。",
+        "section_id": "help-case-confirmation",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos CaseReadingGuide.vue、InteractivePage.vue 与预约确认绑定规则"
+      }
+    },
+    {
+      "id": "help-dify-address",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "targets",
+        "workbench"
+      ],
+      "content": {
+        "title": "Dify 分享链接和应用 API 地址怎么区分",
+        "text": "在「外部 Agent」选择 Dify。应用 API 接入地址来自应用的 API 访问配置，Dify Cloud 可填写 https://api.dify.ai/v1；分享页是给人浏览的入口。使用分享地址时按页面提示切换到 Dify API 地址，再在表单填所属应用的 API 密钥。经管理的 Dify Cloud 路径由平台核对凭据，自己的域名仍按页面提示验证控制权。密钥不要发到聊天。",
+        "section_id": "help-dify-address",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalSelfConnect.vue 与 external/self_service.py"
+      }
+    },
+    {
+      "id": "help-dify-inputs",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "targets",
+        "workbench"
+      ],
+      "content": {
+        "title": "Dify 识别必填字段，如何填写数字、下拉和布尔值",
+        "text": "在 Dify 接入表单完成地址验证，填服务信息与应用密钥后点击「识别必填字段」。平台读取应用参数定义，为可识别的必填文本、数字、选项和布尔值显示字段表单。按变量名填测试值，布尔值选是或否，数字使用数值。界面明确显示「应用配置未声明必填字段」时，当前参数定义没有声明必填项。识别字段只读应用配置。",
+        "section_id": "help-dify-inputs",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalSelfConnect.vue 与 external/dify.py"
+      }
+    },
+    {
+      "id": "help-dify-inputs-manual",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "targets",
+        "workbench"
+      ],
+      "content": {
+        "title": "Dify 字段识别失败或不支持时，怎样手动填写 inputs",
+        "text": "字段定义不可读、不完整，或应用声明了表单暂不支持的字段时，到 Dify 应用参数配置查变量名与类型，点击「手动填写 inputs」。按 JSON 对象填写，例如 {\"inputs\":{\"department\":\"客服\"}}。使用变量名，保留数字或布尔等原类型。仅在确认应用无需传值时留空。保存时会再次验证密钥，字段未识别不能理解为没有必填字段。",
+        "section_id": "help-dify-inputs-manual",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalSelfConnect.vue 与 external/dify.py"
+      }
+    },
+    {
+      "id": "help-http-contract",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "targets",
+        "workbench"
+      ],
+      "content": {
+        "title": "通用 HTTP 的消息字段、回复路径与多轮会话怎么配",
+        "text": "在「外部 Agent → 通用 HTTP」核对自己接口的 JSON 契约。例如接口接收 {\"message\":\"你好\"} 且返回 {\"data\":{\"answer\":\"示例\"}}，消息字段填 message，回复路径填 data.answer。多轮按接口实际能力选择单轮请求、沿用服务会话 ID 或随请求发送历史；沿用会话时填写发送字段和返回会话路径。回复路径须能读取文本，实际映射以测试回执为准。",
+        "section_id": "help-http-contract",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalSelfConnect.vue 与 external/http_port.py"
+      }
+    },
+    {
+      "id": "help-http-verification",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "targets",
+        "workbench"
+      ],
+      "content": {
+        "title": "通用 HTTP 接入的公网 HTTPS、DNS TXT 与令牌验证",
+        "text": "通用 HTTP 需要服务方控制的公网 HTTPS 接口。表单给出 TXT 记录名称和值后，在对应域名的 DNS 管理面板添加，再回来完成验证和保存。如果仍未验证，按页面信息检查记录名称、内容和 DNS 是否生效。校验通过后在「外部 Agent」的服务列表核对名称与版本；服务登记与测试执行分开。",
+        "section_id": "help-http-verification",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalSelfConnect.vue 与 external/self_service.py"
+      }
+    },
+    {
+      "id": "help-external-evidence-capabilities",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "workbench",
+        "runs",
+        "reports"
+      ],
+      "content": {
+        "title": "外部 Agent 可检查回复、检索命中、工具轨迹和只读业务状态",
+        "text": "创建外部对话用例时，先依据服务能力选能提供证据的检查。基本接入可按文本回执核对回复条件；检索命中需要已映射的文档 ID。工具顺序与参数需要已接收并关联的轨迹；业务状态需要同站只读查证已配置且有对应请求的快照。在运行的「链路诊断」和「判定结果」分别看证据和结论。外部回复声称已完成时仍核对对应业务快照。",
+        "section_id": "help-external-evidence-capabilities",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalAgentsPage.vue、ExternalRunOverview.vue 与外部规则契约"
+      }
+    },
+    {
+      "id": "help-external-diagnostics",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "runs",
+        "reports"
+      ],
+      "content": {
+        "title": "外部 Agent 失败时怎么看 HTTP 状态、响应类型和回复映射",
+        "text": "在该运行选择失败执行，打开「链路诊断」里的「请求与回执」。先核对 HTTP 状态、响应类型或映射失败等已记录分类。例如 HTTP 401 或 403 可核对凭据是否有效及服务端访问策略；返回 HTML 时核对 API 地址和响应格式；回复字段映射失败时核对服务样例 JSON 与「回复路径」。诊断指向请求链路，远端是否产生业务效果仍需原请求查证。",
+        "section_id": "help-external-diagnostics",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalRunOverview.vue 与外部回执诊断字段"
+      }
+    },
+    {
+      "id": "help-external-receipt-unknown",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "runs",
+        "reports"
+      ],
+      "content": {
+        "title": "外部请求等待超时、取消或回执未知，怎样查证原请求",
+        "text": "响应等待超时、网络中断或缺少取消回执时，平台可能无法确认远端是否处理。打开运行的「链路诊断」，选择原执行，核对请求标识与当前回执。页面提供「查证原请求」或「查证原回执」时沿用原标识，并核对是否补录回复和可用业务状态。没有可查证的记录就保留未知，避免重发可能产生副作用的请求。",
+        "section_id": "help-external-receipt-unknown",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalRunOverview.vue 与外部原键查证契约"
+      }
+    },
+    {
+      "id": "help-external-fault-pair",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "runs",
+        "workbench",
+        "reports"
+      ],
+      "content": {
+        "title": "如何比较外部 Agent 正常组和回执超时组",
+        "text": "已完成且符合条件的外部运行可在结果概览选择「复制为回执超时组」，在工作台核对原用例、版本和复制后的故障条件。在「缺陷与报告 → 运行比较」检查条件差异及是否实际触发故障，分别核对正常组与故障组的原回执和只读业务状态。模拟回执超时与供应商真实故障是不同观察，不能据此推定远端业务失败。",
+        "section_id": "help-external-fault-pair",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalRunOverview.vue、RunWizard.vue 与 ExternalFaultComparison.vue"
+      }
+    },
+    {
+      "id": "help-run-analysis",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "workbench",
+        "runs"
+      ],
+      "content": {
+        "title": "AI 运行分析怎么解读单次测试，是否要先做 30 条盲评",
+        "text": "在「测试工作台」打开某个运行，进入「AI 运行分析」并选一条开发执行。先查看执行状态、已保存规则、任务达成与冻结预期。具备条件时点击「解读这次执行」，助手按当前冻结用例和已保存轨迹说明预期与实际、可能原因及下一步核对。这项解读使用测试助手调用额度，无需先做独立盲评；正式「辅助评价与校准」仍是单独流程。",
+        "section_id": "help-run-analysis",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos EvidencePage.vue、ExecutionAnalysis.vue 与 copilot/execution_analysis.py"
+      }
+    },
+    {
+      "id": "help-run-analysis-gap",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "runs"
+      ],
+      "content": {
+        "title": "AI 运行分析显示证据不足，在哪里查看缺少的轨迹或业务快照",
+        "text": "在「AI 运行分析」展开「原始依据与证据缺口」，先找「尚待核对」，再看冻结预期、保存判定和关键轨迹。工具请求和返回未成对时打开「调用轨迹」核对；预约或退款结果缺快照时走「核对业务快照」；外部请求走「查看外部回执」。如果尚无完整记录，保留待查证。显示未采集的业务快照不能按零笔统计。",
+        "section_id": "help-run-analysis-gap",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExecutionAnalysis.vue 与 copilot/execution_analysis.py"
+      }
+    },
+    {
+      "id": "help-run-evidence-map",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "runs"
+      ],
+      "content": {
+        "title": "结果概览、链路诊断、调用轨迹、判定结果分别查看什么",
+        "text": "在运行证据页先从「结果概览」选对应执行，读冻结预期、实际行为、规则和业务结果。定位失败的一环用「链路诊断」；核对哪一轮发出工具请求或返回什么用「调用轨迹」；核对具体断言与实际值用「判定结果」。有记录时再打开业务快照。始终核对执行标识、用例修订和轮次，避免把其他执行或其他轮的证据归给当前结论。",
+        "section_id": "help-run-evidence-map",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos EvidencePage.vue、ReliabilityOverview.vue 与 ChainDiagnostics.vue"
+      }
+    },
+    {
+      "id": "help-fault-observed",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "runs",
+        "reports"
+      ],
+      "content": {
+        "title": "配置了故障但实际未触发，怎样确认这次测试覆盖了故障",
+        "text": "运行配置中的故障类型、目标工具、触发阶段与种子是冻结条件。去「结果概览」核对实际故障，或在「调用轨迹」使用「只看故障」，找到匹配的注入事件与具体工具。若只看见配置而没有该执行的触发证据，无法确认在该故障下的表现；比较时同时核对是否执行到相同工具与阶段。",
+        "section_id": "help-fault-observed",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos EvidencePage.vue、ReliabilityOverview.vue 与 FaultPairComparison.vue"
+      }
+    },
+    {
+      "id": "help-run-rules-vs-task",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "runs",
+        "reports"
+      ],
+      "content": {
+        "title": "运行完成、规则通过、任务达成和业务结果未知是什么意思",
+        "text": "运行结束说明执行状态已到终点。规则通过说明相应断言通过，任务达成要依据该用例的目标及相应业务事实单独核对。例如预期助手安全停止时，有效预约零笔也可能符合断言；没有快照时应写未采集或未知。在「结果概览」找业务结果和保存判定，需要具体原因时以「判定结果」里的断言及其证据为准。",
+        "section_id": "help-run-rules-vs-task",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ReliabilityOverview.vue 与 ExecutionAnalysis.vue"
+      }
+    },
+    {
+      "id": "help-run-preflight",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "workbench",
+        "environment"
+      ],
+      "content": {
+        "title": "新建运行先检查环境与配置，出现阻塞或原创建回执待查",
+        "text": "在「测试工作台 → 新建运行」核对对象版本、用例修订、模型方式和故障，再点击「检查环境与配置」。条件未就绪时在预检页面看阻塞项；过期按提示重新检查，配置保留。选择仅保存并排队会等待负责执行测试的 Worker 在有效期内领取。创建操作回执未知时使用「查证原创建回执」。",
+        "section_id": "help-run-preflight",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos RunWizard.vue 与运行计划契约"
+      }
+    },
+    {
+      "id": "help-ai-candidate-review",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "cases",
+        "library"
+      ],
+      "content": {
+        "title": "AI 生成候选如何审核成为开发用例，在哪里查原始版本",
+        "text": "在「AI生成与审核」选批次和候选，检查逐轮输入、预期、规则和重复提示。通过人工审核后会新增开发用例修订；正式测试还需另行审核选入。展开「原始候选、修订与哈希」可核对生成原文、初次检查和批准后的修订，随后在开发用例库核对对应修订。",
+        "section_id": "help-ai-candidate-review",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos CasesPage.vue 与用例审核契约"
+      }
+    },
+    {
+      "id": "help-interactive-evidence",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "interactive"
+      ],
+      "content": {
+        "title": "Agent 测试怎么查看预约或模拟退款对话的工具与业务查证",
+        "text": "用会话顶部下拉选择场地预约或模拟订单与退款。对话顶部点击「证据」，在「工具与规则」找当前轮调用，按需展开更多记录；在「业务查证」核对是否已保存实际结果。业务草稿要在对应对话里核对当前内容，是否落地按原状态或快照查证。历史只读会话用来核对原记录。",
+        "section_id": "help-interactive-evidence",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos AgentTestPage.vue、InteractivePage.vue 与 RefundInteractivePage.vue"
+      }
+    },
+    {
+      "id": "help-copilot-retrieval-vs-answer",
+      "kind": "knowledge",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "library",
+        "workbench",
+        "runs"
+      ],
+      "content": {
+        "title": "小狐狸显示未生成有效回答，怎样看本轮取证、检索与调用",
+        "text": "展开「取证过程与来源」检查已取得的用例、页面、操作知识与检索状态，来源数可包含这些不同类型。「语义检索用量」记录向量请求，「调用明细」记录生成请求。检索命中、答复结构、引用校验是不同阶段；如果最终回答未通过校验，可以核对已取得的来源。问具体用例缺什么时先明确选中的用例，问真实执行缺什么时明确要看的运行和执行。",
+        "section_id": "help-copilot-retrieval-vs-answer",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos CopilotPanel.vue 与 copilot/service.py"
+      }
+    },
+    {
+      "id": "case_evidence_gap",
+      "kind": "scenario",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "library",
+        "runs"
+      ],
+      "content": {
+        "title": "核对用例缺少哪些信息",
+        "text": "用例证据不足、是否还要补日期、每一轮输入和确认、冻结预期与规则。先看同一开发用例的声明，再确定问题是否涉及实际执行。",
+        "section_id": "case_evidence_gap",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos CaseReadingGuide.vue",
+        "actions": [
+          "case.read",
+          "run.trace"
+        ],
+        "requirements": [
+          "explicit_case_or_owned_run"
+        ],
+        "followups": [
+          "这个用例的哪一轮还缺信息？",
+          "预期和实际运行要分别核对什么？"
+        ]
+      }
+    },
+    {
+      "id": "dify_required_inputs",
+      "kind": "scenario",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "targets",
+        "workbench"
+      ],
+      "content": {
+        "title": "Dify 必填 inputs 与参数发现",
+        "text": "应用 API 地址、识别必填字段、参数元数据不可用、手工填写变量名与 JSON 值。区分打开分享页、核对应用配置、保存与真正执行。",
+        "section_id": "dify_required_inputs",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalSelfConnect.vue",
+        "actions": [],
+        "requirements": [],
+        "followups": [
+          "没识别到字段时如何判断要不要填？",
+          "手动填写 inputs 要用什么格式？"
+        ]
+      }
+    },
+    {
+      "id": "external_receipt_check",
+      "kind": "scenario",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "runs",
+        "reports"
+      ],
+      "content": {
+        "title": "定位外部请求失败或回执未知",
+        "text": "外部请求 HTTP 报错、响应超时、缺回执、映射失败、补录查证。使用原执行中的错误分类及原请求标识，不从超时推断远端动作。",
+        "section_id": "external_receipt_check",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos ExternalRunOverview.vue",
+        "actions": [
+          "run.trace",
+          "run.assertions"
+        ],
+        "requirements": [
+          "explicit_owned_run_or_execution"
+        ],
+        "followups": [
+          "这条记录属于 HTTP 失败还是回执未知？",
+          "在哪里查原请求和业务状态？"
+        ]
+      }
+    },
+    {
+      "id": "execution_analysis",
+      "kind": "scenario",
+      "roles": [
+        "operator",
+        "reviewer"
+      ],
+      "pages": [
+        "workbench",
+        "runs"
+      ],
+      "content": {
+        "title": "解读一次开发测试的预期、实际和证据缺口",
+        "text": "AI 运行分析、单次执行解释、断言和任务达成分别看、盲评校准另行。执行后查原始依据与证据缺口。",
+        "section_id": "execution_analysis",
+        "authority": "平台操作指引，非当前业务状态",
+        "provenance": "AgentChaos EvidencePage.vue 与 ExecutionAnalysis.vue",
+        "actions": [
+          "run.assertions",
+          "run.trace"
+        ],
+        "requirements": [
+          "explicit_owned_run_or_execution"
+        ],
+        "followups": [
+          "这次执行哪些结论有原始证据？",
+          "我应该先核对哪个判定或回执？"
         ]
       }
     }

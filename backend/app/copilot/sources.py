@@ -1,20 +1,24 @@
-"""Server-bound read tools. No model-supplied paths, SQL, IDs or destinations."""
+"""Bounded reads with fresh account checks for cross-page resources."""
 
 import asyncio
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
+from app.cases.service import CaseService
+from app.core.roles import permits
 from app.evidence.reader import TraceReader
 from app.evidence.recorder import redact
 from app.executors.service import RunService
 from app.guidance.service import GuidanceService, catalog
-from app.models import AssertionResult, TestExecution, TraceEvent
+from app.models import AssertionResult, TestExecution, TestRun, TraceEvent
 from app.schemas.guidance import GuideContext
 
 
@@ -50,14 +54,66 @@ def bounded(value, settings, limit=6000):
     return {"truncated": True, "note": "仅提供有界预览；缺失部分不可作为事实。", "preview": preview}
 
 
+def is_development_run(manifest):
+    cases = manifest.get("cases", [])
+    return bool(cases) and all(c.get("content", {}).get("dataset_split") == "dev" for c in cases)
+
+
+class NoArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class VersionPage(NoArguments):
+    cursor: int = Field(default=0, ge=0, le=2_147_483_647, description="上一批版本的 next_cursor")
+
+
+class CaseSearch(NoArguments):
+    case_key: str = Field(default="", max_length=60, pattern=r"^[A-Za-z0-9-]*$")
+
+
+class CaseSuggestion(NoArguments):
+    version_id: int = Field(ge=1, le=2_147_483_647)
+    goal: str = Field(min_length=1, max_length=300, description="用户的测试目标或主题")
+
+
+class CaseLookup(NoArguments):
+    case_id: int = Field(ge=1, le=2_147_483_647, description="开发用例的数字 ID")
+
+
+class RunSearch(NoArguments):
+    prefix: str = Field(default="", pattern=r"^[0-9a-fA-F-]{0,36}$")
+
+
+class RunLookup(NoArguments):
+    run_id: str = Field(pattern=r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+
+
 class SourceTools:
     LABELS = {
         "read_guide": "读取当前页指南",
         "read_selection": "读取选中对象",
         "read_environment": "核对环境前置",
         "read_run_evidence": "读取执行证据",
+        "execution_analysis": "核对单次执行",
         "read_comparison": "核对比较条件",
         "search_knowledge": "检索平台操作知识",
+        "official_knowledge": "查阅平台接入参考",
+        "search_web": "查询公开资料",
+        "list_test_versions": "查可访问对象和冻结版本",
+        "find_development_cases": "按编号查可运行的开发用例",
+        "suggest_development_cases": "按版本和测试目标查找可用用例",
+        "read_development_case": "读取可访问的开发用例输入、预期和断言",
+        "list_my_runs": "查当前账号最近的开发运行",
+        "read_my_run": "按运行编号核对当前账号的开发运行证据",
+    }
+    GLOBAL_INPUTS = {
+        "list_test_versions": VersionPage,
+        "find_development_cases": CaseSearch,
+        "suggest_development_cases": CaseSuggestion,
+        "read_development_case": CaseLookup,
+        "list_my_runs": RunSearch,
+        "read_my_run": RunLookup,
+        "read_environment": NoArguments,
     }
 
     def __init__(self, engine, settings, owner, context, *, readiness=None):
@@ -119,33 +175,34 @@ class SourceTools:
         value = get_interaction_service().view(owner, identifier)
         return {k: value.get(k) for k in ("status", "mode")}
 
-    def schemas(self):
-        names = ["read_guide"]
+    def tool_inputs(self):
+        names = {"read_guide": NoArguments}
         selected = self.observation.get("selection")
         if selected:
-            names.append("read_selection")
+            names["read_selection"] = NoArguments
         if self.values.page == "environment":
-            names.append("read_environment")
+            names["read_environment"] = NoArguments
         if selected and selected["kind"] in ("run", "execution"):
-            names.append("read_run_evidence")
+            names["read_run_evidence"] = NoArguments
         if self.values.comparison_run_id:
-            names.append("read_comparison")
+            names["read_comparison"] = NoArguments
+        if self.values.page not in {"judging", "semantic"} and permits(
+            self.observation["role"], "operator"
+        ):
+            names.update(self.GLOBAL_INPUTS)
+        return names
+
+    def schemas(self):
         return [
             {
                 "type": "function",
                 "function": {
                     "name": name,
-                    "description": self.LABELS[name]
-                    + "，只读取服务端当前绑定对象；不接收其他目标。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {},
-                        "required": [],
-                        "additionalProperties": False,
-                    },
+                    "description": self.LABELS[name],
+                    "parameters": arguments.model_json_schema(),
                 },
             }
-            for name in names
+            for name, arguments in self.tool_inputs().items()
         ]
 
     def add(self, tool, title, data, *, action=None, locator=None, limit=6000):
@@ -175,10 +232,115 @@ class SourceTools:
         return source
 
     def invoke(self, name, arguments):
-        if name not in {v["function"]["name"] for v in self.schemas()} or arguments != {}:
-            raise AgentError("copilot_tool_forbidden", "助手请求不在当前只读工具白名单内。", 403)
-        method = getattr(self, name)
-        return method()
+        model = self.tool_inputs().get(name)
+        if not model:
+            raise AgentError("copilot_tool_forbidden", "该工具不在当前可用范围内。", 403)
+        try:
+            values = model.model_validate(arguments).model_dump()
+        except ValidationError:
+            raise AgentError("copilot_tool_forbidden", "只读工具的参数不符合约定。", 403) from None
+        if name in self.GLOBAL_INPUTS and not (
+            name == "read_environment" and self.values.page == "environment"
+        ):
+            with Session(self.engine) as db:
+                CaseService.role(db, self.owner, "operator")
+        return getattr(self, name)(**values)
+
+    def list_test_versions(self, cursor):
+        from app.workbench.service import WorkbenchService
+
+        result = WorkbenchService(self.engine, self.settings).versions(
+            self.owner, cursor=cursor, limit=8
+        )
+        fields = ("id", "target", "version_no", "adapter_type", "compatible", "availability")
+        return self.add(
+            "list_test_versions",
+            "测试对象与版本",
+            {
+                "items": [{k: item[k] for k in fields} for item in result["items"]],
+                "next_cursor": result["next_cursor"],
+            },
+        )
+
+    def find_development_cases(self, case_key):
+        from app.workbench.service import WorkbenchService
+
+        result = WorkbenchService(self.engine, self.settings).cases(
+            self.owner, query=case_key.upper(), limit=8, order="newest"
+        )
+        fields = ("id", "case_key", "category", "adapter_type", "turns", "runnable")
+        return self.add(
+            "find_development_cases",
+            "开发用例库",
+            {
+                "items": [{k: item[k] for k in fields} for item in result["items"]],
+                "has_more": result["has_more"],
+            },
+        )
+
+    def suggest_development_cases(self, version_id, goal):
+        from app.workbench.trials import SuggestTrial, TrialCards
+        from app.workbench.workflow import WorkflowService
+
+        result = TrialCards(WorkflowService(self.engine, self.settings)).suggest(
+            self.owner, SuggestTrial(version_id=version_id, goal=goal)
+        )
+        fields = ("id", "key", "title", "turns")
+        return self.add(
+            "suggest_development_cases",
+            "匹配测试目标的开发用例",
+            {
+                "target": result["name"],
+                "version_id": version_id,
+                "recommended": result["recommended"],
+                "items": [{k: item[k] for k in fields} for item in result["cases"][:6]],
+            },
+        )
+
+    def read_development_case(self, case_id):
+        values = GuideContext(
+            page="library",
+            catalog_hash=self.values.catalog_hash,
+            object_kind="case",
+            object_id=str(case_id),
+        )
+        selected = self.guide.context(self.owner, values)["selection"]
+        return self.read_selection(selected, tool="read_development_case")
+
+    def list_my_runs(self, prefix):
+        with Session(self.engine) as db:
+            rows = db.scalars(
+                select(TestRun)
+                .where(
+                    TestRun.created_by == self.owner,
+                    TestRun.run_uuid.startswith(prefix.lower(), autoescape=True),
+                )
+                .order_by(TestRun.id.desc())
+                .limit(40)
+            )
+            items = [
+                {
+                    "id": row.run_uuid,
+                    "status": row.status,
+                    "version_id": row.target_version_id,
+                    "created_at": row.created_at.isoformat(),
+                }
+                for row in rows
+                if is_development_run(row.manifest_json)
+            ][:8]
+        return self.add("list_my_runs", "近期开发运行", {"items": items, "recent_only": True})
+
+    def read_my_run(self, run_id):
+        values = GuideContext(
+            page="runs",
+            catalog_hash=self.values.catalog_hash,
+            object_kind="run",
+            object_id=str(UUID(run_id)),
+        )
+        selection = self.guide.context(self.owner, values)["selection"]
+        if selection["restricted_content"]:
+            raise AgentError("copilot_protected_dataset", "非开发执行不可进入助手。", 403)
+        return self.read_run_evidence(selection, tool="read_my_run")
 
     def read_guide(self):
         value, _ = catalog()
@@ -203,8 +365,8 @@ class SourceTools:
             for identifier in self.allowed_actions
         ]
 
-    def read_selection(self):
-        value = self.observation.get("selection")
+    def read_selection(self, selection=None, *, tool="read_selection"):
+        value = selection or self.observation["selection"]
         if value["kind"] == "case":
             # Revalidate the same approved development revision, never arbitrary model IDs.
             from app.workbench.service import WorkbenchService
@@ -271,12 +433,14 @@ class SourceTools:
                 if section == "assertions" and isinstance(value[section], dict):
                     value["assertion_inventory"]["details_complete"] = False
         return self.add(
-            "read_selection",
+            tool,
             value["title"],
             value,
-            action="case.read" if value["kind"] == "case" else "run.trace",
+            action=("case.read" if value["kind"] == "case" else "run.trace")
+            if selection is None
+            else None,
             locator={"kind": value["kind"], "id": value["id"]},
-            limit=16000 if value["kind"] == "case" else 6000,
+            limit=16000 if value["kind"] == "case" and selection is None else 6000,
         )
 
     def read_environment(self):
@@ -318,8 +482,9 @@ class SourceTools:
             locator={"kind": "readiness", "id": report["checked_at"]},
         )
 
-    def read_run_evidence(self):
-        selection = self.observation["selection"]
+    def read_run_evidence(self, selection=None, *, tool="read_run_evidence"):
+        current = selection is None
+        selection = selection or self.observation["selection"]
         reader = TraceReader(self.engine, self.settings)
         run_id = selection["run_id"]
         snapshot = reader.snapshot(self.owner, run_id)
@@ -400,10 +565,10 @@ class SourceTools:
             "sql_missing_is_not_zero": True,
         }
         return self.add(
-            "read_run_evidence",
+            tool,
             "开发执行 · SQL与事件快照",
             data,
-            action="run.trace",
+            action="run.trace" if current else None,
             locator={
                 "kind": "run",
                 "id": run_id,

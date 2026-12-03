@@ -11,19 +11,23 @@ import SessionAccess from './components/SessionAccess.vue'
 import { session, startSession } from './api/session'
 import { accessible, pageTitle } from './navigation'
 import { guideNotice, openGuide } from './guidance'
+import './copilotHistory'
 const PageGuidance = defineAsyncComponent(() => import('./components/PageGuidance.vue'))
 const AssistantWindow = defineAsyncComponent(() => import('./components/AssistantWindow.vue'))
 const BasicHome = defineAsyncComponent(() => import('./pages/BasicHome.vue'))
 const route = useRoute()
 const basic = computed(() => session.identity.value?.role === 'user')
-const permitted = computed(() => accessible(route.path, session.identity.value?.role))
+const administration = computed(() => route.matched.some(record => record.path === '/admin'))
+const currentPath = computed(() => administration.value ? '/admin' : route.path)
+const permitted = computed(() => accessible(currentPath.value, session.identity.value?.role))
+const workspaceVisible = computed(() => !!session.identity.value || route.path === '/environment')
 startSession()
 const collapsed = ref(false), mobileNavigation = ref(false)
 let media: MediaQueryList | undefined
 function viewportChanged() { if (!media?.matches) mobileNavigation.value = false }
 onMounted(() => { media = window.matchMedia('(max-width: 760px)'); media.addEventListener('change', viewportChanged) })
 onBeforeUnmount(() => media?.removeEventListener('change', viewportChanged))
-watch(() => route.path, () => { mobileNavigation.value = false })
+watch([() => route.path, session.epoch], () => { mobileNavigation.value = false })
 watch([() => route.fullPath, session.epoch], (_, __, cleanup) => {
   const path = route.fullPath
   guideNotice.value = ''
@@ -50,14 +54,14 @@ watch([() => route.fullPath, session.epoch], (_, __, cleanup) => {
         <div class="topbar-location">
           <button type="button" class="navigation-icon-button desktop-navigation-toggle" :aria-label="collapsed ? '展开侧栏' : '收起侧栏'" :aria-expanded="!collapsed" aria-controls="desktop-navigation" @click="collapsed = !collapsed"><component :is="collapsed ? Expand : Fold" aria-hidden="true" /></button>
           <button type="button" class="navigation-icon-button mobile-navigation-toggle" aria-label="打开导航" :aria-expanded="mobileNavigation" @click="mobileNavigation = true"><Menu aria-hidden="true" /></button>
-          <span class="topbar-project">AgentChaos</span><span class="topbar-divider" aria-hidden="true">/</span><span class="topbar-page">{{ pageTitle(route.path, session.identity.value?.role) }}</span>
+          <span class="topbar-project">AgentChaos</span><span class="topbar-divider" aria-hidden="true">/</span><span class="topbar-page">{{ pageTitle(currentPath, session.identity.value?.role) }}</span>
         </div>
-        <div class="topbar-tools"><SessionAccess v-if="session.identity.value" /><button v-if="!basic && route.path !== '/admin'" class="navigation-icon-button" type="button" aria-label="打开页面使用指引" title="使用指引" @click="openGuide('page')">?</button><QuickNavigate /><ThemeToggle /></div>
+        <div class="topbar-tools"><SessionAccess v-if="session.identity.value" /><button v-if="!basic && !administration" class="navigation-icon-button" type="button" aria-label="打开页面使用指引" title="使用指引" @click="openGuide('page')">?</button><QuickNavigate /><ThemeToggle /></div>
       </header>
       <main id="main-content" tabindex="-1">
-        <PageGuidance v-if="!basic && route.path !== '/admin'" />
+        <PageGuidance v-if="!basic && !administration" />
         <SessionAccess v-if="!session.identity.value && route.path !== '/environment'" />
-        <template v-if="session.identity.value || route.path === '/environment'">
+        <template v-if="workspaceVisible">
           <section v-if="!permitted" class="workspace-page">
             <h1>当前账号无权访问此页面</h1>
             <RouterLink to="/workspace">返回项目概览</RouterLink>
@@ -68,7 +72,7 @@ watch([() => route.fullPath, session.epoch], (_, __, cleanup) => {
       </main>
     </div>
   </div>
-  <AssistantWindow v-if="!basic && route.path !== '/admin'" />
+  <AssistantWindow v-if="workspaceVisible && !basic && (!administration || permitted)" :local-only="administration" />
   <ElDrawer v-model="mobileNavigation" title="导航菜单" direction="ltr" size="min(296px,86vw)" :with-header="false" class="app-navigation-drawer">
     <AppSidebar drawer @navigate="mobileNavigation = false" @close="mobileNavigation = false" />
   </ElDrawer>

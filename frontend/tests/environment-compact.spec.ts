@@ -1,7 +1,9 @@
 import {test,expect,type Page} from '@playwright/test'
+import {resolve} from 'node:path'
 import type {HealthReport} from '../src/types/api'
 import type {ReadinessReport} from '../src/types/readiness'
 const enabled=process.env.AC_COMPACT_ENV_UI==='1'
+const output=process.env.AC_E2E_EVIDENCE_DIR??resolve(import.meta.dirname,'../../.local/environment-trim-20261109')
 function fixture(){
  const checked_at=new Date().toISOString(),expires_at=new Date(Date.now()+60000).toISOString()
  const health:HealthReport={status:'infrastructure_ready',checked_at,checks:(['api','mysql','redis','model'] as const).map(name=>({name,status:name==='model'?'not_probed':'ok',code:'offline_control',message:name==='model'?'不调用模型':'明确离线连接控制',version:'control',latency_ms:1,capabilities:name==='redis'?{json:true,search:true}:{}}))}
@@ -36,7 +38,7 @@ for(const width of [1440,390,320])test(`compact page keeps services and Worker w
  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)
  expect(requests.some(x=>x.endsWith('/system/config'))).toBe(false);expect(writes).toEqual([])
  if(width===1440){const bottom=await page.locator('.operation-panel').boundingBox();expect(bottom!.y+bottom!.height).toBeLessThan(850)}
- await page.screenshot({path:`../.local/environment-trim-20261109/compact-${width}.png`,fullPage:true,animations:'disabled'})
+ await page.screenshot({path:resolve(output,`compact-${width}.png`),fullPage:true,animations:'disabled'})
 })
 test('blocked operations remain visible with actionable details and full diagnostics on demand',async({page})=>{
  const values=fixture();values.report.checks.find(x=>x.id==='judge')!.status='blocked';values.report.checks.find(x=>x.id==='judge')!.message='裁判调用未启用，不能请求评价。';const op=values.report.operations.find(x=>x.id==='judge')!;op.status='blocked';op.blockers=['judge']
@@ -97,7 +99,7 @@ test('dark theme and keyboard connection details remain readable',async({page})=
  await expect(page.locator('.connection-details')).toContainText('JSON ✓')
  await page.locator('.all-operations>summary').focus();await page.keyboard.press('Enter')
  await expect(page.locator('.operation-row').first()).toBeVisible()
- await page.screenshot({path:'../.local/environment-trim-20261109/dark-details.png',fullPage:true,animations:'disabled'})
+ await page.screenshot({path:resolve(output,'dark-details.png'),fullPage:true,animations:'disabled'})
 })
 
 
@@ -113,5 +115,5 @@ test('actual environment renders compact services without model configuration re
  await expect(page.getByRole('heading',{name:'模型角色配置',exact:true})).toHaveCount(0)
  expect(requests.some(path=>path.endsWith('/system/config'))).toBe(false)
  expect(writes).toEqual([]);expect(errors).toEqual([])
- await page.screenshot({path:'../.local/environment-trim-20261109/main-environment.png',fullPage:true,animations:'disabled'})
+ await page.screenshot({path:resolve(output,'main-environment.png'),fullPage:true,animations:'disabled'})
 })

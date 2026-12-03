@@ -56,6 +56,79 @@ def test_short_citations_map_only_to_explicit_current_sources(lab, invalid):
         }
 
 
+@pytest.mark.parametrize(
+    "second, expected",
+    [
+        ("valid", None),
+        ("bad_format", "copilot_answer_format_invalid"),
+        ("bad_reference", "copilot_reference_invalid"),
+    ],
+)
+def test_malformed_answer_has_one_structured_recovery_in_the_same_turn(lab, second, expected):
+    malformed = '{"facts":[] "unexpected_model_output":true}'
+    attempts = []
+    retrievals = []
+
+    class CountedRag(ControlledRag):
+        def retrieve(self, *args):
+            retrievals.append(1)
+            return super().retrieve(*args)
+
+    class Gateway:
+        def invoke(self, messages, tools, **kwargs):
+            attempts.append(bool(tools))
+            call = {"call_id": str(uuid4()), "status": "completed"}
+            if len(attempts) == 1:
+                return AIMessage(malformed), call
+            assert not tools
+            assert malformed not in json.dumps(messages_to_dict(messages))
+            sources = json.loads(messages[-1].content)["source"]
+            selected = next(item for item in sources if item["tool"] == "read_selection")
+            if second == "bad_format":
+                return AIMessage(malformed), call
+            answer = {
+                "facts": [
+                    {
+                        "text": "按所选修订查看声明条件。",
+                        "citations": [
+                            "C999" if second == "bad_reference" else selected["citation_key"]
+                        ],
+                    }
+                ],
+                "possible_causes": [],
+                "missing_evidence": [],
+                "next_steps": [],
+                "action_ids": [],
+                "certainty": "limited",
+            }
+            return AIMessage(json.dumps(answer)), call
+
+    service = CopilotService(
+        lab["engine"],
+        lab["redis"],
+        lab["settings"],
+        gateway_factory=lambda _: Gateway(),
+        rag_factory=CountedRag,
+    )
+    created = create(lab, context("library", "case", lab["case"]), service=service)
+    identifier = uuid4()
+    result = ask(service, created, "还有哪些信息不足？", identifier)
+    assert result == ask(service, created, "还有哪些信息不足？", identifier)
+    assert attempts == [True, False] and len(retrievals) == 1
+    assert len(result["calls"]) == 2
+    assert any(source["tool"] == "read_selection" for source in result["sources"])
+    assert "unexpected_model_output" not in json.dumps(result)
+    if expected:
+        assert result["status"] == "failed" and result["error_code"] == expected
+        assert result["answer"] is None
+    else:
+        selected = next(
+            source for source in result["sources"] if source["tool"] == "read_selection"
+        )
+        assert result["status"] == "completed"
+        assert result["answer"]["facts"][0]["citations"] == [selected["source_id"]]
+
+
 def test_unknown_vector_attempt_pauses_new_identifiers(tmp_path):
     calls = []
 

@@ -63,14 +63,20 @@ function reply(question:string,id:string) {
 }
 async function controls(page:Page,opts:{delay?:Promise<void>;drop?:boolean;event?:boolean;long?:boolean;unique?:boolean;repeatedSource?:boolean}={}) {
   const sent:{request_id:string;question:string}[]=[],created:Record<string,unknown>[]=[]
+  const sessions=new Map<string,unknown>(),receipts=new Map<string,ReturnType<typeof reply>>()
   let last:ReturnType<typeof reply>|undefined,drop=opts.drop,currentSession=SID
   await page.route('**/api/v1/copilot/**',async route=>{
     const path=new URL(route.request().url()).pathname
     const fulfill=(data:unknown)=>route.fulfill({json:{data,request_id:'explicit-browser-control'}})
     if(path.endsWith('/access'))return fulfill({enabled:true,reason:'',budget:{limit:1000000,calls_started:7},configuration:{config_hash:HASH,model:'no-provider-control'},limits:{turn_calls:3,session_calls:12}})
-    if(path.endsWith('/sessions')){const body=route.request().postDataJSON();created.push(body);if(opts.unique)currentSession=`814b4017-ec9b-4024-8d06-${String(created.length).padStart(12,'0')}`;return fulfill({session_id:currentSession,context_hash:HASH,configuration_hash:HASH,selected:body.object_id?{title:'明确选中的开发对象',id:body.object_id}:null})}
+    if(path.endsWith('/sessions')){
+      const body=route.request().postDataJSON();created.push(body)
+      if(opts.unique)currentSession=`814b4017-ec9b-4024-8d06-${String(created.length).padStart(12,'0')}`
+      const value={session_id:currentSession,context_hash:HASH,configuration_hash:HASH,context:body,selected:body.object_id?{title:'明确选中的开发对象',id:body.object_id}:null}
+      sessions.set(currentSession,value);return fulfill(value)
+    }
     if(path.endsWith('/messages')){
-      const body=route.request().postDataJSON();sent.push(body);last=reply(body.question,body.request_id);last.session_id=currentSession
+      const body=route.request().postDataJSON();sent.push(body);last=reply(body.question,body.request_id);last.session_id=path.split('/').at(-2)!
       if(opts.long) last.answer.facts[0]!.text = '这是明确的离线长回答控制，仅验证界面滚动和输入位置。'.repeat(60)
       if(opts.repeatedSource) last.answer.facts = ['当前对象仍是候选。','每次执行需单独核对。','证据只证明已记录的状态。','后续应查看原始结果。'].map(text => ({text,citations:[last!.sources[0]!.source_id]}))
       if(opts.event) {
@@ -79,11 +85,13 @@ async function controls(page:Page,opts:{delay?:Promise<void>;drop?:boolean;event
         Object.assign(source.locator,{event_ids:[objects.event]})
         last.answer.action_ids=['run.trace']
       }
+      receipts.set(last.request_id,last)
       if(opts.delay)await opts.delay
       if(drop){drop=false;return route.abort('failed')}
       try{return await fulfill(last)}catch{return}
     }
-    if(path.includes('/messages/'))return fulfill(last)
+    if(path.includes('/messages/'))return fulfill(receipts.get(path.split('/').at(-1)!))
+    if(path.includes('/sessions/'))return fulfill(sessions.get(path.split('/').at(-1)!))
     return route.abort()
   })
   return {sent,created}
@@ -107,10 +115,13 @@ test('explicit offline answer exposes source snapshot tool trail usage and valid
   await panel.getByRole('button',{name:'询问AI',exact:true}).click()
   await expect(panel.getByText('离线控制',{exact:true})).toBeVisible()
   await panel.getByRole('button',{name:'查看引用：当前页面指南 · 离线控制',exact:true}).first().click()
-  await expect(panel.getByRole('region',{name:'引用证据',exact:true})).toContainText('先选择已审核开发用例')
+  const evidence=panel.getByRole('region',{name:'引用证据',exact:true})
+  await expect(evidence).toContainText('先选择已审核开发用例')
+  await evidence.getByRole('button',{name:'收起证据',exact:true}).click()
   await panel.getByText('取证过程与来源 · 1项',{exact:true}).click()
   await expect(panel.getByRole('button',{name:'读取当前页指南',exact:true})).toBeVisible()
   await panel.getByText('调用明细 · 1次',{exact:true}).click();await expect(panel).toContainText('no-provider-control')
+  await panel.getByRole('button',{name:'读取当前页指南',exact:true}).click()
   await panel.getByRole('button',{name:'打开原页面',exact:true}).click()
   await expect(page).toHaveURL(/\/environment$/);expect(data.sent).toHaveLength(1)
 })
@@ -149,19 +160,22 @@ test('explicit retry retains the same request id after transport loss',async({pa
   expect(data.sent).toHaveLength(2);expect(data.sent[0]?.request_id).toBe(data.sent[1]?.request_id)
 })
 
-test('late answer cannot enter a new page context and old discussion is withdrawn',async({page})=>{
+test('the side panel retains a late answer in the same discussion after navigation',async({page})=>{
   let release!:()=>void;const delay=new Promise<void>(resolve=>{release=resolve})
   const data=await controls(page,{delay});const panel=await open(page)
   await panel.getByRole('textbox',{name:'询问测试助手',exact:true}).fill('OLD-OBJECT-RESPONSE')
   await panel.getByRole('button',{name:'询问AI',exact:true}).click()
   await expect.poll(()=>data.sent.length).toBe(1)
-  await page.keyboard.press('Escape')
+  await expect(panel).not.toHaveAttribute('aria-modal','true')
   await page.getByRole('link',{name:'工程环境',exact:true}).first().click()
-  await page.getByRole('button',{name:'打开测试助手',exact:true}).click();release()
+  await expect(page).toHaveURL(/\/environment$/)
+  release()
   const current=page.getByRole('dialog',{name:'平台测试助手',exact:true})
-  await expect(current).toContainText('上下文已切换')
-  await expect(current).not.toContainText('OLD-OBJECT-RESPONSE')
+  await expect(current.locator('.copilot-context-name')).toContainText('工程环境')
+  await expect(current.locator('.copilot-question')).toHaveText('OLD-OBJECT-RESPONSE')
+  await expect(current).toContainText('当前演示为明确的离线交互控制')
   await expect(current.getByRole('textbox',{name:'询问测试助手',exact:true})).toBeEmpty()
+  expect(data.created).toHaveLength(1);expect(data.sent).toHaveLength(1)
 })
 
 test('independent labeling pages provide only generic guidance and no AI question input',async({page})=>{
@@ -184,7 +198,7 @@ test('desktop phone light dark and keyboard keep assistant source reading access
       await panel.getByRole('button',{name:'查看引用：当前页面指南 · 离线控制',exact:true}).first().click()
       expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)
       const info=panel.getByRole('button',{name:'测试助手职责说明',exact:true})
-      await info.focus();await expect(page.locator('.info-hint-popper:visible')).toContainText('只读解释')
+      await info.focus();await expect(page.locator('.info-hint-popper:visible')).toContainText('预检并运行指定用例')
       await page.keyboard.press('Escape');await expect(page.locator('.info-hint-popper:visible')).toHaveCount(0)
       await expect(panel).toBeVisible()
       await page.screenshot({path:resolve(output,`assistant-${theme}-${width}.png`),animations:'disabled'})
@@ -232,42 +246,88 @@ test('owned persistent event is revalidated and located through a fixed run rout
   await expect(page.locator(`#trace-${objects.event}`)).toHaveClass(/selected/)
 })
 
-test('all modules expose a fixed labelled assistant separate from the page guide',async({page})=>{
+test('all modules expose a labelled fox assistant separate from the page guide',async({page})=>{
   test.setTimeout(90000)
   let posts=0
   page.on('request',r=>{if(r.method()==='POST'&&r.url().includes('/copilot/'))posts++})
   await controls(page)
   await page.setViewportSize({width:1440,height:900})
-  for(const path of ['/workspace','/targets','/library','/workbench','/runs','/interactive','/cases','/judging','/semantic','/reports','/environment']){
-    await page.goto(path)
+  for(const path of ['/workspace','/targets','/library','/workbench','/runs','/interactive','/interactive/refund','/cases','/judging','/semantic','/reports','/environment']){
+    if(path==='/interactive'){
+      await page.getByRole('navigation',{name:'主导航',exact:true}).getByRole('link',{name:'Agent 测试',exact:true}).click()
+      await expect(page).toHaveURL(/\/interactive$/)
+    }else if(path==='/interactive/refund'){
+      await page.getByRole('button',{name:/^选择测试对象，当前/}).click()
+      await page.getByRole('menu',{name:'测试对象'}).getByRole('menuitem',{name:'模拟订单与退款',exact:true}).click()
+      await expect(page).toHaveURL(/\/interactive\/refund$/)
+    }else await page.goto(path)
     const launcher=page.getByRole('button',{name:'打开测试助手',exact:true})
     await expect(launcher).toBeVisible();await expect(launcher).toContainText('测试助手')
-    const box=await launcher.boundingBox();expect(box).not.toBeNull();expect(box!.x).toBeGreaterThan(1200);expect(box!.y).toBeGreaterThan(800)
+    await expect(launcher.locator('.assistant-fox')).toBeVisible()
+    const box=await launcher.boundingBox();expect(box).not.toBeNull()
+    await expect(page.locator('.assistant-launcher-area')).toHaveCSS('position','fixed')
+    expect(box!.x).toBeGreaterThan(1200);expect(box!.y).toBeGreaterThan(800)
+    if(path.startsWith('/interactive')){
+      await page.setViewportSize({width:390,height:844})
+      const send=page.getByRole('button',{name:'发送本轮输入',exact:true})
+      await expect(send).toBeVisible()
+      const sendBox=await send.boundingBox(),foxBox=await launcher.boundingBox()
+      expect(sendBox!.x+sendBox!.width).toBeLessThan(foxBox!.x)
+      await page.setViewportSize({width:1440,height:900})
+    }
     await launcher.click();const assistant=page.getByRole('dialog',{name:'平台测试助手',exact:true})
     await expect(assistant).toBeVisible();await expect(assistant.getByRole('button',{name:'页面说明',exact:true})).toHaveCount(0)
     await assistant.getByRole('button',{name:'使用指引',exact:true}).click()
     const guide=page.getByRole('dialog',{name:'页面使用指引',exact:true})
     await expect(guide).toBeVisible();await expect(assistant).not.toBeVisible();await expect(guide.getByRole('textbox',{name:'询问测试助手',exact:true})).toHaveCount(0)
     await expect(guide.locator('.guide-footer')).toHaveCount(0)
-    await page.keyboard.press('Escape');await expect(guide).not.toBeVisible()
+    await guide.locator('.el-drawer__close-btn').click();await expect(guide).not.toBeVisible()
   }
   expect(posts).toBe(0)
 })
 
-test('large window expands to fullscreen without losing draft conversation or creating another request',async({page})=>{
+test('side panel expands to fullscreen without losing the draft or creating another request',async({page})=>{
   await page.setViewportSize({width:1440,height:900})
   const data=await controls(page),panel=await open(page)
-  await expect.poll(async()=>{const b=await panel.boundingBox();return b!.width/1440}).toBeGreaterThan(.9)
-  await expect.poll(async()=>{const b=await panel.boundingBox();return b!.height/900}).toBeGreaterThan(.9)
+  await expect.poll(async()=>{const b=await panel.boundingBox();return b!.width/1440}).toBeLessThan(.45)
+  await expect.poll(async()=>{const b=await panel.boundingBox();return b!.x/1440}).toBeGreaterThan(.55)
   const input=panel.getByRole('textbox',{name:'询问测试助手',exact:true})
   await input.fill('保留这个草稿')
   await panel.getByRole('button',{name:'全屏测试助手',exact:true}).click()
   await expect.poll(async()=>{const b=await panel.boundingBox();return b!.width}).toBe(1440)
+  await expect(panel).toHaveAttribute('aria-modal','true')
   await expect(input).toHaveValue('保留这个草稿')
   await panel.getByRole('button',{name:'询问AI',exact:true}).click()
   await expect(panel).toContainText('当前演示为明确的离线交互控制')
   await panel.getByRole('button',{name:'退出助手全屏',exact:true}).click()
   await expect(panel).toContainText('保留这个草稿');expect(data.sent).toHaveLength(1)
+})
+
+test('the fox links a selected case to its expectation, deduplicates and respects muted hints',async({page})=>{
+  await page.setViewportSize({width:1440,height:900})
+  await page.emulateMedia({reducedMotion:'reduce'})
+  const data=await controls(page)
+  await page.goto('/library')
+  const choices=page.locator('.library-results tbody input[type=checkbox]:enabled')
+  await choices.first().check()
+  const hint=page.getByRole('region',{name:'小狐狸提示',exact:true})
+  await expect(hint).toContainText('选好用例了')
+  const fox=page.getByRole('button',{name:'打开测试助手',exact:true})
+  await expect(fox.locator('[data-pose=alert]')).toBeVisible()
+  expect(await fox.locator('.assistant-fox').evaluate(node=>getComputedStyle(node).transform)).toBe('none')
+  await hint.getByRole('button',{name:'查看测试预期',exact:true}).click()
+  await expect(page.locator('#guide-expected')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await choices.first().uncheck();await choices.first().check()
+  await expect(hint).toBeHidden()
+  await fox.click()
+  const panel=page.getByRole('dialog',{name:'平台测试助手',exact:true})
+  await panel.getByRole('button',{name:'主动提示',exact:true}).click()
+  await expect(panel.getByRole('button',{name:'主动提示',exact:true})).toHaveAttribute('aria-pressed','false')
+  await panel.getByRole('button',{name:'关闭测试助手',exact:true}).click()
+  await choices.first().uncheck();await choices.nth(1).check()
+  await expect(hint).toBeHidden()
+  expect(data.created).toHaveLength(0);expect(data.sent).toHaveLength(0)
 })
 
 test('long answers scroll independently while composer and mobile evidence remain reachable',async({page})=>{
@@ -322,19 +382,21 @@ test('actual enabled local assistant opens and resizes without sending a model q
   await page.screenshot({path:resolve(output,'assistant-launcher-actual.png'),animations:'disabled'})
   await launcher.click();const panel=page.getByRole('dialog',{name:'平台测试助手',exact:true})
   await panel.getByRole('textbox',{name:'询问测试助手',exact:true}).fill('草稿：解释当前测试步骤')
-  await expect(panel.getByRole('button',{name:'询问AI',exact:true})).toBeEnabled()
+  await expect(panel.getByRole('button',{name:'发送给小狐狸',exact:true})).toBeEnabled()
   await page.screenshot({path:resolve(output,'assistant-window-actual-light.png'),animations:'disabled'})
   await page.evaluate(()=>{localStorage.setItem('agentchaos.theme','dark');window.dispatchEvent(new StorageEvent('storage',{key:'agentchaos.theme',newValue:'dark'}))})
   await page.setViewportSize({width:390,height:844})
-  await expect(panel.getByRole('button',{name:'询问AI',exact:true})).toBeInViewport()
+  await expect(panel.getByRole('button',{name:'发送给小狐狸',exact:true})).toBeInViewport()
   await page.screenshot({path:resolve(output,'assistant-window-actual-dark-mobile.png'),animations:'disabled'})
   expect(posts).toBe(0)
 })
 
 async function controlledAnswer(panel: ReturnType<Page['getByRole']>, text: string) {
+  const replies = panel.locator('.copilot-turn[data-status="completed"]')
+  const previous = await replies.count()
   await panel.getByRole('textbox',{name:'询问测试助手',exact:true}).fill(text)
   await panel.getByRole('button',{name:'询问AI',exact:true}).click()
-  await expect(panel.locator('.copilot-turn[data-status="completed"]')).toHaveCount(1)
+  await expect(replies).toHaveCount(previous + 1)
 }
 
 test('home task cards fill meaningful drafts and safe quick links navigate without paying',async({page})=>{
@@ -349,36 +411,39 @@ test('home task cards fill meaningful drafts and safe quick links navigate witho
   await expect(page).toHaveURL(/\/environment$/);await expect(panel).not.toBeVisible();expect(data.sent).toHaveLength(0)
 })
 
-test('new discussions archive read only snapshots and keep the active draft and request identities separate',async({page})=>{
+test('new discussions have separate request identities and old discussions continue',async({page})=>{
   const data=await controls(page,{unique:true}),panel=await open(page)
   await controlledAnswer(panel,'第一段讨论')
   await panel.getByRole('textbox',{name:'询问测试助手',exact:true}).fill('第二段草稿')
   await panel.getByRole('button',{name:'新建对话',exact:true}).click()
   await expect(panel.getByRole('textbox',{name:'询问测试助手',exact:true})).toHaveValue('第二段草稿')
-  const recent=panel.getByRole('region',{name:'最近讨论',exact:true})
-  await recent.getByRole('button').filter({hasText:'第一段讨论'}).click()
-  await expect(panel).toContainText('历史讨论 · 只读快照')
-  await expect(panel.getByRole('textbox',{name:'询问测试助手',exact:true})).toHaveCount(0)
-  await page.keyboard.press('Control+Enter');expect(data.sent).toHaveLength(1)
-  await panel.getByRole('button',{name:'返回当前对话',exact:true}).click()
-  await expect(panel.getByRole('textbox',{name:'询问测试助手',exact:true})).toHaveValue('第二段草稿')
   await controlledAnswer(panel,'第二段讨论')
   await panel.getByRole('button',{name:'新建对话',exact:true}).click()
+  const recent=panel.getByRole('region',{name:'最近讨论',exact:true})
   await expect(recent.getByRole('button')).toHaveCount(2)
-  expect(data.created).toHaveLength(2);expect(data.sent).toHaveLength(2)
+  await recent.getByRole('button').filter({hasText:'第一段讨论'}).click()
+  await expect(panel.locator('.copilot-question')).toHaveText('第一段讨论')
+  await expect(panel.getByRole('textbox',{name:'询问测试助手',exact:true})).toBeEnabled()
+  expect(data.sent).toHaveLength(2)
+  await controlledAnswer(panel,'第一段续问')
+  await expect(panel.locator('.copilot-question')).toHaveText(['第一段讨论', '第一段续问'])
+  expect(data.created).toHaveLength(2);expect(data.sent).toHaveLength(3)
   expect(data.created[0]?.request_id).not.toBe(data.created[1]?.request_id)
 })
 
-test('recent discussions are bounded to four and disappear when the page context changes',async({page})=>{
-  await controls(page,{unique:true});const panel=await open(page)
+test('recent preview shows four entries and full history can reopen another page without sending',async({page})=>{
+  const data=await controls(page,{unique:true});const panel=await open(page)
   for(let i=1;i<=6;i++){await controlledAnswer(panel,`讨论-${i}`);await panel.getByRole('button',{name:'新建对话',exact:true}).click()}
   const recent=panel.getByRole('region',{name:'最近讨论',exact:true})
   await expect(recent.getByRole('button')).toHaveCount(4)
   await expect(recent).not.toContainText('讨论-1');await expect(recent).not.toContainText('讨论-2');await expect(recent).toContainText('讨论-6')
   await page.keyboard.press('Escape');await page.getByRole('link',{name:'工程环境',exact:true}).first().click()
   await page.getByRole('button',{name:'打开测试助手',exact:true}).click()
-  await expect(panel.getByRole('region',{name:'最近讨论',exact:true})).toHaveCount(0)
-  await expect(panel).not.toContainText('讨论-6')
+  await expect(panel.getByRole('region',{name:'最近讨论',exact:true})).toContainText('讨论-6')
+  await panel.getByRole('button',{name:'最近讨论',exact:true}).click()
+  await panel.getByRole('region',{name:'切换最近讨论',exact:true}).getByRole('button').filter({hasText:'讨论-1'}).click()
+  await expect(panel.locator('.copilot-question')).toHaveText('讨论-1')
+  expect(data.sent).toHaveLength(6)
 })
 
 test('an unresolved original receipt blocks new discussion and task templates until it is recovered',async({page})=>{

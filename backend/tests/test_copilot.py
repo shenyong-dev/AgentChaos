@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.agents.errors import AgentError
 from app.agents.versions import register_version
 from app.api.copilot import get_copilot_service
+from app.copilot import public_search, tasks
 from app.copilot.budget import AUTHORIZATION, CopilotBudget
 from app.copilot.service import CopilotService
 from app.copilot.sources import SourceTools, clean
@@ -249,6 +250,8 @@ def lab():
                 "deepseek_api_key": SecretStr(""),
                 "copilot_allow_paid_model_calls": False,
                 "copilot_local_unlimited_calls": False,
+                "copilot_web_search_provider": "auto",
+                "copilot_web_search_api_key": SecretStr(""),
             }
         )
         case = add_case(engine)
@@ -375,6 +378,8 @@ def ask(
     owner=1,
     binding="test-browser",
     check=None,
+    page_context=None,
+    hosted_session_id=None,
 ):
     return service.ask(
         owner,
@@ -384,6 +389,8 @@ def ask(
             request_id=request_id or uuid4(),
             context_hash=created["context_hash"],
             question=question,
+            context=page_context,
+            hosted_session_id=hosted_session_id,
         ),
         check=check,
     )
@@ -395,6 +402,490 @@ def test_free_browsing_and_disabled_model_do_not_create_calls_or_business_writes
     assert result["mode"] == "deterministic" and result["status"] == "unavailable"
     assert result["calls"] == [] and result["answer"] is None
     assert result["sources"][0]["tool"] == "read_guide"
+
+
+def test_pending_run_continues_after_reopening_and_executes_once(lab, monkeypatch):
+    observed = []
+
+    async def run(_self, owner, goal, version, case, request_id, _remember, _check):
+        observed.append((owner, goal, version, case, request_id))
+        return tasks.response("run", "机械测试回执", state="queued")
+
+    monkeypatch.setattr(tasks.CopilotTasks, "_run", run)
+    service = lab["service"]
+    created = create(lab, context("targets"))
+    first_id = uuid4()
+    first = ask(service, created, "帮我运行用例", first_id)
+    assert first["task"]["kind"] == "run" and "测试对象" in first["task"]["summary"]
+    assert first["calls"] == [] and not observed and "pending_task" not in first
+
+    resumed = CopilotService(lab["engine"], lab["redis"], lab["settings"])
+    second = ask(resumed, created, "场地预约")
+    assert second["task"]["state"] == "needs_input" and "已选定" in second["task"]["summary"]
+    with Session(lab["engine"]) as db:
+        case_key = db.get(TestCase, lab["case"]).case_key
+    assert case_key in {row["key"] for row in second["task"]["candidates"]}
+    assert second["answer"] is None and second["calls"] == [] and not observed
+    assert ask(resumed, created, "讲个笑话")["answer_scope"] == "general"
+
+    third_id = uuid4()
+    third = ask(resumed, created, f"用例 {case_key}", third_id)
+    assert third["task"]["state"] == "queued"
+    assert ask(resumed, created, f"用例 {case_key}", third_id) == third
+    assert len(observed) == 1
+    assert observed[0][:4] == (1, "帮我运行用例", lab["version"], lab["case"])
+    assert ask(resumed, created, "场地预约")["status"] == "unavailable"
+
+
+def test_select_and_run_keeps_the_latest_goal_across_pages(lab, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    run = AsyncMock(return_value=tasks.response("run", "合成运行回执", state="queued"))
+    monkeypatch.setattr(tasks.CopilotTasks, "_run", run)
+    service = lab["service"]
+    created = create(lab, context("targets"))
+    session_id = created["session_id"]
+    lab["redis"].rpush(service.key(session_id) + ":history", json.dumps({
+        "scope": "general", "question": "重庆天气怎么样？", "discussion_summary": ["旧话题"],
+    }))
+    first = ask(
+        service, created, "帮我选取场地预约对象，我想要运行测试一下用例",
+        page_context=context("targets"),
+    )
+    assert first["task"]["state"] == "needs_input" and "已选定" in first["task"]["summary"]
+    later = ask(service, created, "现在呢？", page_context=context("environment"))
+    assert later["task"]["candidates"] == first["task"]["candidates"]
+    assert later["context"]["page"] == "environment" and "answer_scope" not in later
+    assert service.read_turn(1, "test-browser", session_id, first["request_id"]) == first
+    again = ask(service, created, "你帮我运行用例", page_context=context("workbench"))
+    assert again["task"]["candidates"] == first["task"]["candidates"]
+    run.assert_not_awaited()
+    with Session(lab["engine"]) as db:
+        key = db.get(TestCase, lab["case"]).case_key
+    request_id = uuid4()
+    finished = ask(service, created, key, request_id, page_context=context("library"))
+    assert finished["task"]["state"] == "queued"
+    assert ask(service, created, key, request_id, page_context=context("library")) == finished
+    with pytest.raises(AgentError) as exc:
+        ask(service, created, key, request_id, page_context=context("workbench"))
+    assert exc.value.code == "copilot_request_conflict"
+    run.assert_awaited_once()
+    assert run.await_args.args[2:4] == (lab["version"], lab["case"])
+
+
+def test_progress_check_does_not_resubmit_a_blocked_run(lab, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    run = AsyncMock(return_value=tasks.response("run", "队列未就绪", state="blocked"))
+    preview = AsyncMock(return_value={"ready": True})
+    monkeypatch.setattr(tasks.CopilotTasks, "_run", run)
+    monkeypatch.setattr(tasks.CopilotTasks, "_preview", preview)
+    service = lab["service"]
+    created = create(lab)
+    selected = context("library", "case", lab["case"])
+    first = ask(service, created, "你帮我运行当前用例", page_context=selected)
+    assert first["task"]["state"] == "blocked"
+    pending = service.load(1, "test-browser", created["session_id"])["pending_task"]
+    assert pending["version_id"] == lab["version"]
+    updated = ask(service, created, "现在可以运行了吗？", page_context=context("targets"))
+    assert "预检已通过" in updated["task"]["summary"]
+    preview.assert_awaited_once()
+    assert preview.await_args.args[2:4] == (lab["version"], lab["case"])
+    run.assert_awaited_once()
+    key = pending["case_key"]
+    assert "预检已通过" in ask(service, created, key)["task"]["summary"]
+    run.assert_awaited_once()
+    assert ask(service, created, f"运行 {key}")["task"]["state"] == "blocked"
+    assert run.await_count == 2
+
+
+@pytest.mark.parametrize("has_selection", [True, False])
+def test_run_selected_case_uses_the_selection_from_this_message(lab, monkeypatch, has_selection):
+    from unittest.mock import AsyncMock
+
+    run = AsyncMock(return_value=tasks.response("run", "合成运行回执", state="queued"))
+    monkeypatch.setattr(tasks.CopilotTasks, "_run", run)
+    service, gateway = controlled(lab)
+    initially_selected = context("library", "case", lab["case"])
+    created = create(lab, initially_selected, service=service)
+    page = initially_selected if has_selection else context("library")
+    request_id = uuid4()
+    result = ask(service, created, "运行选中用例", request_id, page_context=page)
+    assert result["mode"] == "deterministic" and result["status"] == "completed"
+    assert result["task"]["kind"] == "run" and result["calls"] == [] and gateway.calls == 0
+    if has_selection:
+        assert result["task"]["state"] == "queued"
+        assert ask(service, created, "运行选中用例", request_id, page_context=page) == result
+        run.assert_awaited_once()
+        assert run.await_args.args[:4] == (1, "运行选中用例", lab["version"], lab["case"])
+    else:
+        assert result["task"]["state"] == "needs_input"
+        assert "请先选中一条" in result["task"]["summary"]
+        run.assert_not_awaited()
+
+
+def test_save_case_followup_uses_the_original_owned_chat_after_navigation(lab, monkeypatch):
+    from unittest.mock import Mock
+
+    chat_id = uuid4()
+    chat = object()
+    owned = Mock(return_value=chat)
+    saved = Mock(return_value=tasks.response("save_case", "已保存", state="saved"))
+    monkeypatch.setattr(tasks, "owned_conversation", owned)
+    monkeypatch.setattr(tasks.CopilotTasks, "_save", saved)
+    service = lab["service"]
+    created = create(lab, context("interactive"))
+    first = ask(
+        service, created, "把这段对话存为用例", page_context=context("interactive"),
+        hosted_session_id=chat_id,
+    )
+    assert first["task"]["state"] == "needs_input"
+    next_turn = ask(service, created, "最后一轮回复包含「预约成功」", page_context=context())
+    assert next_turn["task"]["state"] == "saved"
+    assert owned.call_args.args[1:] == (1, str(chat_id))
+    assert saved.call_args.args[:3] == (1, "预约成功", chat)
+    foreign_page = ask(
+        service, created, "把这段对话存为用例", page_context=context(), hosted_session_id=uuid4(),
+    )
+    assert foreign_page["error_code"] == "hosted_chat_not_found"
+    saved.assert_called_once()
+
+
+def test_older_explanatory_turns_reuse_the_named_target_without_rerunning_a_case(lab, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    run = AsyncMock()
+    monkeypatch.setattr(tasks.CopilotTasks, "_run", run)
+    service = lab["service"]
+    created = create(lab, context("targets"))
+    for question in ("帮我选取场地预约对象，我想要运行测试一下用例", "你帮我运行用例"):
+        lab["redis"].rpush(
+            service.key(created["session_id"]) + ":history",
+            json.dumps({"scope": "platform", "question": question, "discussion_summary": []}),
+        )
+    turn = ask(service, created, "你帮我运行用例", page_context=context("workbench"))
+    assert "已选定" in turn["task"]["summary"] and turn["task"]["candidates"]
+    run.assert_not_awaited()
+
+
+def test_global_turn_rejects_inaccessible_scope_without_recording_a_dispatch(lab):
+    service = lab["service"]
+    created = create(lab)
+    request_id = uuid4()
+    with pytest.raises(AgentError) as rejected:
+        ask(
+            service, created, "运行当前用例", request_id,
+            page_context=context("library", "case", 9999999),
+        )
+    assert rejected.value.code == "copilot_turn_rejected"
+    assert not lab["redis"].exists(service.turn_key(created["session_id"], request_id))
+    continued = ask(service, created, "帮我运行用例", page_context=context("targets"))
+    assert continued["task"]["state"] == "needs_input"
+
+
+def test_revoked_page_scope_is_excluded_from_model_history(lab, monkeypatch):
+    gateway = SyntheticGateway()
+    service = CopilotService(
+        lab["engine"], lab["redis"], lab["settings"], gateway_factory=lambda _: gateway
+    )
+    earlier = context("library", "case", lab["case"])
+    created = create(lab, earlier, service=service)
+    lab["redis"].rpush(
+        service.key(created["session_id"]) + ":history",
+        json.dumps({
+            "scope": "platform", "context": earlier, "question": "old-private-history-marker",
+            "discussion_summary": ["old-private-history-marker"],
+        }),
+    )
+    original = service.tools_factory
+
+    def read_scope(owner, current):
+        if current.page == "library":
+            raise AgentError("guide_object_not_found", "授权已变", 404)
+        return original(owner, current)
+
+    monkeypatch.setattr(service, "tools_factory", read_scope)
+    turn = ask(service, created, "测试工作台怎么用？", page_context=context("workbench"))
+    assert turn["status"] == "completed" and gateway.calls == 2
+    assert all("old-private-history-marker" not in request for request in gateway.requests)
+
+
+def test_chat_run_preview_covers_the_booking_model_reservation(lab, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from langchain_core.messages import HumanMessage, messages_to_dict
+
+    from app.agents.context import compose_context
+    from app.agents.registry import ToolRegistry
+    from app.schemas.runs import Limits
+    from app.workbench.trials import PreviewTrial
+
+    copilot = tasks.CopilotTasks(lab["engine"], lab["settings"])
+    preview = AsyncMock()
+    monkeypatch.setattr(copilot.workflow, "preview", preview)
+    request = PreviewTrial(
+        request_id=uuid4(), version_id=lab["version"], case_ids=[lab["case"]], goal="测试预约"
+    )
+    asyncio.run(copilot.trials.preview(1, request, chat_request=True))
+    config = preview.await_args.args[1].configuration
+    schemas = ToolRegistry(None, None).schemas
+    prompt = (PROJECT_ROOT / "backend/app/agents/prompt.txt").read_text(encoding="utf-8")
+    output = lab["settings"].agent_max_output_tokens
+    messages, _ = compose_context(
+        {"messages": [HumanMessage("请预约明天下午两点到三点的 A101，6 人。")], "turn_index": 1},
+        prompt,
+        tool_schema_bytes=len(json.dumps(schemas, ensure_ascii=False).encode()),
+        output_reserve=output,
+    )
+    size = len(
+        json.dumps(
+            {"messages": messages_to_dict(messages), "tools": schemas}, ensure_ascii=False
+        ).encode()
+    )
+    reserve = size * 2 + 8192 + output
+    assert request.max_tokens < reserve <= config.limits.max_tokens == Limits().max_tokens
+    assert config.limits.max_model_calls == request.max_calls == 12
+    assert config.budgets.agent_microusd == request.platform_budget_microusd == 100_000
+    asyncio.run(copilot.trials.preview(1, request, chat_request=False))
+    assert preview.await_args.args[1].configuration.limits.max_tokens == request.max_tokens
+
+
+def test_budget_error_is_not_presented_as_a_rule_result(lab, monkeypatch):
+    copilot = tasks.CopilotTasks(lab["engine"], lab["settings"])
+    data = {"id": str(uuid4()), "status": "completed", "terminal": True, "items": [
+        {"id": str(uuid4()), "key": "T13-B003", "status": "error",
+         "code": "model_budget_exhausted"},
+    ]}
+    monkeypatch.setattr(copilot.trials, "result", lambda *args, **kwargs: data)
+    from app.schemas.workflow import CommitPlan
+
+    result = copilot.run_status(1, CommitPlan(plan_id="a" * 64, request_id=uuid4()))
+    assert result["state"] == "error" and not result["active"]
+    assert "模型请求受运行预算或用量上限拦截" in result["summary"]
+    assert result["run_id"] == data["id"]
+
+
+def test_recommend_only_followup_and_dismiss_do_not_submit(lab, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    run = AsyncMock()
+    monkeypatch.setattr(tasks.CopilotTasks, "_run", run)
+    service = lab["service"]
+    created = create(lab, context("targets"))
+    first = ask(service, created, "帮我推荐场地预约用例")
+    chosen = first["task"]["candidates"][0]
+    second = ask(service, created, chosen["key"])
+    assert second["task"]["state"] == "suggested" and second["task"]["case_id"] == chosen["id"]
+    assert ask(service, created, "帮我运行")["task"]["state"] == "needs_input"
+    assert ask(service, created, "场地预约")["task"]["state"] == "needs_input"
+    assert ask(service, created, "不用了")["task"]["state"] == "dismissed"
+    assert not ask(service, created, chosen["key"]).get("task")
+    run.assert_not_called()
+
+
+def test_explicit_invalid_versions_do_not_fall_back_to_the_default(lab, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    run = AsyncMock()
+    monkeypatch.setattr(tasks.CopilotTasks, "_run", run)
+    with Session(lab["engine"]) as db:
+        key = db.get(TestCase, lab["case"]).case_key
+    service = lab["service"]
+    created = create(lab, context("targets", "version", lab["version"]))
+    for question in (f"帮我用版本 0 运行 {key}", f"用版本 17 运行 {key} 用版本 21"):
+        reply = ask(service, created, question)
+        assert reply["task"]["state"] == "needs_input"
+        assert "有效的版本编号" in reply["task"]["summary"]
+    run.assert_not_called()
+
+
+def test_cross_page_tools_revalidate_owner_and_restrict_arguments(lab):
+    tools = SourceTools(lab["engine"], lab["settings"], 1, CopilotContext(**context("workspace")))
+    versions = tools.invoke("list_test_versions", {})["content"]["items"]
+    assert any(item["id"] == lab["version"] for item in versions)
+    cases = tools.invoke("find_development_cases", {"case_key": "EXEC"})["content"]["items"]
+    assert any(item["id"] == lab["case"] for item in cases)
+    detail = tools.invoke("read_development_case", {"case_id": lab["case"]})
+    assert detail["locator"] == {"kind": "case", "id": str(lab["case"])}
+    assert detail["content"]["analysis_scope"]["execution_authorization"] is False
+    results = tools.invoke("list_my_runs", {"prefix": lab["run"][:12]})["content"]["items"]
+    assert {row["id"] for row in results} == {lab["run"]}
+    evidence = tools.invoke("read_my_run", {"run_id": lab["run"]})
+    assert evidence["locator"]["id"] == lab["run"] and not evidence["action_id"]
+    with pytest.raises(AgentError) as argument:
+        tools.invoke("list_test_versions", {"owner": 2})
+    assert argument.value.code == "copilot_tool_forbidden"
+    with pytest.raises(AgentError) as unknown:
+        tools.invoke("read_my_run", {"run_id": str(uuid4())})
+    assert unknown.value.code == "run_not_found"
+    reviewer = SourceTools(
+        lab["engine"], lab["settings"], 2, CopilotContext(**context("workspace"))
+    )
+    with pytest.raises(AgentError) as role:
+        reviewer.invoke("list_my_runs", {})
+    assert role.value.code == "copilot_tool_forbidden"
+
+
+def test_cancel_updates_only_the_explicit_owned_development_run(lab):
+    runtime = RunService(lab["engine"], lab["settings"])
+    identifier = runtime.create(1, CreateRun(
+        request_id=uuid4(), target_version_id=lab["version"],
+        case_revision_ids=[lab["case"]], budgets={"agent_microusd": 0},
+    ))
+    service = lab["service"]
+    created = create(lab, context("targets"))
+    request_id = uuid4()
+    result = ask(service, created, f"帮我取消运行 {identifier}", request_id)
+    assert result["task"]["state"] == "cancelled" and result["task"]["run_id"] == identifier
+    assert result["calls"] == [] and ask(service, created, result["question"], request_id) == result
+    assert runtime.read(1, identifier)["status"] == "cancelled"
+    assert runtime.read(1, lab["run"])["status"] == "queued"
+
+
+def test_official_references_missing_model_and_restricted_questions_stay_local(lab, monkeypatch):
+    queries = []
+
+    def lookup(query, key):
+        assert not key
+        queries.append(query)
+        return {"pages": [{"title": "绿茶", "key": "綠茶", "excerpt": "一类茶。"}]}
+
+    monkeypatch.setattr(public_search, "_lookup", lookup)
+    service = lab["service"]
+    created = create(lab, context("targets", "version", lab["version"]))
+    result = ask(service, created, "张三患肺癌应该怎么办？")
+    assert result["status"] == "unavailable" and not result["sources"] and result["calls"] == []
+    doc = ask(service, created, "Dify 的必填字段怎么填？")
+    assert doc["status"] == "completed" and doc["calls"] == []
+    assert any(s["content"].get("publisher") == "Dify API 文档" for s in doc["sources"])
+    invalid = ask(service, created, "联网查：帮我核对工作台今天的运行结果和价格")
+    assert invalid["error_code"] == "copilot_web_query_private"
+    protected = create(lab, context("judging"))
+    assert ask(service, protected, "联网查：绿茶")["status"] == "restricted"
+    assert queries == []
+
+
+def test_general_questions_use_only_general_history_and_cannot_use_tools(lab):
+    class GeneralGateway:
+        def invoke(self, messages, tools, **_kwargs):
+            assert all(tool["function"]["name"] == "search_public" for tool in tools)
+            assert "平台数据" in messages[0].content
+            payload = json.loads(messages[-1].content)
+            assert set(payload) == {"question", "history"}
+            assert all(item["scope"] == "general" for item in payload["history"])
+            if payload["question"] == "绿茶怎么泡？":
+                assert payload["history"] == []
+            else:
+                assert payload["history"][0]["question"] == "绿茶怎么泡？"
+            return AIMessage('{"text":"可以用稍低水温的水冲泡。"}'), {"call_id": str(uuid4())}
+
+    service = CopilotService(
+        lab["engine"], lab["redis"], lab["settings"], gateway_factory=lambda _: GeneralGateway()
+    )
+    created = create(lab, context("targets", "version", lab["version"]), service=service)
+    assert ask(service, created, "帮我运行用例")["task"]["state"] == "needs_input"
+    first = ask(service, created, "绿茶怎么泡？")
+    assert first["status"] == "completed" and first["answer_scope"] == "general"
+    assert first["sources"] == [] and first["answer"]["facts"][0]["citations"] == []
+    assert ask(service, created, "那泡多久？")["status"] == "completed"
+
+
+def test_model_automatically_searches_public_question_then_answers_with_citation(lab, monkeypatch):
+    queries = []
+
+    def lookup(query, key):
+        queries.append(query)
+        return {"pages": [{"key": "梅雨", "title": "梅雨", "excerpt": "多见于初夏。"}]}
+
+    class SearchGateway:
+        def invoke(self, messages, tools, **_kwargs):
+            call = {"call_id": str(uuid4()), "status": "completed"}
+            if tools:
+                assert tools == [public_search.SEARCH_TOOL]
+                return AIMessage(content="", tool_calls=[{
+                    "id": "automatic-lookup", "name": "search_public", "args": {"topic": "梅雨季"},
+                }]), call
+            source = json.loads(messages[-1].content)["public_sources"][0]
+            return AIMessage(json.dumps({
+                "text": "梅雨多见于初夏，具体时间随地区而异。", "citations": [source["source_id"]],
+            }, ensure_ascii=False)), call
+
+    monkeypatch.setattr(public_search, "_lookup", lookup)
+    service = CopilotService(
+        lab["engine"], lab["redis"], lab["settings"], gateway_factory=lambda _: SearchGateway()
+    )
+    service.prefix += ":web-search-test:" + uuid4().hex
+    created = create(lab, context("targets", "version", lab["version"]), service=service)
+    request_id = uuid4()
+    result = ask(service, created, "梅雨季一般在什么时候？", request_id)
+    assert ask(service, created, "梅雨季一般在什么时候？", request_id) == result
+    assert queries == ["梅雨季"]
+    assert result["status"] == "completed" and result["answer_scope"] == "web"
+    assert len(result["calls"]) == 2 and len(result["sources"]) == 1
+    assert result["answer"]["facts"][0]["citations"] == [result["sources"][0]["source_id"]]
+    assert "具体时间" in result["answer"]["facts"][0]["text"]
+
+
+def test_local_evidence_gap_triggers_public_tech_search_within_turn(lab, monkeypatch):
+    queries = []
+
+    def lookup(query, key):
+        queries.append(query)
+        return {"pages": [{"key": "WebSocket", "title": "WebSocket", "excerpt": "公开协议。"}]}
+
+    class TechnicalGateway:
+        def invoke(self, messages, tools, **_kwargs):
+            payload = json.loads(messages[-1].content)
+            searched = "public_sources" in payload
+            source = payload["public_sources"][0] if searched else payload["source"][0]
+            if not searched:
+                assert any(item["function"]["name"] == "search_public" for item in tools)
+            answer = {
+                "facts": [{"text": "公开协议需核对资料。", "citations": [source["citation_key"]]}],
+                "possible_causes": [], "missing_evidence": [], "next_steps": [], "action_ids": [],
+                "certainty": "limited" if searched else "insufficient",
+            }
+            return AIMessage(json.dumps(answer)), {"call_id": str(uuid4()), "status": "completed"}
+
+    monkeypatch.setattr(public_search, "_lookup", lookup)
+    service = CopilotService(
+        lab["engine"], lab["redis"], lab["settings"], gateway_factory=lambda _: TechnicalGateway()
+    )
+    service.prefix += ":web-search-test:" + uuid4().hex
+    created = create(lab, context("external-agents"), service=service)
+    result = ask(service, created, "通用 HTTP 和 WebSocket 有什么协议差异？")
+    assert result["status"] == "completed" and len(result["calls"]) == 2
+    source = next(source for source in result["sources"] if source["tool"] == "search_web")
+    assert result["answer"]["facts"][0]["citations"] == [source["source_id"]]
+    assert queries == ["HTTP WebSocket"]
+
+
+def test_history_remains_readable_across_configuration_change_but_cannot_submit(lab):
+    service = lab["service"]
+    created = create(lab)
+    receipt = ask(service, created, "帮我运行用例")
+    session_id = created["session_id"]
+    record = service.load(1, "test-browser", session_id)
+    record["configuration_hash"] = "0" * 64
+    record["context"]["catalog_hash"] = "1" * 64
+    lab["redis"].set(service.key(session_id), json.dumps(record), xx=True, keepttl=True)
+    archived = service.load(1, "test-browser", session_id, read_only=True)
+    assert service.public(archived)["history_only"] is True
+    assert service.public(archived)["context"]["catalog_hash"] == "1" * 64
+    assert service.read_turn(1, "test-browser", session_id, receipt["request_id"]) == receipt
+    with pytest.raises(AgentError) as forbidden:
+        service.read_turn(1, "another-browser", session_id, receipt["request_id"])
+    assert forbidden.value.code == "copilot_session_forbidden"
+    with pytest.raises(AgentError) as changed:
+        ask(service, created, "场地预约")
+    assert changed.value.code == "copilot_version_changed"
+    reopened = service.read_discussion(1, "test-browser", session_id)
+    assert not reopened.get("history_only")
+    continued = ask(service, reopened, "场地预约", page_context=context("workbench"))
+    assert continued["context"]["page"] == "workbench" and continued["task"]["candidates"]
+    private_page = ask(service, reopened, "运行用例", page_context=context("judging"))
+    assert private_page["status"] == "restricted" and private_page["calls"] == []
 
 
 def test_normal_loop_cites_owned_sql_and_events_without_inventing_zero(lab):

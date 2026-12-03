@@ -17,6 +17,10 @@ from app.datasets.service import DatasetService
 from app.executors.service import RunService, frozen_case
 from app.external.cases import personal_case, personal_case_query
 from app.external.registry import is_external
+from app.hosted import CASE_PREFIX, is_hosted
+from app.hosted import FIXTURE as HOSTED_FIXTURE
+from app.hosted import personal_case as hosted_case
+from app.hosted import personal_case_query as hosted_case_query
 from app.models import Artifact, Target, TargetVersion, TestCase, TestExecution, TestRun, User
 from app.workbench.guidance import case_guide
 
@@ -122,9 +126,12 @@ class WorkbenchService:
         ids = [c["id"] for c in frozen["cases"].values()] if frozen else []
         latest = aliased(TestCase)
         return select(TestCase).where(
-            or_(TestCase.review_status == "approved", personal_case_query(TestCase, owner)),
+            or_(TestCase.review_status == "approved", personal_case_query(TestCase, owner),
+                hosted_case_query(TestCase, owner)),
             TestCase.dataset_split == "dev",
             TestCase.source != "reduction_trial:T17M",
+            or_(~TestCase.source.startswith(CASE_PREFIX, autoescape=True),
+                hosted_case_query(TestCase, owner)),
             or_(
                 ~TestCase.case_key.startswith("T13-"),
                 TestCase.id.in_(ids),
@@ -149,6 +156,7 @@ class WorkbenchService:
             return self._cases(session, owner).where(
                 or_(
                     personal_case_query(TestCase, owner),
+                    hosted_case_query(TestCase, owner),
                     (TestCase.review_status == "approved")
                     & ~TestCase.source.startswith("external_import:")
                     & ~TestCase.source.startswith("reduction_trial:"),
@@ -256,7 +264,8 @@ class WorkbenchService:
                     {
                         "id": v.id,
                         "version_no": v.version_no,
-                        "target": t.name,
+                        "target": v.model_config_json["hosted"]["name"]
+                        if is_hosted(t.adapter_type) else t.name,
                         "target_id": t.id,
                         "adapter_type": t.adapter_type,
                         "config_hash": v.config_hash,
@@ -265,10 +274,11 @@ class WorkbenchService:
                         "adapter_revision": v.adapter_revision,
                         "model": v.model_config_json.get("model_requested"),
                         "capabilities": t.capabilities_json,
-                        "compatible": v.config_hash == hashes.get(t.adapter_type)
-                        and t.archived_at is None,
+                        "compatible": t.archived_at is None and (
+                            v.config_hash == hashes.get(t.adapter_type) or is_hosted(t.adapter_type)
+                        ),
                         "availability": "current_source"
-                        if v.config_hash == hashes.get(t.adapter_type)
+                        if v.config_hash == hashes.get(t.adapter_type) or is_hosted(t.adapter_type)
                         else "historical_source_required",
                     }
                     for v, t in rows[:limit]
@@ -304,14 +314,15 @@ class WorkbenchService:
                         "content_hash": c.content_hash,
                         "turns": len(c.turns_json),
                         "review_status": c.review_status,
-                        "runnable": c.review_status == "approved" or personal_case(c, owner),
+                        "runnable": c.review_status == "approved" or personal_case(c, owner)
+                        or hosted_case(c, owner),
                         "guidance": reading_summary(c),
                         "knowledge_profile": "not_applicable"
                         if c.fixture_json.get("fixture")
-                        in {"refund-reference-v1", "external-dialogue-v1"}
+                        in {"refund-reference-v1", "external-dialogue-v1", HOSTED_FIXTURE}
                         else c.fixture_json.get("dataset", {}).get("knowledge_profile", "base"),
                         "adapter_type": c.fixture_json.get("adapter_type")
-                        if c.fixture_json.get("fixture") == "external-dialogue-v1"
+                        if c.fixture_json.get("fixture") in {"external-dialogue-v1", HOSTED_FIXTURE}
                         else "reference_refund"
                         if c.fixture_json.get("fixture") == "refund-reference-v1"
                         else "langgraph_booking",

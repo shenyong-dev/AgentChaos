@@ -15,6 +15,7 @@ from app.evaluation.engine import Evidence, evaluate, evaluator_manifest
 from app.evidence.recorder import EVIDENCE_ROOT, append_event, redact
 from app.executors.control import TERMINAL
 from app.external.registry import is_external
+from app.hosted import is_hosted
 from app.models import Artifact, AssertionResult, TestExecution, TestRun, TraceEvent
 
 
@@ -175,6 +176,7 @@ def bounded(value):
 def persist_evaluation(session, run, execution, settings, *, closing=False, automatic=False):
     refund = run.manifest_json.get("adapter_type") == "reference_refund"
     external = is_external(run.manifest_json.get("adapter_type"))
+    hosted = is_hosted(run.manifest_json.get("adapter_type"))
     if external:
         from app.external.rules import evaluator_manifest as external_manifest
 
@@ -183,6 +185,10 @@ def persist_evaluation(session, run, execution, settings, *, closing=False, auto
         from app.adapters.refund_rules import evaluator_manifest as refund_manifest
 
         manifest = refund_manifest()
+    elif hosted:
+        from app.hosted.cases import evaluator_manifest as hosted_manifest
+
+        manifest = hosted_manifest()
     else:
         manifest = evaluator_manifest()
     if automatic and run.manifest_json.get("evaluation") != manifest:
@@ -213,6 +219,10 @@ def persist_evaluation(session, run, execution, settings, *, closing=False, auto
         from app.adapters.refund_rules import evaluate as evaluate_refund
 
         outcome = evaluate_refund(definitions, bundle, goal=goal, owner=run.created_by)
+    elif hosted:
+        from app.hosted.cases import evaluate as evaluate_hosted
+
+        outcome = evaluate_hosted(definitions, bundle)
     else:
         outcome = evaluate(definitions, bundle, goal=goal)
     for result in outcome["results"]:
