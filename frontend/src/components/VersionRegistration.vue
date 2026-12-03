@@ -2,6 +2,7 @@
 import { targetDisplayName } from '../types/workbench'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElButton, ElCheckbox, ElDialog, ElOption, ElSelect, ElTag } from 'element-plus'
+import { DocumentChecked } from '@element-plus/icons-vue'
 import { evidenceGet } from '../api/evidence'
 import { workspace, workspacePost, WorkspaceHttpError } from '../api/workspace'
 import InfoHint from './InfoHint.vue'
@@ -68,11 +69,17 @@ onBeforeUnmount(() => { alive = false; sequence++ })
 </script>
 
 <template>
-  <section v-if="targets.length || error" class="version-registration" aria-label="核对与登记版本">
-    <div v-if="targets.length" class="registration-toolbar">
-      <label>测试对象<ElSelect v-model="target" aria-label="登记测试对象" placeholder="选择测试对象" :disabled="busy || !!pending || !targets.length" @change="reset"><ElOption v-for="item in targets" :key="item.id" :value="item.id" :label="targetDisplayName(item.name)" /></ElSelect></label>
-      <ElButton :loading="busy && !pending" :disabled="busy || !!pending || !target" @click="inspect">核对当前源码</ElButton>
-      <InfoHint label="版本登记范围" text="登记保存源码指纹与配置记录，不备份或部署源码。更改源码或配置后先重启API，测试前在工程环境核对Worker。" />
+  <section v-if="targets.length || error" class="version-registration ac-material-card" aria-label="核对与登记版本">
+    <div class="registration-controls">
+      <header class="registration-heading">
+        <span class="registration-icon"><DocumentChecked aria-hidden="true" /></span>
+        <div><h2>当前源码登记</h2><p>核对当前配置与已登记的版本差异</p></div>
+        <InfoHint label="版本登记范围" text="登记保存源码指纹与配置记录，不备份或部署源码。更改源码或配置后先重启API，测试前在工程环境核对Worker。" />
+      </header>
+      <div v-if="targets.length" class="registration-toolbar">
+        <label>测试对象<ElSelect v-model="target" aria-label="登记测试对象" placeholder="选择测试对象" :disabled="busy || !!pending || !targets.length" @change="reset"><ElOption v-for="item in targets" :key="item.id" :value="item.id" :label="targetDisplayName(item.name)" /></ElSelect></label>
+        <ElButton class="ac-action" :loading="busy && !pending" :disabled="busy || !!pending || !target" @click="inspect">核对当前源码</ElButton>
+      </div>
     </div>
     <p v-if="error" class="evidence-error" role="alert">{{ error }}</p>
     <template v-if="result">
@@ -97,12 +104,20 @@ onBeforeUnmount(() => { alive = false; sequence++ })
 </template>
 
 <style scoped>
-.version-registration { padding:24px; border:1px solid var(--ac-border); border-radius:14px; background:var(--el-bg-color,#fff); margin-bottom:24px; }
-.registration-toolbar { display:flex; align-items:end; gap:12px; flex-wrap:wrap; }.registration-toolbar label { display:grid; gap:8px; width:min(360px,100%); font-size:13px; }
+.version-registration { padding: 17px 19px; border: 1px solid var(--ac-border); border-radius: 16px; background: var(--ac-surface); margin-bottom: 16px; }
+.registration-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 22px; justify-content: space-between; }
+.registration-heading { display: flex; align-items: center; gap: 9px; }
+.registration-heading h2 { margin: 0; color: var(--ac-ink); font-size: 16px; font-weight: 650; }
+.registration-heading p { margin: 4px 0 0; color: var(--ac-muted); font-size: 12px; }
+.registration-icon { display: grid; place-items: center; width: 36px; height: 36px; flex: none; border: 1px solid var(--ac-glass-line); border-radius: 10px; background: var(--ac-glass-control); color: var(--ac-link); }
+.registration-icon svg { width: 18px; height: 18px; }
+.registration-toolbar { display: flex; flex: 1 1 400px; justify-content: flex-end; align-items: end; gap: 12px; max-width: 500px; }
+.registration-toolbar label { display: grid; flex: 1; min-width: 0; max-width: 340px; gap: 8px; font-size: 13px; }
 .registration-result { display:flex; align-items:center; gap:16px; flex-wrap:wrap; margin-top:20px; }.registration-result>span { font-size:13px; }.registration-muted,.registration-result>span,.registration-hash { color:var(--ac-muted); }.registration-hash { display:block; overflow-wrap:anywhere; font-size:12px; margin:12px 0; }
 .registration-confirm { height:auto; white-space:normal; margin-top:10px; }.registration-confirm :deep(.el-checkbox__label) { white-space:normal; line-height:1.7; }.registration-actions { margin-top:16px; }.registration-environment { display:inline-block; margin-top:12px; font-size:13px; color:var(--ac-accent); }
 .registration-comparison { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; color:var(--ac-muted); margin-bottom:18px; font-size:13px; }
 .config-change { margin-bottom:20px; }.config-change h3 { font-size:14px; margin:0 0 10px; }.config-change>div { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }.config-change pre { margin:0; padding:14px; border-radius:8px; color:var(--ac-ink); background:var(--ac-surface-soft); white-space:pre-wrap; overflow-wrap:anywhere; max-height:240px; overflow:auto; font:12px/1.7 Consolas,monospace; }.version-source-table code { display:block; word-break:break-all; font-size:11px; line-height:1.7; }.version-source-table td:first-child { overflow-wrap:anywhere; min-width:160px; }.version-source-table { min-width:550px; }
 .version-source-table tbody tr:nth-child(n) { background:var(--ac-surface); }.version-source-table td:nth-child(2) { white-space:nowrap; }
-@media(max-width:700px) { .version-registration { padding:16px; }.config-change>div { grid-template-columns:1fr; }.registration-result { gap:10px; }.registration-toolbar label { width:100%; } }
+@media(max-width:700px) { .version-registration { padding:16px; }.config-change>div { grid-template-columns:1fr; }.registration-result { gap:10px; }.registration-toolbar { flex: 1 1 100%; flex-wrap: wrap; justify-content: start; }.registration-toolbar label { flex: 1 1 100%; max-width: none; } }
+@media (max-width: 760px) { .registration-toolbar :deep(.el-select__wrapper) { min-height: 44px; } .registration-toolbar :deep(.el-select__selected-item) { font-size: 16px; } }
 </style>

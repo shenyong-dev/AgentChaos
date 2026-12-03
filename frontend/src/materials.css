@@ -1,0 +1,111 @@
+:root {
+  --ac-glass-edge: #ffffffed;
+  --ac-glass-line: #cfdaf0;
+  --ac-glass-face: #f7faffde;
+  --ac-glass-control: linear-gradient(155deg, #fff, #f7f9fd);
+  --ac-glass-depth: 0 1px 2px #17335e0b, 0 8px 24px #24457a0d;
+  --ac-glass-sky: #c9dcff;
+  --ac-glass-lilac: #dedbfa;
+  --ac-glass-hover: #ecf2ff;
+}
+
+html.dark {
+  --ac-glass-edge: #c3d5f425;
+  --ac-glass-line: #40516e;
+  --ac-glass-face: #202e43e8;
+  --ac-glass-control: linear-gradient(155deg, #23324a, #182334);
+  --ac-glass-depth: 0 1px 2px #0003, 0 10px 26px #050c1b45;
+  --ac-glass-sky: #254677;
+  --ac-glass-lilac: #36345c;
+  --ac-glass-hover: #2a405e;
+}
+
+:is(.main-shell, .ac-inspect-dialog) .ac-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 10px 5px 12px;
+  border: 1px solid var(--ac-glass-line);
+  border-radius: 10px;
+  background: var(--ac-glass-control);
+  box-shadow: inset 0 1px var(--ac-glass-edge), 0 1px 2px #172b500c;
+  color: var(--ac-ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 570;
+  line-height: 1.4;
+  text-decoration: none;
+  cursor: pointer;
+  transition: transform 150ms var(--ac-ease);
+}
+:is(.main-shell, .ac-inspect-dialog) .ac-action:hover:not(:disabled) { color: var(--ac-ink); background: var(--ac-glass-hover); border-color: var(--ac-border-hover); text-decoration: none; }
+:is(.main-shell, .ac-inspect-dialog) .ac-action:focus-visible { outline: 2px solid var(--ac-link); outline-offset: 3px; }
+:is(.main-shell, .ac-inspect-dialog) .ac-action:active:not(:disabled) { transform: scale(.98); }
+:is(.main-shell, .ac-inspect-dialog) .ac-action:disabled { opacity: .55; cursor: not-allowed; }
+.ac-action svg { width: 16px; height: 16px; flex: none; }
+.ac-action-mark { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; background: var(--ac-glass-hover); color: var(--ac-ink); }
+.ac-action-mark svg { width: 14px; height: 14px; transition: transform 150ms var(--ac-ease); }
+
+.main-shell .ac-material-card {
+  background: linear-gradient(145deg, color-mix(in srgb, var(--ac-glass-sky) 20%, transparent), transparent 68%), var(--ac-surface);
+  border-color: var(--ac-glass-line);
+  box-shadow: inset 0 1px var(--ac-glass-edge), var(--ac-glass-depth);
+}
+
+.el-dialog.ac-inspect-dialog {
+  --el-dialog-margin-top: 4dvh;
+  --inspect-inset: clamp(16px, 2.2vw, 28px);
+  max-height: 92dvh;
+  margin-bottom: var(--el-dialog-margin-top);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--ac-glass-line);
+  border-radius: 20px;
+  background: var(--ac-surface);
+  box-shadow: inset 0 1px var(--ac-glass-edge), 0 26px 70px #101f3f42;
+}
+.ac-inspect-overlay { --el-transition-duration: 220ms; }
+.ac-inspect-dialog .el-dialog__header {
+  margin: 0;
+  padding: 16px max(54px, var(--inspect-inset)) 15px var(--inspect-inset);
+  background: var(--ac-glass-control);
+  border-color: var(--ac-glass-line);
+}
+.ac-inspect-dialog .el-dialog__title { font-size: 17px; font-weight: 650; }
+.ac-inspect-dialog .el-dialog__headerbtn { width: 44px; height: 44px; top: 6px; right: 7px; }
+.ac-inspect-dialog .el-dialog__headerbtn:focus-visible { outline-offset: -4px; border-radius: 10px; }
+.ac-inspect-dialog .el-dialog__body { padding: 0 var(--inspect-inset) 18px; overscroll-behavior: contain; }
+.ac-inspect-dialog .el-dialog__footer {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 12px var(--inspect-inset);
+  border-color: var(--ac-glass-line);
+  background: var(--ac-glass-control);
+}
+.ac-inspect-dialog .el-dialog__footer .el-button { margin-left: 0; border-radius: 10px; transition: transform 140ms var(--ac-ease); }
+.ac-inspect-dialog .el-dialog__footer .el-button:active:not(:disabled) { transform: scale(.98); }
+
+@media (hover: hover) and (pointer: fine) {
+  .ac-action:hover .ac-action-mark svg { transform: translateX(2px); }
+}
+@media (max-width: 760px) {
+  :is(.main-shell, .ac-inspect-dialog) .ac-action, .ac-inspect-dialog .el-dialog__footer .el-button { min-height: 44px; }
+  .ac-inspect-dialog .el-input__inner, .ac-inspect-dialog .el-select__selected-item, .ac-inspect-dialog input[type=number] { font-size: 16px; }
+  .ac-inspect-dialog :is(.el-input__wrapper, .el-select__wrapper) { min-height: 44px; }
+  .el-dialog.ac-inspect-dialog { --el-dialog-margin-top: 2dvh; max-height: 96dvh; border-radius: 15px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ac-inspect-overlay { --el-transition-duration: 0s; }
+  :is(.main-shell, .ac-inspect-dialog) .ac-action, .ac-action-mark svg, .ac-inspect-dialog .el-dialog__footer .el-button { transition: none; }
+  :is(.main-shell, .ac-inspect-dialog) .ac-action:active:not(:disabled), .ac-action:hover .ac-action-mark svg,
+  .ac-inspect-dialog .el-dialog__footer .el-button:active:not(:disabled) { transform: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root, html.dark { --ac-glass-face: var(--ac-surface); }
+}

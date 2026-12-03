@@ -32,5 +32,9 @@ def accessible_target_filter(user):
 
 def personal_target_filter():
     from app.external.self_service import SELF_PREFIX
+    from app.hosted import PREFIX
 
-    return Target.adapter_type.like(SELF_PREFIX.replace("_", "!_") + "_" * 32, escape="!")
+    return or_(*(
+        Target.adapter_type.like(prefix.replace("_", "!_") + "_" * 32, escape="!")
+        for prefix in (SELF_PREFIX, PREFIX)
+    ))

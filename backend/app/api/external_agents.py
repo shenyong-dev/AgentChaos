@@ -110,6 +110,13 @@ def self_connect(body: Connect, request: Request, user: Identity, service: Servi
     return Envelope(data=service.connect(user, body), request_id=request.state.request_id)
 
 
+@router.post("/self-service/dify-inputs")
+def self_dify_inputs(body: Connect, request: Request, user: Identity, service: Service):
+    return Envelope(
+        data=service.discover_dify_inputs(user, body), request_id=request.state.request_id
+    )
+
+
 @router.get("/trace-setup")
 def trace_setup(
     request: Request,

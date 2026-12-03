@@ -60,7 +60,10 @@ def test_real_sql_import_matches_migrations_seed_and_actual_workbench():
     with disposable_database("T17J") as engine:
         import_schema(engine)
         tables = inspect(engine).get_table_names()
-        assert len(tables) == 19 and "ac_login_events" in tables
+        assert len(tables) == 21
+        assert {"ac_login_events", "ac_hosted_model_connections", "ac_hosted_conversations"} <= set(
+            tables
+        )
         with pytest.raises(ValueError, match="not empty"):
             import_schema(engine)
         report = prepare_demo(engine, settings)

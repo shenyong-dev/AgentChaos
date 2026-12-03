@@ -42,7 +42,13 @@ SENSITIVE = {
 def redact(value, settings):
     secrets = [
         getattr(settings, name).get_secret_value()
-        for name in ("deepseek_api_key", "mysql_password", "redis_password", "demo_seed_password")
+        for name in (
+            "deepseek_api_key",
+            "mysql_password",
+            "redis_password",
+            "demo_seed_password",
+            "copilot_web_search_api_key",
+        )
     ]
 
     def visit(item):

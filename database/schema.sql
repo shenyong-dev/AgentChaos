@@ -1,7 +1,7 @@
 -- AgentChaos public schema; generated from all Alembic upgrades.
 -- EMPTY MySQL 8 database only. Never import into the local/cloud working database.
 -- No CREATE DATABASE, USE, account passwords or historical records.
--- Schema revision: 20261120_0011
+-- Schema revision: 20261129_0013
 SET NAMES utf8mb4;
 SET SESSION time_zone = '+00:00';
 
@@ -681,3 +681,100 @@ CREATE INDEX ix_login_event_created_at ON ac_login_events (created_at);
 CREATE INDEX ix_login_event_account ON ac_login_events (user_id, id);
 
 UPDATE alembic_version SET version_num='20261120_0011' WHERE alembic_version.version_num = '20261119_0010';
+
+-- Running upgrade 20261120_0011 -> 20261129_0012
+
+CREATE TABLE ac_hosted_model_connections (
+    owner_id BIGINT UNSIGNED NOT NULL,
+    generation INTEGER NOT NULL,
+    ciphertext TEXT,
+    key_suffix VARCHAR(4),
+    models_json JSON NOT NULL,
+    active_receipt VARCHAR(36) COLLATE utf8mb4_bin,
+    active_until DATETIME(6),
+    CONSTRAINT pk_ac_hosted_model_connections PRIMARY KEY (owner_id),
+    CONSTRAINT fk_ac_hosted_model_connections_owner_id_ac_users FOREIGN KEY(owner_id) REFERENCES ac_users (id)
+)ENGINE=InnoDB CHARSET=utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+
+CREATE TABLE ac_hosted_conversations (
+    id VARCHAR(36) COLLATE utf8mb4_bin NOT NULL,
+    owner_id BIGINT UNSIGNED NOT NULL,
+    target_version_id BIGINT UNSIGNED NOT NULL,
+    generation INTEGER NOT NULL,
+    batch BOOL NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    turns_json JSON NOT NULL,
+    CONSTRAINT pk_ac_hosted_conversations PRIMARY KEY (id),
+    CONSTRAINT fk_ac_hosted_conversations_owner_id_ac_users FOREIGN KEY(owner_id) REFERENCES ac_users (id),
+    CONSTRAINT fk_ac_hosted_conversations_target_version_id_ac_target_versions FOREIGN KEY(target_version_id) REFERENCES ac_target_versions (id)
+)ENGINE=InnoDB CHARSET=utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+
+CREATE INDEX ix_hosted_conversation_owner_history ON ac_hosted_conversations (owner_id, batch, created_at);
+
+DROP TRIGGER IF EXISTS guard_execution_insert;
+
+DELIMITER $$
+CREATE TRIGGER guard_execution_insert BEFORE INSERT ON ac_test_executions FOR EACH ROW BEGIN IF NOT (EXISTS (SELECT 1 FROM ac_test_cases WHERE id=NEW.case_revision_id AND review_status='approved') OR EXISTS (
+ SELECT 1 FROM ac_test_cases c
+ JOIN ac_test_runs r ON r.id=NEW.run_id
+ JOIN ac_artifacts a ON a.kind='reduction_revision'
+ JOIN ac_test_runs original ON original.id=a.run_id
+ WHERE c.id=NEW.case_revision_id AND c.source='reduction_trial:T17M'
+ AND c.review_status='draft' AND c.dataset_split='dev'
+ AND original.created_by=r.created_by AND original.target_version_id=r.target_version_id
+ AND a.generated_by_revision='T17M-v1'
+ AND JSON_EXTRACT(a.metadata_json,'$.private_case_id')=c.id
+ AND JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.plan_id'))=
+     JSON_UNQUOTE(JSON_EXTRACT(r.manifest_json,'$.workflow.reduction_id'))
+ AND JSON_EXTRACT(r.manifest_json,'$.cases[0].case_revision_id')=c.id
+ AND JSON_UNQUOTE(JSON_EXTRACT(r.manifest_json,'$.cases[0].content_hash'))=c.content_hash
+ AND JSON_LENGTH(JSON_EXTRACT(r.manifest_json,'$.cases'))=1
+ AND JSON_CONTAINS(JSON_EXTRACT(r.manifest_json,'$.workflow.reduction_case_ids'),CAST(c.id AS JSON))
+) OR EXISTS (
+ SELECT 1 FROM ac_test_cases c
+ JOIN ac_test_runs r ON r.id=NEW.run_id
+ JOIN ac_target_versions v ON v.id=r.target_version_id
+ JOIN ac_targets t ON t.id=v.target_id
+ WHERE c.id=NEW.case_revision_id
+ AND c.review_status='draft' AND c.dataset_split='dev'
+ AND t.owner_id=r.created_by AND t.archived_at IS NULL
+ AND REGEXP_LIKE(t.adapter_type,'^external_http:user-[0-9a-f]{32}$','c')
+ AND c.source=CONCAT('external_import:',t.adapter_type,':owner:',r.created_by)
+ AND JSON_UNQUOTE(JSON_EXTRACT(c.fixture_json,'$.fixture'))='external-dialogue-v1'
+ AND JSON_UNQUOTE(JSON_EXTRACT(c.fixture_json,'$.adapter_type'))=t.adapter_type
+ AND JSON_UNQUOTE(JSON_EXTRACT(r.manifest_json,'$.adapter_type'))=t.adapter_type
+ AND JSON_CONTAINS(
+     JSON_EXTRACT(r.manifest_json,'$.cases'),
+     JSON_OBJECT('case_revision_id',c.id,'content_hash',c.content_hash)
+ )
+ AND JSON_EXTRACT(NEW.input_snapshot_json,'$.case_revision_id')=c.id
+ AND JSON_UNQUOTE(JSON_EXTRACT(NEW.input_snapshot_json,'$.content_hash'))=c.content_hash
+) OR EXISTS (
+ SELECT 1 FROM ac_test_cases c
+ JOIN ac_test_runs r ON r.id=NEW.run_id
+ JOIN ac_target_versions v ON v.id=r.target_version_id
+ JOIN ac_targets t ON t.id=v.target_id
+ WHERE c.id=NEW.case_revision_id
+ AND c.review_status='draft' AND c.dataset_split='dev'
+ AND t.owner_id=r.created_by AND t.archived_at IS NULL
+ AND REGEXP_LIKE(t.adapter_type,'^hosted_dialogue:[0-9a-f]{32}$','c')
+ AND c.source=CONCAT('hosted_private:',t.adapter_type,':owner:',r.created_by)
+ AND JSON_UNQUOTE(JSON_EXTRACT(c.fixture_json,'$.fixture'))='hosted-dialogue-v1'
+ AND JSON_UNQUOTE(JSON_EXTRACT(c.fixture_json,'$.adapter_type'))=t.adapter_type
+ AND JSON_UNQUOTE(JSON_EXTRACT(r.manifest_json,'$.adapter_type'))=t.adapter_type
+ AND JSON_CONTAINS(
+     JSON_EXTRACT(r.manifest_json,'$.cases'),
+     JSON_OBJECT('case_revision_id',c.id,'content_hash',c.content_hash)
+ )
+ AND JSON_EXTRACT(NEW.input_snapshot_json,'$.case_revision_id')=c.id
+ AND JSON_UNQUOTE(JSON_EXTRACT(NEW.input_snapshot_json,'$.content_hash'))=c.content_hash
+)) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='approved_case_required'; END IF; END$$
+DELIMITER ;
+
+UPDATE alembic_version SET version_num='20261129_0012' WHERE alembic_version.version_num = '20261120_0011';
+
+-- Running upgrade 20261129_0012 -> 20261129_0013
+
+ALTER TABLE ac_hosted_model_connections ADD COLUMN provider VARCHAR(32) NOT NULL DEFAULT 'deepseek';
+
+UPDATE alembic_version SET version_num='20261129_0013' WHERE alembic_version.version_num = '20261129_0012';

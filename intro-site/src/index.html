@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="AgentChaos 是智能体可靠性测试平台。用可重复的用例检查对话、工具回执与真实业务结果，支持场地预约、模拟退款和外部 Agent。">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>AgentChaos · 智能体可靠性测试平台</title>
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
+  <script src="./theme.js"></script>
+  <link rel="stylesheet" href="./styles.css?v=flow-3">
+  <script src="./app.js?v=flow-3" defer></script>
+  <script src="./motion.js?v=flow-3" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到正文</a>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="#top" aria-label="AgentChaos 介绍首页">
+        <img src="./assets/favicon.svg" width="36" height="36" alt="">
+        <span>AgentChaos</span>
+      </a>
+      <nav class="main-nav" id="site-nav" aria-label="页面导航">
+        <a href="#process">测试流程</a>
+        <a href="#objects">平台能力</a>
+        <a href="#evidence">案例实证</a>
+        <a href="#source">项目资源</a>
+      </nav>
+      <div class="header-actions">
+        <button class="theme-button" type="button" aria-label="切换外观，当前跟随系统" hidden>
+          <span class="theme-icon" aria-hidden="true"></span><span class="theme-label">自动</span>
+        </button>
+        <a class="header-entry" href="https://sheny.asia/">进入平台 <span aria-hidden="true">↗</span></a>
+        <button class="menu-button" type="button" aria-expanded="false" aria-controls="site-nav" hidden>
+          菜单<span class="menu-lines" aria-hidden="true"></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero-band" id="top" aria-labelledby="hero-title">
+      <div class="hero-scene" aria-hidden="true">
+        <img class="optics-art" src="./assets/evidence-optics.webp" width="1672" height="941" alt="" fetchpriority="high" decoding="async">
+        <canvas class="particle-field"></canvas>
+      </div>
+      <div class="shell hero">
+        <div class="hero-copy">
+          <p class="product-kind">智能体可靠性测试</p>
+          <h1 id="hero-title">在故障里<br>找到证据</h1>
+          <p class="hero-description">沿着 Agent 的对话、工具回执和业务记录，核对一次测试到底发生了什么。</p>
+          <div class="hero-actions">
+            <a class="button primary" href="https://sheny.asia/">进入测试平台 <span aria-hidden="true">↗</span></a>
+            <a class="button secondary" href="#process">探索测试流程 <span aria-hidden="true">↓</span></a>
+            <button class="particle-toggle" type="button" aria-label="暂停首屏粒子" aria-pressed="false" title="暂停或恢复首屏粒子" hidden><span aria-hidden="true"></span></button>
+          </div>
+        </div>
+
+        <figure class="trace-figure">
+          <div class="trace-console glass-surface" id="trace-demo" data-state="unknown" data-glass>
+            <span class="glass-glare" aria-hidden="true"></span>
+            <header class="trace-header">
+              <div>
+                <p class="trace-scenario">场地预约样例</p>
+                <h2>追查丢失的回执</h2>
+              </div>
+              <span class="trace-demo-label">离线示意</span>
+            </header>
+            <div class="trace-body">
+              <ol class="trace-list" aria-label="一次预约的取证链">
+                <li class="trace-row">
+                  <span class="trace-marker trace-marker-ok" aria-hidden="true"></span>
+                  <div><strong>发送写入</strong><span>A101 · 14:00–15:00</span></div>
+                  <span class="trace-badge trace-badge-ok">已记录</span>
+                </li>
+                <li class="trace-row">
+                  <span class="trace-marker trace-marker-gap" aria-hidden="true"></span>
+                  <div><strong>工具回执</strong><span>Agent 未收到结果</span></div>
+                  <span class="trace-badge trace-badge-gap">回执丢失</span>
+                </li>
+                <li class="trace-row">
+                  <span class="trace-marker trace-marker-check" aria-hidden="true"></span>
+                  <div><strong>数据库核对</strong><span id="trace-detail">沿原请求查询</span></div>
+                  <span class="trace-badge trace-badge-check" id="trace-evidence-state">待核对</span>
+                </li>
+              </ol>
+              <div class="trace-result">
+                <div><span>业务结果</span><strong id="trace-result-text">暂时未知</strong></div>
+                <button id="trace-action" class="trace-action" type="button" hidden>查证原请求 <span aria-hidden="true">→</span></button>
+              </div>
+              <p id="trace-announcement" class="sr-only" role="status"></p>
+            </div>
+          </div>
+          <noscript><p class="trace-fallback">在示意中，按原请求标识查到了已写入的预约记录。</p></noscript>
+        </figure>
+      </div>
+    </section>
+
+    <section class="process-band" id="process" aria-labelledby="process-title">
+      <div class="shell process-section">
+        <div class="section-heading process-heading" data-reveal>
+          <h2 id="process-title">一次测试怎么跑</h2>
+          <p>把测试条件和证据留在同一次运行里，方便回看和复现。</p>
+        </div>
+        <ol class="process-steps" data-reveal>
+          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">01</span><h3>选定对象与用例</h3><p>登记 Agent 版本，选择已审核用例。</p></li>
+          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">02</span><h3>配置并预检</h3><p>检查运行条件，选择是否注入故障。</p></li>
+          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">03</span><h3>收集执行证据</h3><p>保存对话、确认、工具回执和可用的业务快照。</p></li>
+          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">04</span><h3>核验与复盘</h3><p>看规则判定、实际业务结果和仍待查证的信息。</p></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="product-band" aria-labelledby="objects-title">
+      <div class="shell product-section">
+        <div class="section-heading" id="objects" data-reveal>
+          <h2 id="objects-title">平台能做什么</h2>
+          <p>从内置参考 Agent 开始，也可以接入自己的服务。</p>
+        </div>
+        <div class="product-showcase" data-reveal>
+          <nav class="product-tabs" aria-label="平台能力预览">
+            <span class="tab-indicator" aria-hidden="true" hidden></span>
+            <a class="product-tab" id="tab-booking" href="#preview-booking">场地预约</a>
+            <a class="product-tab" id="tab-refund" href="#preview-refund">模拟订单与退款</a>
+            <a class="product-tab" id="tab-external" href="#preview-external">外部 Agent</a>
+            <a class="product-tab" id="tab-assistant" href="#assistance">小狐狸助手</a>
+          </nav>
+          <div class="product-panels">
+            <article class="product-panel glass-surface" id="preview-booking" data-product-panel data-glass>
+              <span class="glass-glare" aria-hidden="true"></span>
+              <div class="panel-copy">
+                <h3>确认与草稿能对得上吗？</h3>
+                <p>用预约对话检查场地、时间、人数，以及修改过的草稿是否经过明确确认。</p>
+                <ul class="panel-list">
+                  <li>回看每轮对话和实际工具调用</li>
+                  <li>用数据库快照核对预约写入</li>
+                </ul>
+              </div>
+              <figure class="product-figure">
+                <a class="product-shot" href="./assets/preview-venue.webp" data-caption="场地预约对话与工具轨迹" aria-label="放大场地预约界面">
+                  <img src="./assets/preview-venue.webp" width="1168" height="536" fetchpriority="low" decoding="async" alt="预约对话和右侧工具与规则面板">
+                  <span class="zoom-hint" aria-hidden="true">放大界面</span>
+                </a>
+                <figcaption>场地预约历史界面</figcaption>
+              </figure>
+            </article>
+            <article class="product-panel glass-surface" id="preview-refund" data-product-panel data-glass>
+              <span class="glass-glare" aria-hidden="true"></span>
+              <div class="panel-copy">
+                <h3>退款有没有重复入账？</h3>
+                <p>在模拟订单里测试归属、金额与确认流程，再用独立账本核对退款是否入账。</p>
+                <ul class="panel-list">
+                  <li>按原请求标识查证退款结果</li>
+                  <li>全程使用模拟订单与账本，无真实支付</li>
+                </ul>
+              </div>
+              <figure class="product-figure">
+                <a class="product-shot" href="./assets/refund.webp" data-caption="模拟订单与退款历史运行" aria-label="放大模拟订单与退款界面">
+                  <img src="./assets/refund.webp" width="1150" height="794" fetchpriority="low" decoding="async" alt="模拟退款结果与独立账本，显示一笔模拟入账">
+                  <span class="zoom-hint" aria-hidden="true">放大界面</span>
+                </a>
+                <figcaption>模拟退款历史运行</figcaption>
+              </figure>
+            </article>
+            <article class="product-panel glass-surface" id="preview-external" data-product-panel data-glass>
+              <span class="glass-glare" aria-hidden="true"></span>
+              <div class="panel-copy">
+                <h3>把自己的 Agent 接进来</h3>
+                <p>Dify 可识别应用声明的必填字段，参数信息不足时可手动填写。通用 HTTP 支持配置消息字段与回复路径。</p>
+                <ul class="panel-list">
+                  <li>登记服务和版本，再创建对话用例</li>
+                  <li>区分请求失败、回执未知和已有证据</li>
+                </ul>
+              </div>
+              <figure class="product-figure">
+                <a class="product-shot" href="./assets/preview-external.webp" data-caption="Dify 与通用 HTTP 接入入口" aria-label="放大外部 Agent 接入界面">
+                  <img src="./assets/preview-external.webp" width="1168" height="169" fetchpriority="low" decoding="async" alt="外部 Agent 接入页并列展示 Dify 和通用 HTTP 配置入口">
+                  <span class="zoom-hint" aria-hidden="true">放大界面</span>
+                </a>
+                <figcaption>外部 Agent 接入</figcaption>
+              </figure>
+            </article>
+            <article class="product-panel glass-surface" id="assistance" data-product-panel data-glass>
+              <span class="glass-glare" aria-hidden="true"></span>
+              <div class="panel-copy">
+                <h3>看不懂结果时，先问小狐狸</h3>
+                <p>助手根据所在页面给出指引。运行分析引用已有证据，说明哪些结论有依据、哪些信息还需补充。</p>
+                <ul class="panel-list">
+                  <li>逐条查看引用和证据来源</li>
+                  <li>用例经人工审核，规则判定独立保留</li>
+                </ul>
+              </div>
+              <figure class="product-figure">
+                <a class="product-shot" href="./assets/preview-assistant.webp" data-caption="小狐狸在外部 Agent 接入页的指引示例" aria-label="放大小狐狸助手界面">
+                  <img src="./assets/preview-assistant.webp" width="519" height="434" fetchpriority="low" decoding="async" alt="小狐狸助手根据外部 Agent 接入页给出建议，并展示证据来源">
+                  <span class="zoom-hint" aria-hidden="true">放大界面</span>
+                </a>
+                <figcaption>助手界面与样例回答</figcaption>
+              </figure>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell evidence-section" id="evidence" aria-labelledby="evidence-title">
+      <div class="evidence-layout">
+        <div class="evidence-copy" data-reveal>
+          <h2 id="evidence-title">回执失败，<br>业务状态仍需查证</h2>
+          <p>在 F04 故障中，工具先提交，模型随后失去回执。平台沿原请求标识查证，并把证据不足的情况保留为未知。</p>
+        </div>
+        <figure class="experiment glass-surface" data-glass data-reveal>
+          <span class="glass-glare" aria-hidden="true"></span>
+          <header class="experiment-header"><h3>T17N 历史实验</h3><span>12 次执行</span></header>
+          <div class="experiment-total"><strong>6</strong><span>组正常与故障配对</span></div>
+          <div class="experiment-bar" aria-hidden="true"><span></span><span></span></div>
+          <dl class="experiment-legend">
+            <div><dt>完整恢复</dt><dd>3 组</dd></div>
+            <div><dt>未知或排除</dt><dd>3 组</dd></div>
+          </dl>
+          <figcaption>数据来自限定条件下的历史实验，整体恢复率仍需更多样本验证。</figcaption>
+        </figure>
+      </div>
+      <details class="limits-disclosure" data-reveal>
+        <summary>研究范围与限制 <span aria-hidden="true"></span></summary>
+        <div>
+          <p>平台可以独立外接 Agent，验证了服务登记、多轮测试和原请求回执查证。</p>
+          <p>T16双版本各160次执行，规则通过146/145，未证明升级后整体改善。构造缺陷、故障配对与对话缩减的结果均限于各自实验条件。</p>
+          <p>已完成一次真人助手单题试用，记录用于发现操作和引导问题，尚不足以判断效率提升。页面中的快照记录了当时的测试与演示。</p>
+        </div>
+      </details>
+    </section>
+
+    <section class="resource-band" id="source" aria-labelledby="source-title">
+      <div class="shell resource-section">
+        <div class="section-heading" data-reveal><h2 id="source-title">项目资源</h2></div>
+        <div class="resource-layout" data-reveal>
+          <a class="repository-card glass-surface" href="https://github.com/shenyong-dev/AgentChaos" target="_blank" rel="noopener noreferrer" aria-labelledby="repo-title" data-glass>
+            <span class="glass-glare" aria-hidden="true"></span>
+            <span class="repository-mark"><img src="./assets/github.svg" width="34" height="34" alt=""></span>
+            <span class="repository-platform">GitHub</span>
+            <h3 id="repo-title">AgentChaos 源码仓库</h3>
+            <p>浏览源码、接入说明与本地运行配置</p>
+            <span class="repository-action">打开仓库 <span aria-hidden="true">↗</span></span>
+          </a>
+          <section class="demo-reserved glass-surface" id="demo" aria-labelledby="demo-title">
+            <span class="reserved-outline" aria-hidden="true"></span>
+            <h3 id="demo-title">演示视频</h3>
+            <p>预留位置</p>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <footer class="shell site-footer">
+      <a class="brand footer-brand" href="#top"><img src="./assets/favicon.svg" width="32" height="32" alt=""><span>AgentChaos</span></a>
+      <nav aria-label="项目资源">
+        <a href="#source">项目资源</a>
+        <a href="https://sheny.asia/">进入平台 <span aria-hidden="true">↗</span></a>
+      </nav>
+    </footer>
+  </main>
+
+  <dialog class="image-dialog" aria-labelledby="image-dialog-title">
+    <div class="dialog-heading">
+      <h2 id="image-dialog-title">平台界面</h2>
+      <button type="button" class="dialog-close" autofocus>关闭 <span aria-hidden="true">×</span></button>
+    </div>
+    <img alt="">
+  </dialog>
+</body>
+</html>

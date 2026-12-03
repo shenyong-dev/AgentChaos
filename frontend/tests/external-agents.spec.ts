@@ -38,6 +38,94 @@ async function setup(page: Page, role = 'operator') {
 
 test.beforeEach(() => test.skip(!enabled, 'Explicit protocol UI controls only'))
 
+test('the sidebar opens the connection methods and each method opens its own form', async ({ page }) => {
+  const state = await setup(page)
+  await page.route('**/api/v1/external-agents', route => route.fulfill({
+    json: { data: { role: 'operator', calls_enabled: true, self_service_enabled: true, items: [] } },
+  }))
+  await page.goto('/targets')
+  const navigation = page.getByRole('navigation', { name: '主导航', exact: true })
+  await navigation.getByRole('link', { name: 'Agent 管理', exact: true }).click()
+  await expect(navigation.getByRole('link', { name: 'Agent 管理', exact: true })).toHaveAttribute('aria-current', 'page')
+  const dify = page.getByRole('button', { name: '配置 Dify', exact: true })
+  await dify.focus()
+  await page.keyboard.press('Enter')
+  const dialog = page.getByRole('dialog', { name: '接入 Agent', exact: true })
+  await expect(dialog.getByRole('radio', { name: 'Dify', exact: true })).toBeChecked()
+  await expect(dialog.getByLabel('Agent 服务地址', { exact: true })).toHaveValue('https://api.dify.ai/v1')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(dify).toBeFocused()
+
+  await page.getByRole('button', { name: '配置 通用 HTTP', exact: true }).click()
+  await expect(dialog.getByRole('radio', { name: '通用 HTTP（JSON）', exact: true })).toBeChecked()
+  await expect(dialog.getByLabel('Agent 服务地址', { exact: true })).toHaveValue('')
+  expect(state.writes).toEqual([])
+  expect(state.errors).toEqual([])
+})
+
+test('Agent management switches pages, keeps the sidebar selection and finds both in quick navigation', async ({ page }) => {
+  const state = await setup(page)
+  await page.route('**/api/v1/hosted-agents', route => route.fulfill({
+    json: { data: {
+      connection: { connected: false, provider: 'deepseek', generation: 0, key_suffix: null, models: [] },
+      operators: [], versions: [], vault_ready: true,
+    } },
+  }))
+  await page.goto('/agents')
+  const navigation = page.getByRole('navigation', { name: '主导航', exact: true })
+  const entry = navigation.getByRole('link', { name: 'Agent 管理', exact: true })
+  const pages = page.getByRole('navigation', { name: 'Agent 管理页面', exact: true })
+  const external = pages.getByRole('link', { name: '外部接入', exact: true })
+  const hosted = pages.getByRole('link', { name: '自建 Agent', exact: true })
+
+  await expect(page).toHaveURL(/\/external-agents$/)
+  await expect(external).toHaveAttribute('aria-current', 'page')
+  const icons = await navigation.locator('svg').evaluateAll(elements => elements.map(icon => icon.getAttribute('class')?.match(/lucide-[a-z\d-]+/)?.[0]))
+  expect(icons).toHaveLength(await navigation.getByRole('link').count())
+  expect(icons.every(Boolean)).toBe(true)
+  expect(new Set(icons).size).toBe(icons.length)
+  const managementIcons = await page.locator('.agent-management > .quality-heading svg').evaluateAll(elements =>
+    elements.map(icon => icon.getAttribute('class')?.match(/lucide-[a-z\d-]+/)?.[0]))
+  expect(managementIcons).toHaveLength(3)
+  expect(managementIcons.every(Boolean)).toBe(true)
+  expect(new Set(managementIcons).size).toBe(3)
+  await external.focus()
+  await page.keyboard.press('Tab')
+  await expect(hosted).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/hosted-agents$/)
+  await expect(entry).toHaveAttribute('aria-current', 'page')
+  await expect(hosted).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('heading', { name: '模型连接', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '选择接入方式', exact: true })).toHaveCount(0)
+  await page.goBack()
+  await expect(external).toHaveAttribute('aria-current', 'page')
+
+  await page.getByRole('button', { name: '快速跳转页面', exact: true }).click()
+  const quick = page.getByRole('dialog', { name: '快速跳转', exact: true })
+  await quick.getByRole('textbox', { name: '搜索页面', exact: true }).fill('Agent 管理')
+  await expect(quick.getByRole('button', { name: /^外部接入/ })).toBeVisible()
+  await quick.getByRole('button', { name: /^自建 Agent/ }).click()
+  await expect(page).toHaveURL(/\/hosted-agents$/)
+  expect(state.writes).toEqual([])
+  expect(state.errors).toEqual([])
+})
+
+test('disabled self service keeps both methods visible with the reason', async ({ page }) => {
+  const state = await setup(page)
+  await page.route('**/api/v1/external-agents', route => route.fulfill({
+    json: { data: { role: 'operator', calls_enabled: false, self_service_enabled: false, items: [] } },
+  }))
+  await page.goto('/external-agents?configure=1')
+  await expect(page.getByText('外部接入未开启', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '配置 Dify', exact: true })).toBeDisabled()
+  await expect(page.getByRole('button', { name: '配置 通用 HTTP', exact: true })).toBeDisabled()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  expect(state.writes).toEqual([])
+  expect(state.errors).toEqual([])
+})
+
 for (const width of [1440, 390, 320]) test(`registration remains explicit and readable ${width}`, async ({ page }) => {
   mkdirSync(output, { recursive: true })
   await page.setViewportSize({ width, height: 950 })
@@ -45,7 +133,7 @@ for (const width of [1440, 390, 320]) test(`registration remains explicit and re
   if (width === 320) await page.emulateMedia({ reducedMotion: 'reduce' })
   const state = await setup(page)
   await page.goto('/external-agents')
-  await expect(page.getByRole('heading', { name: '外部 Agent 接入', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Agent 管理', exact: true, level: 1 })).toBeVisible()
   const [services, cases] = await Promise.all([
     page.getByRole('heading', { name: '外部服务', exact: true }).boundingBox(),
     page.getByRole('heading', { name: '对话用例', exact: true }).boundingBox(),
@@ -69,6 +157,7 @@ for (const width of [1440, 390, 320]) test(`registration remains explicit and re
 test('reviewer reads inputs and explicitly approves original hash', async ({ page }) => {
   const state = await setup(page, 'reviewer')
   await page.goto('/external-agents')
+  await expect(page.getByRole('navigation', { name: 'Agent 管理页面' }).getByRole('link', { name: '自建 Agent' })).toHaveCount(0)
   await page.locator('.external-cases nav button').first().click()
   const approve = page.getByRole('button', { name: '批准此修订', exact: true })
   await expect(approve).toBeDisabled()
@@ -123,8 +212,9 @@ test('lost draft receipt is found by original content without a second write', a
   expect(state.errors).toEqual([])
 })
 
-test('wizard offers external target and clears unsupported fault selection', async ({ page }) => {
+test('wizard offers an external target and the fox links an observed worker blocker to the environment', async ({ page }) => {
   const state = await setup(page)
+  let previews = 0
   const version = { id: 999, version_no: 1, target_id: 99, target: example.name, adapter_type: 'external_http:example', compatible: true, availability: 'current_source', model: 'external', config_hash: hash, prompt_hash: hash, graph_revision: 'external-dialogue-v1', adapter_revision: 'agentchaos-http-1' }
   await page.route('**/api/v1/workbench/**', route => {
     const path = new URL(route.request().url()).pathname
@@ -132,6 +222,14 @@ test('wizard offers external target and clears unsupported fault selection', asy
     if (path.endsWith('/runs')) return reply({ items: [], has_more: false, next_cursor: null })
     if (path.endsWith('/overview')) return reply({ identity: { username: 'mechanical-ui', role: 'operator' }, counts: { runs: 0, run_statuses: {}, development_cases: 1, targets: 1 }, executor: { paid_calls_enabled: false, worker_liveness: 'not_probed', concurrency: 1, observed_gateway_modes: [] }, versions: { items: [version], has_more: false, next_cursor: null, current_config_hash: hash } })
     if (path.endsWith('/cases')) return reply({ items: [{ id: 901, case_key: 'EXT-UI-CONTROL', revision: 1, category: 'normal', split: 'dev', review_status: 'approved', family_key: 'mechanical', content_hash: hash, turns: 1, adapter_type: 'external_http:example', knowledge_profile: 'not_applicable', default_knowledge_compatible: true }], has_more: false, next_cursor: null })
+    if (path.endsWith('/run-plans') && route.request().method() === 'POST') {
+      previews++
+      const { configuration } = route.request().postDataJSON()
+      const expiry = new Date(Date.now() + 60_000).toISOString()
+      return reply({ plan_id: null, request_id: configuration.request_id, expires_at: expiry, queue_deadline: expiry, ready: false,
+        blockers: ['worker'], checks: [{ id: 'worker', label: 'Worker', message: '暂未收到匹配的回执。', next_step: '核对运行环境。' }],
+        configuration, effective_limits: configuration.limits, workflow: { dispatch: 'ready', differences: [] }, mode_label: '界面替身', boundary: '明确离线预检回执' })
+    }
     return route.fulfill({ status: 503, json: { error: { message: 'Explicit UI control' } } })
   })
   await page.route('**/api/v1/fault-profiles?*', route => route.fulfill({ json: { data: { items: [], has_more: false, next_cursor: null } } }))
@@ -143,7 +241,38 @@ test('wizard offers external target and clears unsupported fault selection', asy
   await dialog.getByRole('button', { name: '下一步：运行条件', exact: true }).click()
   await expect(dialog.getByText('远端声明预算（人民币）', { exact: true })).toBeVisible()
   await expect(dialog.getByText('每执行消息发送上限', { exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: '检查环境与配置', exact: true }).click()
+  await expect(dialog.getByText('先核对 Worker 状态', { exact: true })).toBeVisible()
+  await expect(dialog.getByRole('link', { name: '查看工程环境与启动指引', exact: true })).toHaveAttribute('href', '/environment#worker-operations')
+  expect(previews).toBe(1)
   expect(state.writes).toEqual([]); expect(state.errors).toEqual([])
+})
+
+test('the fox reacts to an observed run completion and links to its recorded verdicts', async ({ page }) => {
+  const { writes, errors } = await setup(page)
+  const run = '00000000-0000-4000-8000-000000000044', cursor = `v1:${run}:0:0`
+  let status = 'running', finish!: () => void
+  const completed = new Promise<void>(resolve => { finish = resolve })
+  await page.route(`**/api/v1/runs/${run}/**`, async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/stream')) {
+      await completed
+      return route.fulfill({ contentType: 'text/event-stream', body: 'event: stream.end\ndata: {}\n\n' })
+    }
+    const data = path.endsWith('/snapshot') ? { run_id: run, status, cursor, tail_cursor: cursor, event_count: 0,
+      pending_model_observations: 0, manifest: { adapter_type: 'external_http:example' }, budget: {}, summary: {}, executions: [] }
+      : { items: [], next_cursor: cursor, has_more: false }
+    return route.fulfill({ json: { data } })
+  })
+  await page.goto(`/runs/${run}`)
+  await expect(page.getByRole('button', { name: '打开测试助手', exact: true }).locator('[data-pose=ready]')).toBeVisible()
+  status = 'completed'; finish()
+  const hint = page.getByRole('region', { name: '小狐狸提示' })
+  await expect(hint).toContainText('这次运行已结束')
+  await hint.getByRole('button', { name: '查看判定', exact: true }).click()
+  await expect(page).toHaveURL(url => url.searchParams.get('view') === 'assertions')
+  await expect(hint).toBeHidden()
+  expect(writes).toEqual([]); expect(errors).toEqual([])
 })
 
 test('connection dialog contains mouse and keyboard focus within the field borders', async ({ page }) => {
@@ -201,7 +330,7 @@ test('external overview orders messages and labels a reconciled receipt without 
         pending_model_observations: 0, budget: {}, summary: {}, manifest: { adapter_type: 'external_http:example' },
         executions: [{
           execution_id: first, repeat_no: 1, case_key: 'EXT-UI-CONTROL', status: 'error',
-          output: { assistant_text: '第一轮回复' },
+          output: {},
           timing: { external_intents: {
             b: intent('b', 1, '第二轮输入', reconciled ? '补录的第二轮回复' : undefined, reconciled),
             a: intent('a', 0, '第一轮输入', '第一轮回复'),
@@ -223,6 +352,12 @@ test('external overview orders messages and labels a reconciled receipt without 
   })
   await page.goto(`/runs/${run}`)
   const turns = page.getByRole('list', { name: '多轮对话' }).getByRole('listitem')
+  const dialogue = page.locator('summary').filter({ hasText: '查看多轮对话' })
+  const overview = page.getByRole('region', { name: '执行结果', exact: true })
+  await expect(overview.getByText('1 / 2 轮', { exact: true })).toBeVisible()
+  await expect(overview.getByText('1 轮待查明')).toBeVisible()
+  await expect(turns).toHaveCount(0)
+  await dialogue.press('Enter')
   await expect(turns).toHaveCount(2)
   await expect(turns.nth(0)).toContainText('第一轮输入')
   await expect(turns.nth(0)).toContainText('第一轮回复')
@@ -254,6 +389,10 @@ test('external overview orders messages and labels a reconciled receipt without 
   await expect(audit.nth(2).locator('summary')).toContainText('补录回执')
   await page.getByRole('tab', { name: '结果概览' }).click()
   await expect(audit).toHaveCount(0)
+  await expect(overview.getByText('2 / 2 轮', { exact: true })).toBeVisible()
+  await expect(overview.getByText('1 轮为补录回执')).toBeVisible()
+  await expect(overview.getByRole('heading', { name: '最近一轮回答（补录）' })).toBeVisible()
+  await dialogue.click()
   await expect(turns.nth(1)).toContainText('补录回执')
   await expect(turns.nth(1)).toContainText('补录的第二轮回复')
   await expect(selection.locator('option:checked')).toHaveText(/重复 1 · 执行错误/)
@@ -263,4 +402,189 @@ test('external overview orders messages and labels a reconciled receipt without 
   await expect(page.getByText('已查到 1 条原回执。', { exact: true })).toHaveCount(0)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   expect(lookedUp).toBe(1); expect(errors).toEqual([])
+})
+
+test('recognizes Dify share URLs before DNS and switches only on user action', async ({ page }) => {
+  const { writes, errors } = await setup(page, 'user')
+  const challenges: unknown[] = []
+  await page.setViewportSize({ width: 320, height: 844 })
+  await page.route('**/api/v1/external-agents', route => route.fulfill({
+    json: { data: { role: 'user', calls_enabled: true, self_service_enabled: true, items: [] } },
+  }))
+  await page.route('**/api/v1/external-agents/self-service/challenge', route => {
+    const body = route.request().postDataJSON()
+    challenges.push(body)
+    const data = body.endpoint === 'https://api.dify.ai/v1'
+      ? { managed: true }
+      : { name: '_agentchaos.dify.example.org', value: 'synthetic-dns-challenge' }
+    return route.fulfill({ json: { data } })
+  })
+  await page.goto('/external-agents?configure=1')
+  const dialog = page.getByRole('dialog', { name: '接入 Agent', exact: true })
+  const address = dialog.getByLabel('Agent 服务地址', { exact: true })
+  const suggest = dialog.getByRole('button', { name: '切换到 Dify', exact: true })
+  await address.fill('https://udify.app.example.org/agent/sample')
+  await expect(suggest).toHaveCount(0)
+  await address.fill('https://api.dify.ai/v1/chat-messages')
+  await expect(suggest).toBeVisible()
+  await expect(dialog.getByRole('radio', { name: '通用 HTTP（JSON）', exact: true })).toBeChecked()
+  await address.fill('https://udify.app/agent/sample，')
+  await expect(dialog.getByText('这是 Dify 分享页。请使用 Dify API 地址接入。')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '获取域名验证记录', exact: true })).toBeDisabled()
+  await address.press('Enter')
+  expect(challenges).toEqual([])
+  mkdirSync(output, { recursive: true })
+  await dialog.screenshot({ path: resolve(output, 'dify-share-suggestion.png') })
+  await suggest.click()
+  await expect(dialog.getByRole('radio', { name: 'Dify', exact: true })).toBeChecked()
+  await expect(address).toHaveValue('https://api.dify.ai/v1')
+  await expect(address).toBeFocused()
+  expect(challenges).toEqual([])
+  await address.fill('https://api.dify.ai/v1/./chat-messages?')
+  await dialog.getByRole('button', { name: '继续配置', exact: true }).click()
+  await expect(address).toHaveValue('https://api.dify.ai/v1')
+  await expect(dialog.getByLabel('Dify API 密钥', { exact: true })).toBeVisible()
+  await expect(dialog.getByRole('region', { name: '域名验证' })).toHaveCount(0)
+  expect(challenges).toEqual([{ endpoint: 'https://api.dify.ai/v1', protocol: 'dify' }])
+  await address.fill('https://dify.example.org/v1')
+  await dialog.getByRole('button', { name: '获取域名验证记录', exact: true }).click()
+  const secret = dialog.getByLabel('Dify API 密钥', { exact: true })
+  await secret.fill('synthetic-private-host-token')
+  await address.fill('https://udify.app/chat/sample')
+  await dialog.getByRole('button', { name: '使用 Dify API 地址', exact: true }).click()
+  await dialog.getByRole('button', { name: '继续配置', exact: true }).click()
+  await expect(secret).toHaveValue('')
+  await expect(dialog.getByRole('button', { name: '验证并接入', exact: true })).toBeDisabled()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  expect(writes).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test('diagnosis shows the HTTP response under its original request', async ({ page }) => {
+  const { writes, errors } = await setup(page)
+  const lookups: string[] = []
+  await page.setViewportSize({ width: 390, height: 844 })
+  const run = '00000000-0000-4000-8000-000000000034'
+  const execution = '00000000-0000-4000-8000-000000000035'
+  const original = '00000000-0000-4000-8000-000000000036'
+  const prior = '00000000-0000-4000-8000-000000000037'
+  const cursor = 'v1:' + run + ':0:0'
+  await page.route('**/api/v1/runs/**', route => {
+    const path = new URL(route.request().url()).pathname
+    const reply = (data: unknown) => route.fulfill({ json: { data } })
+    if (path.endsWith('/external-receipt')) {
+      expect(route.request().method()).toBe('POST')
+      expect(route.request().postDataJSON()).toEqual({})
+      lookups.push(path)
+      return reply({ items: [{ request_id: original, status: 'fact_observed' }], inputs_resent: 0 })
+    }
+    if (path.endsWith('/snapshot')) return reply({
+      run_id: run, status: 'completed', cursor, tail_cursor: cursor, event_count: 0,
+      pending_model_observations: 0, budget: {}, summary: {},
+      manifest: { adapter_type: 'external_http:example', external_fault: null },
+      executions: [{
+        execution_id: execution, case_key: 'EXT-HTTP-400', status: 'inconclusive',
+        output: { external_evidence: { transport: { status: 'unknown', reason: '等待 HTTP 回执。' } } },
+        timing: { external_intents: {
+          [prior]: { state: 'received', request: { operation: 'execute', request_id: prior,
+            data: { text: '第一轮', expected_revision: 0 } }, response: { state: 'completed', assistant_text: '已回复' },
+            transport_error: { status: 'unknown', request_id: original, http_status: 503, reason: '诊断不属于这一轮' } },
+          [original]: { state: 'unknown', request: { operation: 'execute', request_id: original,
+            data: { text: '第二轮', expected_revision: 1 } },
+            transport_error: { status: 'unknown', request_id: original, http_status: 400,
+              content_type: 'application/json', reason: '外部服务拒绝了请求。请核对必填字段和服务支持的响应模式。' } },
+        } },
+      }],
+    })
+    if (path.endsWith('/events')) return reply({ items: [], next_cursor: cursor, has_more: false })
+    if (path.endsWith('/stream')) return route.fulfill({ contentType: 'text/event-stream', body: 'event: stream.end\ndata: {}\n\n' })
+    writes.push(path)
+    return route.fulfill({ status: 503, json: { error: { message: 'Test route not covered' } } })
+  })
+  await page.goto('/runs/' + run)
+  const turns = page.getByRole('list', { name: '多轮对话' }).getByRole('listitem')
+  const overview = page.getByRole('region', { name: '执行结果', exact: true })
+  await expect(overview.getByText('1 轮有明确异常')).toBeVisible()
+  await expect(overview.getByText('HTTP 400', { exact: true })).toBeHidden()
+  await page.locator('summary').filter({ hasText: '查看多轮对话' }).click()
+  await expect(turns.first()).not.toContainText('HTTP')
+  await expect(turns.last()).toContainText('HTTP 响应失败')
+  await expect(turns.last()).toContainText('HTTP 400')
+  await expect(turns.last()).toContainText('回执待查明')
+  await page.getByRole('button', { name: '前往链路诊断' }).click()
+  await expect(page.getByRole('tabpanel', { name: '链路诊断' })).toBeFocused()
+  const rows = page.getByRole('list', { name: '外部请求阶段' }).getByRole('listitem')
+  await expect(rows).toHaveCount(2)
+  await expect(rows.first().locator('summary')).not.toContainText('HTTP 400')
+  await expect(rows.last().locator('summary')).toContainText('HTTP 400')
+  await rows.last().locator('summary').press('Enter')
+  await expect(rows.last().getByText(original, { exact: true })).toBeVisible()
+  await expect(rows.last().getByText('application/json', { exact: true })).toBeVisible()
+  await expect(rows.last().getByText('外部服务拒绝了请求。请核对必填字段和服务支持的响应模式。', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '查证原请求', exact: true }).click()
+  await expect(page.getByText('已查到 1 条原请求的业务状态。', { exact: true })).toBeVisible()
+  await expect(rows.last().locator('summary')).toContainText('回执待查明')
+  await expect(page.getByLabel('选择外部执行', { exact: true })).toContainText('证据不足')
+  expect(lookups).toEqual([`/api/v1/runs/${run}/executions/${execution}/external-receipt`])
+  mkdirSync(output, { recursive: true })
+  await rows.last().screenshot({ path: resolve(output, 'external-http-400.png') })
+  expect(writes).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test('legacy unknown, partial timeout and a reported remote failure stay distinct', async ({ page }) => {
+  const { writes, errors } = await setup(page)
+  const run = '00000000-0000-4000-8000-000000000051'
+  const cursor = `v1:${run}:0:0`
+  const executions = ['legacy', 'timeout', 'remote-failed'].map((key, index) => {
+    const execution = `00000000-0000-4000-8000-00000000006${index}`
+    const id = `00000000-0000-4000-8000-00000000007${index}`
+    const remote = key === 'remote-failed'
+    return { execution_id: execution, case_key: key, status: remote ? 'failed' : 'inconclusive',
+      timing: { external_intents: { [id]: {
+        state: remote ? 'received' : 'unknown',
+        request: { operation: 'execute', request_id: id, data: { text: '原测试消息', expected_revision: 0 } },
+        response: remote ? { state: 'failed' } : null,
+        transport_error: key === 'timeout' ? { status: 'unknown', request_id: id, error_kind: 'timeout', http_status: 200,
+          reason: '等待外部服务响应超时。请按原请求查证。' } : undefined,
+      } } } }
+  })
+  await page.route(`**/api/v1/runs/${run}/**`, route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/stream')) return route.fulfill({ contentType: 'text/event-stream', body: 'event: stream.end\ndata: {}\n\n' })
+    const data = path.endsWith('/snapshot') ? { run_id: run, status: 'completed', cursor, tail_cursor: cursor,
+      event_count: 0, pending_model_observations: 0, budget: {}, summary: {}, manifest: { adapter_type: 'external_http:example', external_fault: null }, executions }
+      : { items: [], next_cursor: cursor, has_more: false }
+    return route.fulfill({ json: { data } })
+  })
+  await page.goto(`/runs/${run}`)
+  const turn = page.getByRole('list', { name: '多轮对话' }).getByRole('listitem')
+  const dialogue = page.locator('summary').filter({ hasText: '查看多轮对话' })
+  await dialogue.click()
+  await expect(turn).toContainText('回执待查明')
+  await expect(turn).not.toContainText('HTTP')
+  const hint = page.getByRole('region', { name: '小狐狸提示' })
+  await expect(hint).toContainText('这条执行的外部回执还有待核对')
+  await hint.getByRole('button', { name: '查看原请求', exact: true }).click()
+  await expect(page).toHaveURL(url => url.searchParams.get('view') === 'diagnosis' && url.searchParams.get('execution') === executions[0]!.execution_id)
+  await page.getByRole('tab', { name: '结果概览', exact: true }).click()
+  await expect(hint).toBeHidden()
+  const picker = page.getByLabel('选择外部执行', { exact: true })
+  await picker.selectOption(executions[1]!.execution_id)
+  await dialogue.click()
+  await expect(turn).toContainText('等待响应超时')
+  await expect(turn).toContainText('HTTP 200')
+  await expect(turn).toContainText('回执待查明')
+  await picker.selectOption(executions[2]!.execution_id)
+  await dialogue.click()
+  await expect(turn).toContainText('远端失败')
+  await expect(hint).toBeHidden()
+  await expect(turn).not.toContainText('回执待查明')
+  await expect(page.getByRole('button', { name: '前往链路诊断' })).toHaveCount(0)
+  await expect(page).toHaveURL(url => url.searchParams.get('execution') === executions[2]!.execution_id)
+  await page.reload()
+  await dialogue.click()
+  await expect(turn).toContainText('远端失败')
+  expect(writes).toEqual([])
+  expect(errors).toEqual([])
 })

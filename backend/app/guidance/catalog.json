@@ -1,5 +1,5 @@
 {
-  "version": "platform-guide-20261104-v1",
+  "version": "platform-guide-20261127-v2",
   "boundary": "确定性基础指引；无模型调用，不执行业务操作，不分析未封存样本或保留集。",
   "pages": {
     "workspace": {
@@ -32,6 +32,23 @@
       "actions": [
         "page.library",
         "page.environment"
+      ],
+      "roles": [
+        "operator"
+      ]
+    },
+    "external-agents": {
+      "title": "外部 Agent 接入",
+      "purpose": "登记自己的 Dify 或通用 HTTP Agent，或选择共享服务，再准备对应的开发对话用例。",
+      "prerequisites": [
+        "Dify 使用应用 API 地址与应用密钥。通用 HTTP 需要可供测试的平台可访问 HTTPS JSON 接口。"
+      ],
+      "inputs": "先选接入方式。Dify 可识别必填字段，识别不了时按应用配置手动填写 inputs。通用 HTTP 核对消息字段、回复路径和多轮会话方式，按页面提示完成域名验证。密钥只填接入表单。",
+      "outputs": "登记后的服务和开发对话用例会显示在此页。可以到测试工作台选择已登记版本和用例，执行情况以该次运行的实际回执和证据为准。",
+      "empty": "尚无服务时，从上方选择 Dify 或通用 HTTP，也可以选择管理员登记的共享服务。",
+      "actions": [
+        "page.targets",
+        "page.workbench"
       ],
       "roles": [
         "operator"

@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     external_agent_web_policy_path: str = ""
     external_agent_calls_enabled: bool = False
     external_agent_self_service_key: SecretStr = SecretStr("")
+    hosted_model_encryption_key: SecretStr = SecretStr("")
     cloud_deployment_id: str = Field(default="", pattern=r"^$|^[0-9a-f]{32}$")
     cloud_approval_sha256: str = Field(default="", pattern=r"^$|^[0-9a-f]{64}$")
     cloud_open_model_budget: bool = False
@@ -55,6 +56,9 @@ class Settings(BaseSettings):
     copilot_thinking: Literal["disabled"] = "disabled"
     copilot_max_output_tokens: int = Field(default=1536, ge=1, le=1536)
     copilot_allow_paid_model_calls: bool = False
+    copilot_official_references_enabled: bool = False
+    copilot_web_search_provider: Literal["auto", "bing_rss"] = "auto"
+    copilot_web_search_api_key: SecretStr = SecretStr("")
     copilot_local_unlimited_calls: bool = False
     copilot_budget_authorization_id: str = ""
     copilot_budget_usd: float = Field(default=0, ge=0, le=1, allow_inf_nan=False)

@@ -4,14 +4,24 @@ import { useRouter } from 'vue-router'
 import { ElDialog, ElInput } from 'element-plus'
 import { Search, Right } from '@element-plus/icons-vue'
 import { session } from '../api/session'
-import { groupsFor } from '../navigation'
+import { accessible, agentManagement, agentPages, groupsFor } from '../navigation'
 
 const router = useRouter()
 const open = ref(false), query = ref('')
 const search = ref<InstanceType<typeof ElInput>>()
 const panel = ref<HTMLElement>()
-const items = computed(() => groupsFor(session.identity.value?.role).flatMap(group => group.items.map(item => ({ ...item, group: group.label }))))
-const matches = computed(() => items.value.filter(item => `${item.label} ${item.hint} ${item.path}`.toLowerCase().includes(query.value.trim().toLowerCase())))
+const items = computed(() => {
+  const role = session.identity.value?.role
+  return groupsFor(role).flatMap(group => group.items.flatMap(item => {
+    if (item.path === agentManagement.path) {
+      return Object.values(agentPages)
+        .filter(page => accessible(page.path, role))
+        .map(page => ({ ...page, group: agentManagement.label }))
+    }
+    return [{ ...item, group: group.label }]
+  }))
+})
+const matches = computed(() => items.value.filter(item => `${item.label} ${item.hint} ${item.path} ${item.group}`.toLowerCase().includes(query.value.trim().toLowerCase())))
 function show() { query.value = ''; open.value = true }
 function keydown(event: KeyboardEvent) {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k' && !event.altKey) {

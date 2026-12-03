@@ -5,11 +5,40 @@ import { useRoute } from 'vue-router'
 import { ElInput, ElButton } from 'element-plus'
 import { workspace } from '../api/workspace'
 import SemanticPanel from '../components/SemanticPanel.vue'
+import { ArrowLeft, Search } from '@element-plus/icons-vue'
+import { moduleIcons } from '../icons'
 const route = useRoute(), executionId = ref(String(route.params.executionId ?? ''))
 const enteredExecution = ref(executionId.value)
 useGuideSelection(() => executionId.value ? { kind: 'execution', id: executionId.value } : undefined)
 const authorization = computed(() => workspace.authorization.value)
 function loadExecution() { executionId.value = enteredExecution.value.trim() }
 </script>
-<template><div><div class="page-heading"><div><h1>独立语义复核</h1></div></div><form class="semantic-login" @submit.prevent="loadExecution"><label>执行ID<ElInput v-model="enteredExecution" aria-label="执行ID" /></label><ElButton type="primary" native-type="submit">载入执行</ElButton></form><SemanticPanel v-if="authorization && executionId" :execution-id="executionId" :authorization="authorization" /></div></template>
-<style scoped>.semantic-login { display:flex;gap:12px;flex-wrap:wrap;align-items:end;padding:22px;background:white;border:1px solid var(--ac-border);border-radius:8px;margin:24px 0; }.semantic-login label { display:grid;gap:8px;font-size:13px;flex:1;min-width:150px; }</style>
+<template>
+  <section class="semantic-page quality-page quality-panel">
+    <header class="quality-heading">
+      <div class="quality-title"><span class="quality-glyph"><component :is="moduleIcons.semantic" aria-hidden="true" /></span><h1>独立语义复核</h1></div>
+      <RouterLink class="ac-action" to="/judging"><ArrowLeft aria-hidden="true" />返回辅助评价与校准</RouterLink>
+    </header>
+    <form class="semantic-login quality-toolbar" @submit.prevent="loadExecution">
+      <label>执行 ID
+        <ElInput v-model="enteredExecution" aria-label="执行ID" placeholder="粘贴要复核的执行 ID" autocomplete="off" :spellcheck="false" />
+      </label>
+      <ElButton type="primary" :icon="Search" native-type="submit" :disabled="!enteredExecution.trim()">载入执行</ElButton>
+    </form>
+    <template v-if="authorization && executionId">
+      <p class="semantic-current">当前执行 <code>{{ executionId }}</code></p>
+      <SemanticPanel :execution-id="executionId" :authorization="authorization" standalone />
+    </template>
+    <div v-else-if="authorization" class="quality-empty">
+      <h2>选择要复核的执行</h2>
+      <p>从运行证据页复制执行 ID，即可查看已有评价和人工复核。</p>
+      <RouterLink class="ac-action" to="/workbench">打开测试工作台</RouterLink>
+    </div>
+  </section>
+</template>
+<style scoped>
+.semantic-login label { display: grid; gap: 5px; color: var(--ac-muted); font-size: 12px; flex: 1 1 285px; max-width: 570px; }
+.semantic-current { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 12px 0 9px; color: var(--ac-muted); font-size: 12px; }
+.semantic-current code { color: var(--ac-ink); font-family: var(--ac-mono); overflow-wrap: anywhere; }
+@media (max-width: 760px) { .semantic-login label { flex-basis: 100%; } }
+</style>

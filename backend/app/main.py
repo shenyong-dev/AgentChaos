@@ -20,6 +20,7 @@ from app.api.evidence import router as evidence_router
 from app.api.external_agents import router as external_agents_router
 from app.api.faults import router as faults_router
 from app.api.guidance import router as guidance_router
+from app.api.hosted_agents import router as hosted_agents_router
 from app.api.interactive import router as interactive_router
 from app.api.judging import router as judging_router
 from app.api.metamorphic import router as metamorphic_router
@@ -48,6 +49,7 @@ def create_app() -> FastAPI:
     app.include_router(datasets_router)
     app.include_router(workbench_router)
     app.include_router(external_agents_router)
+    app.include_router(hosted_agents_router)
     app.include_router(reports_router)
     app.include_router(reductions_router)
     app.include_router(interactive_router)

@@ -13,7 +13,7 @@ from app.agents.versions import canonical_hash
 from app.executors.control import locked_pair
 from app.external.adapter import ExternalAdapter
 from app.external.schema import HttpEntry, Lookup, Result, Send
-from app.external.transport import Client
+from app.external.transport import Client, saved_diagnostic
 
 
 def request(entry, binding, operation, identifier, data):
@@ -127,7 +127,7 @@ class Calls:
             run.summary_json = summary
             return {**deepcopy(intent), "_fresh": True}
 
-    def record(self, original, response=None, *, transport_received=False):
+    def record(self, original, response=None, *, transport_received=False, transport_error=None):
         # A late receipt cannot revive an execution after cancellation or lease loss.
         with Session(self.control.engine) as session, session.begin():
             run, execution = locked_pair(session, self.control.execution_id)
@@ -143,6 +143,11 @@ class Calls:
                 return
             if response is None:
                 intent["state"] = "unknown"
+                if transport_error is not None:
+                    diagnostic = saved_diagnostic(transport_error, original["request_id"])
+                    if diagnostic is None:
+                        raise ValueError("External diagnostic must match the original request")
+                    intent.setdefault("transport_error", diagnostic)
             else:
                 intent.update(
                     state="received",

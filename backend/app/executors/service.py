@@ -20,6 +20,10 @@ from app.executors.control import TERMINAL, advisory, database_now, locked_pair
 from app.external.cases import personal_case
 from app.external.registry import is_external, supported
 from app.faults.service import frozen_profile
+from app.hosted import FIXTURE as HOSTED_FIXTURE
+from app.hosted import is_hosted
+from app.hosted import personal_case as hosted_case
+from app.hosted.schemas import MAX_TOKENS, MAX_TURNS
 from app.metamorphic.catalog import frozen_relations
 from app.models import Booking, Room, Target, TargetVersion, TestCase, TestExecution, TestRun, User
 from app.schemas.contracts import TestCaseDraft
@@ -66,6 +70,13 @@ def frozen_case(row):
         from app.external.cases import freeze
 
         return freeze(row, content)
+    if content["fixture"].get("fixture") == HOSTED_FIXTURE:
+        from app.hosted.cases import freeze
+
+        try:
+            return freeze(row, content)
+        except (ValueError, KeyError, TypeError):
+            raise AgentError("hosted_case_invalid", "自建 Agent 用例不符合契约。", 409) from None
     if content["fixture"].get("fixture") == "refund-reference-v1":
         from app.adapters.refund_cases import freeze
 
@@ -125,6 +136,8 @@ def booking_snapshot(session, scope):
 
 
 def business_snapshot(session, run, scope, settings):
+    if is_hosted(run.manifest_json.get("adapter_type")):
+        return {"status": "not_applicable", "reason": "hosted_text_dialogue"}
     if is_external(run.manifest_json.get("adapter_type")):
         return {
             "status": "not_applicable",
@@ -163,6 +176,29 @@ def refresh_run(session, run):
             None,
             {"kind": "run.completed", "status": run.status, "counts": summary["counts"]},
         )
+
+
+def stop_reason(run, status, output, error):
+    if is_hosted(run.manifest_json.get("adapter_type")) and output.get("status") == "unknown":
+        return "hosted_receipt_unknown"
+    if not (run.manifest_json.get("workflow") or {}).get("trial"):
+        return None
+    transport = (output.get("external_evidence") or {}).get("transport", {})
+    business = output.get("business_result")
+    if (
+        transport.get("status") == "unknown" or output.get("unknown_submission")
+        or isinstance(business, dict) and business.get("commit_state") == "unknown"
+        or error.get("code") in {"external_result_unknown", "external_pending_unknown"}
+    ):
+        return "trial_receipt_unknown"
+    if status == "waiting_input":
+        return "trial_requires_confirmation"
+    if error.get("category") == "limit" or error.get("code") in {
+        "model_budget_exhausted", "external_budget_exhausted",
+        "hosted_token_limit", "hosted_turn_limit",
+    }:
+        return "trial_limit_reached"
+    return None
 
 
 class RunService:
@@ -204,6 +240,18 @@ class RunService:
         try:
             identifiers = tuple(d["id"] for d in manifest["target"]["retrieval"]["documents"])
             adapter_type = manifest.get("adapter_type", "langgraph_booking")
+            if is_hosted(adapter_type):
+                from app.hosted.cases import evaluator_manifest as hosted_evaluator
+                from app.hosted.service import owned_version, validate_version
+
+                with Session(self.engine) as session:
+                    current, _ = validate_version(*owned_version(
+                        session, owner, manifest["target_version_id"]
+                    ))
+                return (
+                    current == manifest["target"]
+                    and manifest["evaluation"] == hosted_evaluator()
+                )
             cache_key = (adapter_type, identifiers, owner if is_external(adapter_type) else None)
             if cache_key not in cache:
                 cache[cache_key] = RunService(
@@ -235,21 +283,35 @@ class RunService:
         accessible = actor and target and session.scalar(
             select(Target.id).where(Target.id == target.id, accessible_target_filter(actor))
         )
+        hosted = bool(target and is_hosted(target.adapter_type))
         if (
             not accessible
-            or not supported(self.settings, target.adapter_type, owner=user_id)
+            or not (hosted or supported(self.settings, target.adapter_type, owner=user_id))
             or target.archived_at is not None
         ):
             raise AgentError(
                 "target_version_not_found", "当前身份下找不到可用的测试对象版本。", 404
             )
         shared = target.owner_id != user_id
-        current = RunService(
-            self.engine,
-            self.settings,
-            document_ids=self.document_ids,
-            adapter_type=target.adapter_type,
-        ).current_manifest(owner=user_id)
+        if hosted:
+            from app.core.model_access import require_model_call
+            from app.hosted.cases import evaluator_manifest as hosted_evaluator
+            from app.hosted.service import checked_connection, validate_version
+
+            require_model_call(session, user_id)
+            current, _ = validate_version(version, target)
+            credential, _ = checked_connection(
+                session, self.settings, user_id, current["model_requested"],
+                provider_id=current.get("provider", "deepseek"),
+            )
+            credential_generation = credential.generation
+        else:
+            current = RunService(
+                self.engine,
+                self.settings,
+                document_ids=self.document_ids,
+                adapter_type=target.adapter_type,
+            ).current_manifest(owner=user_id)
         if version.config_hash != current["config_hash"]:
             raise AgentError(
                 "target_version_unavailable", "当前Worker代码不能执行该历史版本。", 409
@@ -266,6 +328,7 @@ class RunService:
         if len(rows) != len(values.case_revision_ids) or any(
             r.review_status != "approved"
             and not personal_case(r, user_id)
+            and not hosted_case(r, user_id)
             and not (
                 r.source == "reduction_trial:T17M"
                 and r.id in private_case_ids
@@ -276,6 +339,7 @@ class RunService:
             raise AgentError("case_not_approved", "请选择可运行的开发用例。", 409)
         if member and any(
             not personal_case(row, user_id)
+            and not hosted_case(row, user_id)
             and (row.dataset_split != "dev"
             or row.review_status != "approved"
             or row.source.startswith(("external_import:", "reduction_trial:")))
@@ -288,12 +352,15 @@ class RunService:
             for row in rows
         ):
             raise AgentError("case_not_found", "当前账号下找不到所选外部用例。", 404)
+        if any(row.fixture_json.get("fixture") == HOSTED_FIXTURE and not hosted_case(row, user_id)
+               for row in rows):
+            raise AgentError("case_not_found", "当前账号下找不到所选个人用例。", 404)
         cases = [frozen_case(row) for row in rows]
         if any(
             c["dsl"].get("adapter_type", "langgraph_booking") != target.adapter_type for c in cases
         ):
             raise AgentError("case_adapter_mismatch", "用例领域与对象适配器不一致。", 409)
-        if is_external(target.adapter_type) and values.fault_profile_id:
+        if (is_external(target.adapter_type) or hosted) and values.fault_profile_id:
             raise AgentError("fault_adapter_mismatch", "外部对话接口未提供内部故障注入能力。", 409)
         capabilities = current.get("capabilities", {})
         if values.external_fault and not (
@@ -330,12 +397,28 @@ class RunService:
             }:
                 raise AgentError("fault_adapter_mismatch", "故障工具不属于预约对象。", 409)
         s = self.settings
-        if not s.executor_agent_budget_unlimited and values.budgets.agent_microusd > int(
-            s.executor_agent_budget_usd * 1_000_000
+        if (
+            not hosted
+            and not s.executor_agent_budget_unlimited
+            and values.budgets.agent_microusd > int(s.executor_agent_budget_usd * 1_000_000)
         ):
             raise AgentError("run_budget_not_authorized", "运行预算超出本地已批准上限。", 403)
         limits = values.limits.model_dump()
         limits["concurrency"] = min(limits["concurrency"], s.run_concurrency)
+        if hosted:
+            sizes = [len(c["dsl"]["turns"]) for c in cases]
+            if (
+                values.budgets.agent_microusd or limits["concurrency"] != 1
+                or sum(sizes) * values.repetitions > 48
+                or max(sizes) > min(limits["max_model_calls"], limits["max_steps"], MAX_TURNS)
+            ):
+                raise AgentError(
+                    "hosted_run_limits",
+                    "自建 Agent 使用个人账户，单路执行且每次最多 48 次模型调用。",
+                    409,
+                )
+            limits["max_model_calls"] = min(limits["max_model_calls"], MAX_TURNS)
+            limits["max_tokens"] = min(limits["max_tokens"], MAX_TOKENS)
         manifest = {
             "schema": "run-v1",
             "executor": "T05-v1",
@@ -351,9 +434,12 @@ class RunService:
             "fault_profile": frozen_profile(session, values.fault_profile_id)
             if values.fault_profile_id
             else None,
-            "roles": role_configs(s),
+            "roles": {"agent": {"provider": "deepseek", "model": current["model_requested"],
+                                "automatic_retries": 0, "billing": "owner"}}
+            if hosted else role_configs(s),
             "pricing": {**PRICING, "verified_on": "2026-10-26"},
-            "evaluation": current.get("evaluator") or evaluator_manifest(),
+            "evaluation": hosted_evaluator() if hosted else current.get("evaluator")
+            or evaluator_manifest(),
         }
         if target.adapter_type != "langgraph_booking":
             manifest["adapter_type"] = target.adapter_type
@@ -365,6 +451,9 @@ class RunService:
                 "basis": "conservative_declared_upper",
                 "provider_usage_verified": False,
             }
+        if hosted:
+            manifest["credential_generation"] = credential_generation
+            manifest["pricing"] = {"mode": "personal_provider_account", "currency": None}
         relations = frozen_relations(cases)
         if relations:
             manifest["metamorphic"] = relations
@@ -374,13 +463,16 @@ class RunService:
         budget = {
             "currency": "USD",
             "unit": "microUSD",
-            "authorization_id": s.executor_budget_authorization_id,
-            "authorization_unlimited": s.executor_agent_budget_unlimited,
+            "authorization_id": "personal_provider"
+            if hosted else s.executor_budget_authorization_id,
+            "authorization_unlimited": False if hosted else s.executor_agent_budget_unlimited,
             **values.budgets.model_dump(),
         }
         return version, manifest, budget, cases
 
-    def create(self, user_id, values, *, workflow=None):
+    def create(
+        self, user_id, values, *, workflow=None, expected_configuration_hash=None, approval=None
+    ):
         request = values.model_dump(mode="json")
         if request.get("fault_profile_id") is None:
             request.pop("fault_profile_id", None)  # Preserve old control-run idempotency hashes.
@@ -402,6 +494,8 @@ class RunService:
                             "run_request_conflict", "相同请求标识的运行配置不同。", 409
                         )
                     return existing.run_uuid
+                if approval:
+                    approval()
                 version, manifest, budget, cases = self.prepare_configuration(
                     session,
                     user_id,
@@ -409,6 +503,14 @@ class RunService:
                     request_hash,
                     private_case_ids=(workflow or {}).get("reduction_case_ids", ()),
                 )
+                if (
+                    is_hosted(manifest.get("adapter_type")) and expected_configuration_hash
+                    and canonical_hash({**manifest, "request_hash": "preview"})
+                    != expected_configuration_hash
+                ):
+                    raise AgentError(
+                        "run_configuration_changed", "个人运行条件已变化，请重新预检。", 409
+                    )
                 if workflow:
                     manifest["workflow"] = workflow
                 run = TestRun(
@@ -675,6 +777,8 @@ class RunService:
             )
             if e is None:
                 raise AgentError("execution_not_found", "找不到执行。", 404)
+            if is_hosted(run.manifest_json.get("adapter_type")):
+                raise AgentError("hosted_receipt_blocked", "请读取本次个人模型回执。", 409)
             if is_external(run.manifest_json.get("adapter_type")):
                 raise AgentError(
                     "external_recovery_requires_lookup",
@@ -828,7 +932,8 @@ class RunService:
                         {"kind": "run.started", "status": "running"},
                         settings=self.settings,
                     )
-                if is_external(run.manifest_json.get("adapter_type")):
+                if (is_external(run.manifest_json.get("adapter_type"))
+                        or is_hosted(run.manifest_json.get("adapter_type"))):
                     pass  # Remote preparation runs after claim, under the leased external port.
                 elif run.manifest_json.get("adapter_type") == "reference_refund":
                     if e.before_state_json is None:
@@ -905,6 +1010,8 @@ class RunService:
                     if e.status in ("error", "inconclusive")
                     else None
                 )
+                if is_hosted(run.manifest_json.get("adapter_type")) and error:
+                    e.error_json = error
                 e.timing_json = {**e.timing_json, "evaluation": evaluation}
                 status, error = e.status, e.error_json
             e.timing_json = {**e.timing_json, "finished_at": database_now(session).isoformat()}
@@ -936,5 +1043,18 @@ class RunService:
                     {"kind": "budget.exceeded", "code": error["code"], "usage": e.usage_json},
                     settings=self.settings,
                 )
+            reason = stop_reason(run, status, output or {}, error or {})
+            if reason:
+                remaining = session.scalars(select(TestExecution).where(
+                    TestExecution.run_id == run.id, TestExecution.status == "queued"
+                ).with_for_update())
+                for queued in remaining:
+                    queued.status = "skipped"
+                    queued.error_json = {"category": "control", "code": reason}
+                    append_event(
+                        session, run, queued,
+                        {"kind": "execution.cancelled", "status": "skipped", "reason": reason},
+                        settings=self.settings,
+                    )
             refresh_run(session, run)
             return status

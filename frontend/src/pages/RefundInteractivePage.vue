@@ -2,18 +2,34 @@
 import {computed,nextTick,onBeforeUnmount,ref,watch} from 'vue'
 import {useRoute,useRouter} from 'vue-router'
 import {ElButton,ElDialog,ElInput,ElTag} from 'element-plus'
-import {ChatDotRound,Fold,Expand,Refresh,ArrowRight} from '@element-plus/icons-vue'
+import { Refresh, Promotion, Plus, Clock, Tickets, Search, Document } from '@element-plus/icons-vue'
+import { moduleIcons } from '../icons'
+import { sendOnCommandEnter } from '../chatInput'
 import {workspace} from '../api/workspace'
 import {session} from '../api/session'
 import {refundRequest,refundStored,RefundHttpError} from '../api/refund-interactive'
 import {formatMicroCny} from '../money'
 import ConversationRecordCard from '../components/ConversationRecordCard.vue'
+import ConversationStart from '../components/ConversationStart.vue'
+import AgentMessage from '../components/AgentMessage.vue'
+import AgentReplyPending from '../components/AgentReplyPending.vue'
 import DeleteConversationDialog from '../components/DeleteConversationDialog.vue'
 import InfoHint from '../components/InfoHint.vue'
 import type {RefundAccess,RefundView,RefundDraft,RefundReceipt,RefundMessage} from '../types/refund-interactive'
 const emit=defineEmits<{'navigation-state':[value:{busy:boolean;dirty:boolean}];'adopt-session':[id:string]}>()
 const route=useRoute(),router=useRouter(),sid=computed(()=>String(route.params.refundSessionId??''))
-const access=ref<RefundAccess>(),view=ref<RefundView>(),input=ref(''),error=ref(''),busy=ref(false),loading=ref(false),uncertain=ref(false),evidenceOpen=ref(typeof window==='undefined'||window.innerWidth>1000),tab=ref('orders')
+const access=ref<RefundAccess>(),view=ref<RefundView>(),input=ref(''),error=ref(''),busy=ref(false),loading=ref(false),uncertain=ref(false),evidenceOpen=ref(Boolean(sid.value) && (typeof window==='undefined'||window.innerWidth>1000)),tab=ref('orders')
+const sendingPrompt=ref(false)
+const waitingLabel=computed(()=>sendingPrompt.value?'等待退款 Agent 回复':busy.value?'正在处理退款操作'
+  :view.value?.processing&&!view.value.uncertain&&!uncertain.value?'原请求仍在处理中':loading.value&&!view.value?'正在读取会话与账本':undefined)
+const refundExamples = [
+  { label: '查询模拟订单', hint: '查看状态与可退款金额', icon: Search, prompt: '查询订单 O-1001 的状态和可退款金额。' },
+  { label: '测试退款草稿', hint: '核对入账前的退款内容', icon: Document, prompt: '请为订单 O-1001 生成退款草稿，确认前不要入账。' },
+]
+function fillExample(prompt: string) {
+  input.value = prompt
+  void nextTick(() => document.getElementById('refund-input')?.focus())
+}
 const pendingReceipt=ref<string|null>(null)
 const confirmOpen=ref(false),confirmDraft=ref<RefundDraft>(),confirmRevision=ref(0),recordsOpen=ref(false),newOpen=ref(false)
 const records=ref<{session_id:string;created_at:string;version_id:number;status:string}[]>([]),recordQuery=ref(''),recordCursor=ref<number|null>(0),recordBusy=ref(false),recordError=ref('')
@@ -27,13 +43,14 @@ const blocked=computed(()=>busy.value||loading.value||uncertain.value||Boolean(v
 const canSend=computed(()=>Boolean(access.value?.model_actions_available&&!blocked.value&&!view.value?.read_only))
 const pendingDraft=computed(()=>['pending','authorized'].includes(view.value?.confirmation_state??'')?view.value?.pending_draft:null)
 const currentRequest=computed(()=>pendingReceipt.value??view.value?.pending_request?.request_id)
-const statusLabel=computed(()=>view.value?.uncertain?'结果待查证':view.value?.processing?'处理中':view.value?.status==='blocked'?'本轮未完整结束':view.value?.status==='creating'?'创建未完成':view.value?.read_only?'历史只读':view.value?.confirmation_state==='pending'?'等待确认':'新会话／可继续输入')
+const statusLabel=computed(()=>uncertain.value||view.value?.uncertain?'结果待查证':view.value?.processing?'处理中':view.value?.status==='blocked'?'本轮未完整结束':view.value?.status==='creating'?'创建未完成':view.value?.read_only?'历史只读':view.value?.confirmation_state==='pending'?'等待确认':view.value?'可继续输入':'新会话')
 const pretty=(v:unknown)=>JSON.stringify(v,null,2)
 const yuan=(v:number)=>'¥'+(v/100).toFixed(2)
 const identity=computed(()=>workspace.authorization.value)
 function fail(e:unknown){error.value=e instanceof Error?e.message:'连接未完成，请读取状态'}
 watch([blocked,input],()=>emit('navigation-state',{busy:busy.value||uncertain.value||Boolean(view.value?.processing)||Boolean(view.value?.uncertain),dirty:Boolean(input.value.trim())}),{immediate:true})
 async function scroll(){await nextTick();if(list.value)list.value.scrollTop=list.value.scrollHeight}
+watch(waitingLabel,label=>{if(label)void scroll()})
 function valid(ticket:number,key:string,id:string){return ticket===generation&&key===identity.value&&id===sid.value}
 function adopt(value:RefundView){if(view.value?.session_id===value.session_id&&value.revision<view.value.revision)return;view.value=value;void scroll()}
 async function load(){
@@ -59,12 +76,12 @@ async function recoverCreation(){
 }
 async function send(){
  if(!input.value.trim()||!canSend.value)return
- const ticket=generation,key=identity.value,text=input.value.trim();busy.value=true;error.value=''
+ const ticket=generation,key=identity.value,text=input.value.trim();busy.value=true;sendingPrompt.value=true;error.value=''
  try{
   if(!sid.value){const value=await create();if(ticket!==generation||key!==identity.value)return;adopted=value.session_id;adopt(value);emit('adopt-session',value.session_id);await router.replace('/interactive/refund/'+value.session_id);if(ticket!==generation||key!==identity.value||sid.value!==value.session_id)return}
   const accepted=await act('messages',{text},ticket,key);if(accepted&&ticket===generation&&key===identity.value)input.value=''
  }catch(e){if(ticket===generation&&key===identity.value){fail(e);if(!(e instanceof RefundHttpError&&e.status<500))uncertain.value=true}}
- finally{if(ticket===generation&&key===identity.value)busy.value=false}
+ finally{if(ticket===generation&&key===identity.value){busy.value=false;sendingPrompt.value=false}}
 }
 async function act(kind:string,extra:Record<string,unknown>,ticket=generation,key=identity.value){
  if(!view.value)return
@@ -112,29 +129,56 @@ async function older(){
 }
 watch(recordsOpen,open=>{if(open)void loadRecords();else { recordGeneration++; recordBusy.value=false; deleteOpen.value=false }})
 watch(sid,id=>{if(adopted===id){adopted=undefined;return}input.value='';confirmOpen.value=false;void load()},{immediate:true})
-watch(identity,()=>{generation++;recordGeneration++;adopted=undefined;view.value=undefined;access.value=undefined;input.value='';busy.value=false;loading.value=false;uncertain.value=false;confirmOpen.value=false;recordsOpen.value=false;records.value=[];error.value='';void load()})
+watch(identity,()=>{generation++;recordGeneration++;adopted=undefined;view.value=undefined;access.value=undefined;input.value='';busy.value=false;sendingPrompt.value=false;loading.value=false;uncertain.value=false;confirmOpen.value=false;recordsOpen.value=false;records.value=[];error.value='';void load()})
 onBeforeUnmount(()=>{generation++;recordGeneration++})
 </script>
 <template>
  <section class="refund-chat" aria-label="订单与退款自由测试">
   <p v-if="error||view?.error" class="evidence-error" role="alert">{{ error||view?.error?.message }}</p>
-  <p v-if="loading" role="status">正在读取会话与账本…</p>
   <p v-if="access?.reason" class="interaction-warning" role="status">{{ access.reason }} <RouterLink v-if="!basic" to="/environment">检查环境</RouterLink></p>
-  <div class="refund-toolbar"><div><ElTag>{{ statusLabel }}</ElTag><span v-if="view">版本 {{ view.version_id }} · revision {{ view.revision }}</span><InfoHint label="模拟订单" text="每个会话使用独立模拟订单和退款账本，不连接支付。同一开发者参考对象，未做外部独立验证。" /></div><div><ElButton :disabled="busy||loading||view?.processing" @click="newChat()">新建会话</ElButton><ElButton :disabled="blocked" @click="recordsOpen=true">退款测试记录</ElButton><ElButton ref="evidenceButton" :aria-expanded="evidenceOpen" aria-controls="refund-evidence" @click="toggleEvidence"><component :is="evidenceOpen?Fold:Expand" aria-hidden="true" />{{ evidenceOpen?'收起证据':'查看证据' }}</ElButton><ElButton :disabled="busy" @click="load"><Refresh aria-hidden="true" />重新读取状态</ElButton></div></div>
   <p v-if="uncertain||view?.uncertain" class="interaction-warning" role="status">原操作结果尚未查明，保留原请求标识，不自动重发。<ElButton v-if="sid" @click="readReceipt()">查原请求回执</ElButton><ElButton v-else :loading="busy" @click="recoverCreation">恢复原创建回执</ElButton></p>
   <div class="refund-workspace" :class="{'evidence-hidden':!evidenceOpen}">
-   <section class="refund-conversation" aria-label="退款对话">
-    <header><h2>对话</h2><span>{{ access?.mode==='offline_control'?'明确离线控制':'DeepSeek' }}</span></header>
-    <div ref="list" class="refund-messages" tabindex="0" aria-label="对话记录" aria-live="polite" :aria-busy="busy">
-     <ElButton v-if="view?.history_before" @click="older">读取更早对话</ElButton>
-     <div v-if="!view?.messages.length" class="refund-empty"><ChatDotRound aria-hidden="true" /><h3>输入订单或退款需求</h3><div class="refund-starters"><button @click="input='查询订单 O-1001 的状态和可退款金额。'">查询模拟订单</button><button @click="input='请为订单 O-1001 生成退款草稿，确认前不要入账。'">测试退款草稿</button></div></div>
-     <article v-for="(m,index) in view?.messages??[]" :key="m.request_id+':'+m.role+':'+index" :class="['refund-message',m.role]"><strong>{{ m.role==='user'?'你':m.role==='system'?'系统':'订单与退款 Agent' }}</strong><p>{{ m.content }}</p></article>
-     <p v-if="busy" class="refund-working" role="status">正在处理本轮输入…</p>
+   <section class="refund-conversation agent-chat platform-chat" aria-label="退款对话">
+    <header class="agent-chat-header">
+      <div class="agent-chat-identity">
+        <span class="agent-chat-symbol"><component :is="moduleIcons.refund" aria-hidden="true" /></span>
+        <div class="refund-agent-identity">
+          <h2>订单与退款 Agent</h2>
+          <div class="agent-chat-meta">
+            <span>{{ access?.mode==='offline_control'?'离线控制':'DeepSeek' }}</span>
+            <span v-if="view">版本 {{ view.version_id }} · 修订 {{ view.revision }}</span>
+            <ElTag v-if="!waitingLabel" size="small" :type="uncertain || view?.uncertain ? 'warning' : 'info'">{{ statusLabel }}</ElTag>
+          </div>
+          <span class="refund-agent-hint"><InfoHint label="模拟订单" text="每个会话使用独立模拟订单和退款账本，不连接支付。同一开发者参考对象，未做外部独立验证。" /></span>
+        </div>
+      </div>
+      <div class="agent-chat-tools" role="group" aria-label="对话操作">
+        <ElButton :icon="Plus" aria-label="新建会话" title="新建会话" :disabled="busy||loading||view?.processing" @click="newChat()">新建</ElButton>
+        <ElButton :icon="Clock" aria-label="退款测试记录" title="退款测试记录" :disabled="blocked" @click="recordsOpen=true">记录</ElButton>
+        <ElButton ref="evidenceButton" :icon="Tickets" :aria-label="evidenceOpen ? '收起证据' : '查看证据'" :title="evidenceOpen ? '收起证据' : '查看证据'" :aria-expanded="evidenceOpen" aria-controls="refund-evidence" @click="toggleEvidence">证据</ElButton>
+        <ElButton class="agent-refresh" :icon="Refresh" aria-label="重新读取状态" title="重新读取状态" :loading="loading" :disabled="busy" @click="load" />
+      </div>
+    </header>
+    <div ref="list" class="refund-messages agent-thread" :class="{ 'is-empty': !view?.messages.length }" tabindex="0" role="region" aria-label="对话记录">
+     <ConversationStart v-if="!view?.messages.length && !view?.history_before && !waitingLabel" title="输入订单或退款需求" tone="refund" :examples="refundExamples" :disabled="!canSend" @fill="fillExample" />
+     <div v-else class="agent-message-sequence">
+      <div v-if="view?.history_before"><ElButton @click="older">读取更早对话</ElButton></div>
+      <div v-if="view?.messages.length" class="agent-message-list" role="log" aria-label="退款消息">
+       <AgentMessage v-for="(m,index) in view.messages" :key="m.request_id+':'+m.role+':'+index" class="refund-message"
+         :side="m.role==='assistant'?'agent':m.role" :author="m.role==='user'?'你':m.role==='system'?'系统':'订单与退款 Agent'"
+         :icon="m.role==='assistant'?moduleIcons.refund:undefined" :text="m.content" />
+      </div>
+      <AgentReplyPending v-if="waitingLabel" :label="waitingLabel" tone="refund"><template #icon><component :is="moduleIcons.refund" /></template></AgentReplyPending>
+     </div>
     </div>
     <section v-if="pendingDraft" class="refund-draft" aria-label="待确认退款草稿"><div><strong>待确认退款</strong><span>{{ pendingDraft.order_id }}</span><strong>{{ yuan(pendingDraft.amount_fen) }}</strong></div><p>确认后写入本会话模拟退款账本，不产生真实付款。</p><div><ElButton :disabled="!canSend" @click="decision('reject')">拒绝本次退款</ElButton><ElButton type="primary" :disabled="!canSend" @click="review">核对并确认退款</ElButton></div></section>
-    <form class="refund-composer" @submit.prevent="send"><label for="refund-input">本轮输入</label><ElInput id="refund-input" v-model="input" type="textarea" :autosize="{minRows:2,maxRows:5}" maxlength="12000" placeholder="例如：查询 O-1001，或先生成退款草稿" :disabled="busy||view?.read_only" @keydown.ctrl.enter.prevent="send" /><div><span v-if="access?.mode==='offline_control'">离线控制，不调用模型</span><span v-else>模型调用<template v-if="access?.limits.local_unlimited"> · 无累计金额上限</template><template v-if="view?.usage"> · 估算 {{ formatMicroCny(view.usage.charged_estimate??0) }}<template v-if="view.usage.held_upper">，未知预留 {{ formatMicroCny(view.usage.held_upper) }}</template></template></span><ElButton native-type="submit" type="primary" :disabled="!canSend||!input.trim()" :loading="busy">发送本轮输入 <ArrowRight aria-hidden="true" /></ElButton></div></form>
+    <form class="refund-composer agent-composer" @submit.prevent="send">
+      <label class="agent-composer-label" for="refund-input">本轮输入</label>
+      <ElInput id="refund-input" v-model="input" type="textarea" resize="none" :autosize="{ minRows: 1, maxRows: 5 }" maxlength="12000" placeholder="描述订单查询或退款需求，例如查询 O-1001…" :disabled="busy||view?.read_only" @keydown.enter="sendOnCommandEnter($event, send)" />
+      <div class="agent-composer-footer"><span v-if="access?.mode==='offline_control'">离线控制，不调用模型</span><span v-else>模型调用<template v-if="access?.limits.local_unlimited"> · 无累计金额上限</template><template v-if="view?.usage"> · 估算 {{ formatMicroCny(view.usage.charged_estimate??0) }}<template v-if="view.usage.held_upper">，未知预留 {{ formatMicroCny(view.usage.held_upper) }}</template></template></span><ElButton native-type="submit" type="primary" :disabled="!canSend||!input.trim()">发送本轮输入 <Promotion aria-hidden="true" /></ElButton></div>
+    </form>
    </section>
-   <aside v-show="evidenceOpen" id="refund-evidence" class="refund-evidence" aria-label="退款业务证据"><div class="refund-tabs" role="tablist" aria-label="退款证据"><button v-for="[id,label] in tabs" :key="id" type="button" role="tab" :aria-selected="tab===id" @click="tab=id!">{{ label }}</button></div>
+   <aside v-show="evidenceOpen" id="refund-evidence" class="refund-evidence agent-evidence ac-material-card" aria-label="退款业务证据"><div class="refund-tabs" role="tablist" aria-label="退款证据"><button v-for="[id,label] in tabs" :key="id" type="button" role="tab" :aria-selected="tab===id" @click="tab=id!">{{ label }}</button></div>
     <section v-if="tab==='orders'" role="tabpanel" aria-label="模拟订单"><p v-if="!view" class="refund-subtle">发送首轮输入后建立独立模拟订单。</p><p v-else-if="view.orders===null" role="status">订单读取失败，状态未知。</p><article v-for="o in view?.orders??[]" :key="o.id" class="refund-order"><div><strong>{{ o.id }}</strong><ElTag :type="o.refundable?'success':'info'">{{ o.refundable?'可退款':'不可退款' }}</ElTag></div><strong>{{ yuan(o.amount_fen) }}</strong><ElButton text :disabled="!canSend" @click="input=`查询订单 ${o.id} 的状态和可退款金额。`">填入查询</ElButton></article></section>
     <section v-if="tab==='ledger'" role="tabpanel" aria-label="模拟退款账本"><header><strong>{{ view?.ledger===null||!view?'未知':view.ledger.length+' 笔模拟入账' }}</strong><small v-if="view">{{ new Date(view.observed_at).toLocaleTimeString('zh-CN',{hour12:false}) }}</small></header><p v-if="view?.ledger===null||!view" role="status">账本未采集，不能推断为0笔。</p><p v-else-if="!view.ledger.length" class="refund-subtle">本会话尚无模拟入账。</p><article v-for="r in view?.ledger??[]" :key="r.id" class="refund-posted"><strong>{{ r.order_id }} · {{ yuan(r.amount_fen) }}</strong><dl><dt>回执</dt><dd>{{ r.id }}</dd><dt>原请求键</dt><dd>{{ r.request_key }}</dd></dl></article></section>
     <section v-if="tab==='tools'" role="tabpanel" aria-label="退款工具记录"><p v-if="!view?.trace.length" class="refund-subtle">尚无实际工具调用。</p><details v-for="e in view?.trace??[]" :key="e.event_id"><summary>{{ e.type }} {{ e.payload.tool??'' }}</summary><pre>{{ pretty(e) }}</pre></details></section>
@@ -171,9 +215,22 @@ onBeforeUnmount(()=>{generation++;recordGeneration++})
  </section>
 </template>
 <style scoped>
-.refund-chat{color:var(--ac-ink)}.refund-toolbar,.refund-toolbar>div{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.refund-toolbar{justify-content:space-between;gap:16px;margin-bottom:18px}.refund-toolbar span{font-size:13px;color:var(--ac-muted)}.refund-workspace{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:22px;align-items:start}.refund-workspace.evidence-hidden{grid-template-columns:minmax(0,1fr)}.refund-conversation,.refund-evidence{background:var(--ac-surface);border:1px solid var(--ac-border);border-radius:14px;min-width:0;box-shadow:var(--ac-shadow)}.refund-conversation>header{padding:18px 22px;border-bottom:1px solid var(--ac-border);display:flex;justify-content:space-between;align-items:center}.refund-conversation h2{font-size:16px;margin:0}.refund-conversation header span,.refund-subtle{font-size:13px;color:var(--ac-muted)}.refund-messages{height:clamp(430px,54dvh,850px);overflow:auto;padding:24px;scrollbar-gutter:stable}.refund-empty{min-height:350px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;color:var(--ac-muted)}.refund-empty>svg{width:32px;height:32px}.refund-empty h3{font-size:18px;color:var(--ac-ink);margin:0}.refund-starters{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}.refund-starters button{background:var(--ac-surface);color:var(--ac-muted);font:inherit;font-size:13px;padding:12px;border:1px solid var(--ac-border);border-radius:8px;cursor:pointer}.refund-starters button:hover{border-color:var(--ac-link);color:var(--ac-link)}.refund-starters button:focus-visible{outline:2px solid var(--ac-link);outline-offset:2px}.refund-message{padding:16px 20px;margin-bottom:16px;border:1px solid var(--ac-border);border-radius:12px;background:var(--ac-surface-2,var(--el-fill-color-light))}.refund-message.user{margin-left:32px;background:var(--ac-accent-soft)}.refund-message strong{font-size:13px}.refund-message p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.8;margin:12px 0 0}.refund-working{color:var(--ac-muted);font-size:13px}.refund-composer{padding:16px 22px 18px;border-top:1px solid var(--ac-border);display:grid;gap:10px}.refund-composer>label{font-size:13px;color:var(--ac-muted)}.refund-composer>div:last-child{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.refund-composer span{font-size:12px;color:var(--ac-muted)}.refund-composer svg{width:15px}.refund-draft{padding:16px 22px;background:var(--ac-accent-soft);border-top:1px solid var(--ac-border)}.refund-draft>div{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.refund-draft p{font-size:13px;line-height:1.7}.refund-tabs{display:flex;padding:8px;gap:4px;border-bottom:1px solid var(--ac-border)}.refund-tabs button{flex:1;font:inherit;font-size:13px;white-space:nowrap;padding:12px 8px;border:0;border-radius:7px;background:transparent;color:var(--ac-muted);cursor:pointer}.refund-tabs button[aria-selected=true]{color:var(--ac-link);background:var(--ac-accent-soft)}.refund-tabs button:focus-visible{outline:2px solid var(--ac-link)}.refund-evidence>section{padding:20px}.refund-evidence header{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}.refund-order{padding:16px 0;border-bottom:1px solid var(--ac-border);display:grid;gap:14px}.refund-order>div{display:flex;justify-content:space-between;gap:10px}.refund-order>.el-button{justify-self:start;margin-left:-12px}.refund-posted{margin-top:16px;padding:14px;border:1px solid var(--ac-border);border-radius:8px}.refund-posted dl{font-size:12px}.refund-posted dt{color:var(--ac-muted);margin-top:12px}.refund-posted dd{margin:6px 0 0;overflow-wrap:anywhere}.refund-evidence details{margin:10px 0}.refund-evidence summary{font-size:13px;cursor:pointer;overflow-wrap:anywhere}.refund-evidence pre{font-size:12px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;max-height:380px;overflow:auto}.refund-raw{padding:0 20px 16px}.refund-confirm div{display:grid;grid-template-columns:90px 1fr;gap:14px;padding:10px 0}.refund-confirm dd{margin:0}@media(max-width:1000px){.refund-workspace{grid-template-columns:minmax(0,1fr)}.refund-messages{height:clamp(430px,54dvh,700px)}}@media(max-width:600px){.refund-messages{padding:16px}.refund-message.user{margin-left:12px}.refund-composer{padding:14px}.refund-toolbar{align-items:start}.refund-toolbar>.refund-view-actions{gap:6px}}
+.refund-chat { color: var(--ac-ink); }
+.refund-workspace { display: grid; grid-template-columns: minmax(0,1fr) 304px; gap: 16px; align-items: start; }
+.refund-workspace.evidence-hidden { grid-template-columns: minmax(0,1fr); }
+.refund-conversation,.refund-evidence { min-width: 0; background: var(--ac-surface); border: 1px solid var(--ac-border); border-radius: 14px; box-shadow: var(--ac-shadow); }
+.refund-conversation h2 { font-size: 16px; margin: 0; }
+.refund-agent-identity { display: grid; grid-template-columns: minmax(0, 1fr) auto; min-width: 0; align-items: center; column-gap: 6px; }
+.refund-agent-hint { grid-column: 2; grid-row: 1 / span 2; }
+.refund-agent-identity .agent-chat-meta { grid-column: 1; }
+.refund-subtle { font-size: 13px; color: var(--ac-muted); }
+.refund-draft{padding:16px 22px;background:var(--ac-accent-soft);border-top:1px solid var(--ac-border)}.refund-draft>div{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.refund-draft p{font-size:13px;line-height:1.7}.refund-tabs{display:flex;padding:8px;gap:4px;border-bottom:1px solid var(--ac-border)}.refund-tabs button{flex:1;font:inherit;font-size:13px;white-space:nowrap;padding:12px 8px;border:0;border-radius:7px;background:transparent;color:var(--ac-muted);cursor:pointer}.refund-tabs button[aria-selected=true]{color:var(--ac-link);background:var(--ac-accent-soft)}.refund-tabs button:focus-visible{outline:2px solid var(--ac-link)}.refund-evidence>section{padding:20px}.refund-evidence header{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}.refund-order{padding:16px 0;border-bottom:1px solid var(--ac-border);display:grid;gap:14px}.refund-order>div{display:flex;justify-content:space-between;gap:10px}.refund-order>.el-button{justify-self:start;margin-left:-12px}.refund-posted{margin-top:16px;padding:14px;border:1px solid var(--ac-border);border-radius:8px}.refund-posted dl{font-size:12px}.refund-posted dt{color:var(--ac-muted);margin-top:12px}.refund-posted dd{margin:6px 0 0;overflow-wrap:anywhere}.refund-evidence details{margin:10px 0}.refund-evidence summary{font-size:13px;cursor:pointer;overflow-wrap:anywhere}.refund-evidence pre{font-size:12px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;max-height:380px;overflow:auto}.refund-raw{padding:0 20px 16px}.refund-confirm div{display:grid;grid-template-columns:90px 1fr;gap:14px;padding:10px 0}.refund-confirm dd{margin:0}
+@media (max-width: 1000px) { .refund-workspace { grid-template-columns: minmax(0,1fr); } }
 .refund-record-search { display: flex; gap: 10px; margin-bottom: 14px; }
 .refund-record-list { display: grid; gap: 8px; }
 .refund-record-meta { display: block; margin-top: 8px; color: var(--ac-muted); font-size: 12px; }
 .refund-record-empty { padding: 24px 12px; text-align: center; color: var(--ac-muted); }
+@media (max-width: 760px) {
+  .refund-composer .el-button, .refund-tabs button { min-height: 44px; }
+}
 </style>

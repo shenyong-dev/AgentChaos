@@ -32,7 +32,7 @@ test('unlimited local session still blocks a processing original request',async(
 test('environment uses yuan amounts and preserves explicit unlimited role status',async({page})=>{await page.goto('/environment');await expect(page.locator('.role-grid')).toBeVisible();await expect(page.locator('.role-grid')).not.toContainText('$');await expect(page.locator('.role-grid')).toContainText('独立授权金额无总上限');await page.screenshot({path:resolve(output,'environment-yuan.png'),fullPage:true,animations:'disabled'})})
 async function planControl(page:Page){let amount=-1;await page.route('**/api/v1/workbench/run-plans',route=>{const b=route.request().postDataJSON();amount=b.configuration.budgets.agent_microusd;return route.fulfill({json:{data:{plan_id:null,request_id:b.configuration.request_id,ready:false,configuration:b.configuration,expires_at:new Date(Date.now()+60000).toISOString(),queue_deadline:new Date(Date.now()+300000).toISOString(),blockers:[],checks:[],effective_limits:b.configuration.limits,mode_label:'明确离线浏览器控制',workflow:{differences:[]},boundary:'No run created'}}})});return ()=>amount}
 test('new run yuan input is submitted as the equivalent original micro dollar contract',async({page})=>{
- const amount=await planControl(page);await page.goto('/library');await page.getByRole('button',{name:'新建运行',exact:true}).first().click();const d=page.getByRole('dialog',{name:'新建运行',exact:true});await d.getByRole('checkbox').first().check();await d.getByRole('button',{name:'下一步：运行条件',exact:true}).click();await expect(d).toContainText('金额上限（人民币）');await d.getByRole('spinbutton',{name:'运行金额上限',exact:true}).fill('0.671560');await d.getByRole('button',{name:'检查环境与配置',exact:true}).click();await expect(d).toContainText('预算上限 ¥0.671560');expect(amount()).toBe(100000)
+ const amount=await planControl(page);await page.goto('/library');await page.getByRole('button',{name:'新建运行',exact:true}).first().click();const d=page.getByRole('dialog',{name:'新建运行',exact:true});await d.getByRole('checkbox').first().check();await d.getByRole('button',{name:'下一步：运行条件',exact:true}).click();await expect(d).toContainText('金额上限（人民币）');await d.getByRole('spinbutton',{name:'运行金额上限',exact:true}).fill('0.671560');await d.getByRole('button',{name:'检查环境与配置',exact:true}).click();await expect(d.locator('.wizard-plan-facts').getByText('¥0.671560',{exact:true})).toBeVisible();expect(amount()).toBe(100000)
 })
 test('rerun preserves nonzero original budget while displaying its exact yuan equivalent',async({page})=>{
  const amount=await planControl(page),run='198d6141-e27c-4991-ac42-534cc7661377'
@@ -113,7 +113,12 @@ test('desktop chat expands when evidence is folded and preserves draft tab and k
  await page.setViewportSize({width:1440,height:1000});const sent=await interaction(page)
  const input=page.getByRole('textbox',{name:'预约条件',exact:true}),chat=page.getByRole('region',{name:'预约Agent对话',exact:true}),evidence=page.getByRole('complementary',{name:'会话字段与业务查证',exact:true})
  await expect(evidence).toBeVisible();await input.fill('收起证据时保留的草稿')
- expect((await input.boundingBox())!.height).toBeGreaterThanOrEqual(60);expect((await input.boundingBox())!.height).toBeLessThanOrEqual(90);expect((await page.locator('.interaction-messages').boundingBox())!.height/(await input.boundingBox())!.height).toBeGreaterThan(5)
+ const compactHeight=(await input.boundingBox())!.height
+ expect(compactHeight).toBeGreaterThanOrEqual(44);expect(compactHeight).toBeLessThan(72);expect((await page.locator('.interaction-messages').boundingBox())!.height).toBeGreaterThan(440)
+ await input.fill(Array.from({length:14},(_,i)=>'输入第 '+(i+1)+' 行').join('\n'))
+ await expect.poll(async()=> (await input.boundingBox())!.height).toBeGreaterThan(compactHeight+40)
+ expect(await input.evaluate(el=>el.scrollHeight>el.clientHeight)).toBe(true)
+ await input.fill('收起证据时保留的草稿')
  const before=(await chat.boundingBox())!.width;expect(before/(await evidence.boundingBox())!.width).toBeGreaterThan(1.8)
  await page.getByRole('tab',{name:'工具与规则',exact:true}).click()
  const fold=page.getByRole('button',{name:'收起证据',exact:true});await fold.focus();await fold.press('Enter')
@@ -123,6 +128,41 @@ test('desktop chat expands when evidence is folded and preserves draft tab and k
  await expect(page.getByRole('tab',{name:'工具与规则',exact:true})).toHaveAttribute('aria-selected','true');expect(sent()).toBe(0)
  await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:resolve(output,'booking-wide-chat.png'),animations:'disabled'})
 })
+test('recent tool evidence expands on demand and keeps pagination separate',async({page})=>{
+ await page.setViewportSize({width:1440,height:1000})
+ const trace=Array.from({length:40}, (_,i)=>({type:'tool',name:'tool_'+(i+1),source_turn:i+1}))
+ const sent=await interaction(page,true,false,false,{trace,last_retrieval:{rule:'本地测试规则'}})
+ let pages=0
+ await page.route('**/api/v1/interactive/sessions/*/trace?*',route=>{
+  pages++
+  return route.fulfill({json:{data:{items:[{type:'model',source_turn:1}],next_cursor:null}}})
+ })
+ await page.getByRole('tab',{name:'工具与规则',exact:true}).click()
+ const panel=page.getByRole('tabpanel',{name:'工具与规则',exact:true})
+ const records=panel.getByRole('group',{name:'近期调用记录',exact:true})
+ const toggle=panel.locator('button[aria-controls="interaction-recent-trace"]')
+ const rows=records.locator('details')
+ await expect(rows).toHaveCount(4)
+ await expect(rows.first()).toContainText('tool_37')
+ await expect(panel.getByText('最近规则检索',{exact:true})).toBeVisible()
+ await expect(toggle).toHaveAccessibleName('显示全部')
+ await toggle.focus()
+ await toggle.press('Enter')
+ await expect(toggle).toHaveAttribute('aria-expanded','true')
+ await expect(toggle).toBeFocused()
+ await expect(rows).toHaveCount(40)
+ await expect(rows.first()).toContainText('tool_1')
+ expect(await records.evaluate(el=>el.scrollHeight>el.clientHeight)).toBe(true)
+ expect(pages).toBe(0)
+ await toggle.press('Enter')
+ await expect(toggle).toHaveAccessibleName('显示全部')
+ await expect(rows).toHaveCount(4)
+ await panel.getByRole('button',{name:'读取完整轨迹下一页',exact:true}).click()
+ await expect(panel.getByText('已读取的完整轨迹（1）',{exact:true})).toBeVisible()
+ expect(pages).toBe(1)
+ expect(sent()).toBe(0)
+})
+
 const draft={draft_id:'89197430-4422-4230-8cec-4569456e0034',draft_hash:'b'.repeat(64),room_code:'A101',attendees:8,start_at:'2026-11-06T06:00:00Z',end_at:'2026-11-06T07:00:00Z',status:'pending',expires_at:new Date(Date.now()+3600000).toISOString()}
 test('mobile folded evidence retains the full draft and separate explicit booking confirmation',async({page})=>{
  await page.setViewportSize({width:390,height:844});const sent=await interaction(page,true,false,true,{status:'waiting_confirmation',pending_draft:draft,confirmation_revision:2})

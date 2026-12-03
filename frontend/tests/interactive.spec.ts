@@ -75,7 +75,7 @@ test('real control workflow links sources modifies draft confirms and reloads wi
   await expect(page.locator('.interaction-tools')).toContainText('已读取的完整轨迹')
   const posts: string[] = []
   page.on('request', r => { if (r.method() === 'POST') posts.push(r.url()) })
-  await page.reload(); await login(page); await expect(page.locator('.interaction-session-bar')).toContainText('revision')
+  await page.reload(); await login(page); await expect(page.locator('.agent-chat-meta')).toContainText('修订')
   await sqlCount(page, '1'); expect(posts).toEqual([])
   expect(await page.evaluate(() => [...Object.keys(localStorage), ...Object.keys(sessionStorage)].some(k => /password|authorization/i.test(k)))).toBe(false)
 })

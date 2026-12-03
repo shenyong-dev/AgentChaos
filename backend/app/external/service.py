@@ -15,6 +15,7 @@ from app.executors.service import case_content
 from app.external import self_service
 from app.external.adapter import ExternalAdapter
 from app.external.cases import CaseFile, freeze, personal_case
+from app.external.dify import validate_inputs
 from app.external.http_port import HttpPort
 from app.external.registry import entries, entry_for
 from app.external.runner import request
@@ -73,10 +74,22 @@ class ExternalService:
             self.actor(session, owner, personal=True)
         return self_service.challenge(self.settings, owner, address, protocol=protocol)
 
-    def connect(self, owner, form):
+    def personal_candidate(self, owner, form):
         with Session(self.engine) as session:
             self.actor(session, owner, personal=True)
-        saved, existing = self_service.candidate(self.settings, owner, form)
+        return self_service.candidate(self.settings, owner, form)
+
+    def discover_dify_inputs(self, owner, form):
+        if form.protocol != "dify":
+            raise AgentError("external_mapping_unsupported", "此入口仅用于发现 Dify 字段。", 400)
+        saved, existing = self.personal_candidate(owner, form)
+        if existing:
+            self_service.limited(self.settings, owner)
+        schema = self.probe(owner, saved.entry.id, personal=saved)["dify_inputs"]
+        return {**schema, "schema_hash": canonical_hash(schema)}
+
+    def connect(self, owner, form):
+        saved, existing = self.personal_candidate(owner, form)
         kind = PREFIX + saved.entry.id
         if existing:
             manifest = ExternalAdapter(self.engine, self.settings, kind, owner=owner).manifest()
@@ -92,6 +105,18 @@ class ExternalService:
                     "连接失败。请核对服务是否在线、HTTPS 证书和访问令牌是否有效。",
                     503,
                 ) from None
+            if form.protocol == "dify":
+                schema = inspection["dify_inputs"]
+                if (
+                    form.expected_inputs_hash is not None
+                    and form.expected_inputs_hash != canonical_hash(schema)
+                ):
+                    raise AgentError(
+                        "external_dify_inputs_changed",
+                        "Dify 应用字段已变化，请重新识别后填写。",
+                        409,
+                    )
+                validate_inputs(schema, saved.entry.http.body_fields["inputs"])
         return {
             **self.save_registration(
                 owner, saved.entry.id, inspection["config_hash"], inspection, personal=saved
@@ -121,15 +146,18 @@ class ExternalService:
         token = personal.access_token.get_secret_value() if personal is not None else None
         if isinstance(adapter.entry, HttpEntry):
             inspected = HttpPort(adapter.entry, self.settings, owner, access_token=token).verify()
-            return {
+            result = {
                 "registered_id": registered_id,
                 "name": adapter.entry.card.name,
                 "card": adapter.entry.card.model_dump(),
                 "config_hash": adapter.manifest()["config_hash"],
-                "connected": inspected,
+                "connected": inspected is not None,
                 "configuration_valid": True,
                 "billing_verified": False,
             }
+            if personal is not None and inspected is not None:
+                result["dify_inputs"] = inspected
+            return result
         binding = {
             "tenant": canonical_hash([server, database, owner, kind]),
             "scope": "test:probe:" + uuid4().hex,

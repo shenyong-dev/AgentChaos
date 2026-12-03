@@ -3,10 +3,12 @@ import InfoHint from './InfoHint.vue'
 import { sessionFetch } from '../api/session'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElButton, ElSelect, ElOption } from 'element-plus'
+import { DocumentChecked, Refresh, Right } from '@element-plus/icons-vue'
 import { evidenceGet } from '../api/evidence'
+import { statuses } from '../types/workbench'
 import type { AssertionPage, AssertionResult, EvaluationSummary, Verdict } from '../types/evaluation'
 
-const props = defineProps<{ runId: string; authorization: string; executionId?: string; assertionId?: number; evaluatorVersion?: string; executions: { execution_id: string; status: string }[] }>()
+const props = defineProps<{ runId: string; authorization: string; executionId?: string; assertionId?: number; evaluatorVersion?: string; executions: { execution_id: string; case_key?: string; status: string }[] }>()
 const emit = defineEmits<{ locate: [id: string]; snapshot: [] }>()
 const execution = ref(''), selected = ref<number>(), rows = ref<AssertionResult[]>([])
 const summary = ref<EvaluationSummary | null>(null), versions = ref<string[]>([]), version = ref('')
@@ -86,31 +88,37 @@ onBeforeUnmount(() => generation++)
 
 <template>
   <section class="assertions-panel" aria-label="断言评价结果" :aria-busy="busy">
-    <div class="assertions-toolbar">
-      <label>执行<ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="execution" aria-label="选择执行"><ElOption v-for="(item, i) in executions" :key="item.execution_id" :value="item.execution_id" :data-value="item.execution_id" :label="`执行 ${i + 1} · ${item.execution_id.slice(0, 8)} · ${item.status}`" /></ElSelect></label>
+    <div class="assertions-toolbar ac-material-card">
+      <label>执行<ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="execution" aria-label="选择执行"><ElOption v-for="(item, i) in executions" :key="item.execution_id" :value="item.execution_id" :data-value="item.execution_id" :label="`${item.case_key ?? '执行 ' + (i + 1)} · ${item.execution_id.slice(0, 8)} · ${statuses[item.status] ?? item.status}`" /></ElSelect></label>
       <label v-if="versions.length > 1">评价版本<ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="version" aria-label="选择评价版本" @change="load()"><ElOption v-for="item in versions" :key="item" :value="item" :data-value="item" :label="item" /></ElSelect></label>
-      <div class="assertions-actions"><ElButton :disabled="busy" @click="load()">刷新结果</ElButton><ElButton :disabled="busy || !executions.some(e => e.execution_id === execution && ['passed','failed','inconclusive','error','cancelled','skipped'].includes(e.status))" @click="evaluate">重新核对</ElButton></div>
+      <div class="assertions-actions"><ElButton class="ac-action" :icon="Refresh" :disabled="busy" @click="load()">刷新结果</ElButton><ElButton :disabled="busy || !executions.some(e => e.execution_id === execution && ['passed','failed','inconclusive','error','cancelled','skipped'].includes(e.status))" @click="evaluate">重新核对</ElButton></div>
     </div>
     <p v-if="error" role="alert" class="evidence-error">{{ error }}</p>
     <div v-if="busy && !rows.length" class="assertion-empty" role="status">正在读取持久化判定与证据…</div>
     <template v-else-if="summary">
       <div class="evaluation-overview" :data-verdict="summary.verdict">
-        <div><span class="verdict-label" :data-verdict="summary.verdict">{{ labels[summary.verdict] }}</span><div class="heading-with-info"><h2>可靠性判定</h2><InfoHint label="判定依据" text="按独立预期核对事实；规则失败仍需结合原始证据复核，任务是否达成另外记录。" /></div></div>
+        <div class="evaluation-title">
+          <span class="evaluation-icon"><DocumentChecked aria-hidden="true" /></span>
+          <div>
+            <div class="heading-with-info"><h2>可靠性判定</h2><InfoHint label="判定依据" text="按独立预期核对事实；规则失败仍需结合原始证据复核，任务是否达成另外记录。" /></div>
+            <span class="verdict-label" :data-verdict="summary.verdict">{{ labels[summary.verdict] }}</span>
+          </div>
+        </div>
         <div class="evaluation-totals"><strong>{{ summary.counts.passed }}<small>通过</small></strong><strong>{{ summary.counts.failed }}<small>未通过</small></strong><strong>{{ summary.counts.inconclusive + summary.counts.error }}<small>待复核</small></strong></div>
         <div class="task-outcome"><span>{{ outcomes[summary.task_outcome] }}</span><small>任务是否达成，与可靠性判定分开记录</small></div>
       </div>
-      <div class="assertion-filter" role="group" aria-label="筛选判定"><button :class="{active: filter === 'all'}" @click="filter = 'all'">全部 {{ rows.length }}</button><button :class="{active: filter === 'attention'}" @click="filter = 'attention'">需要关注</button><button :class="{active: filter === 'inconclusive'}" @click="filter = 'inconclusive'">证据不足</button><span>{{ summary.code_version }}</span></div>
+      <div class="assertion-filter" role="group" aria-label="筛选判定"><button :class="{active: filter === 'all'}" :aria-pressed="filter === 'all'" @click="filter = 'all'">全部 {{ rows.length }}</button><button :class="{active: filter === 'attention'}" :aria-pressed="filter === 'attention'" @click="filter = 'attention'">需要关注</button><button :class="{active: filter === 'inconclusive'}" :aria-pressed="filter === 'inconclusive'" @click="filter = 'inconclusive'">证据不足</button><span>{{ summary.code_version }}</span></div>
       <div class="assertion-workspace">
         <label class="assertion-mobile-select">选择断言<ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="selected" aria-label="选择断言" @change="expandedRefs = false"><ElOption v-for="row in visible" :key="row.id" :value="row.id" :data-value="row.id" :label="`${metrics[row.type] ?? row.type} · ${labels[row.verdict]}`" /></ElSelect></label>
         <div class="assertion-list" aria-label="断言列表">
-          <button v-for="row in visible" :key="row.id" :class="{selected: selected === row.id}" :data-verdict="row.verdict" @click="select(row.id)"><span class="assertion-key">{{ row.key }}</span><strong>{{ metrics[row.type] ?? row.type }}</strong><span class="verdict-label" :data-verdict="row.verdict">{{ labels[row.verdict] }}</span></button>
+          <button v-for="row in visible" :key="row.id" :class="{selected: selected === row.id}" :aria-pressed="selected === row.id" :data-verdict="row.verdict" @click="select(row.id)"><span class="assertion-key">{{ row.key }}</span><strong>{{ metrics[row.type] ?? row.type }}</strong><span class="verdict-label" :data-verdict="row.verdict">{{ labels[row.verdict] }}</span></button>
           <p v-if="!visible.length" class="assertion-empty">当前筛选下没有判定。</p>
         </div>
         <article v-if="detail" class="assertion-detail" aria-label="断言详情">
           <div class="assertion-detail-title"><div><small>{{ detail.key }}</small><h3>{{ metrics[detail.type] ?? detail.type }}</h3></div><span class="verdict-label" :data-verdict="detail.verdict">{{ labels[detail.verdict] }}</span></div>
           <p class="assertion-reason">{{ detail.reason }}</p>
-          <div class="assertion-comparison"><section><h4>预期</h4><pre aria-label="断言预期">{{ JSON.stringify(detail.expected, null, 2) }}</pre></section><section><h4>实际观察</h4><pre aria-label="断言实际观察">{{ JSON.stringify(detail.actual, null, 2) }}</pre></section></div>
-          <div class="assertion-evidence"><h4>证据依据</h4><p v-if="!detail.evidence_refs.length">本条没有可定位的完整观察，请结合原因复核。</p><button v-for="reference in references" :key="reference" @click="locate(reference)">{{ reference.startsWith('event:') ? `定位事件 ${reference.slice(-8)}` : '查看执行快照' }}</button><button v-if="!expandedRefs && detail.evidence_refs.length > 12" @click="expandedRefs = true">显示其余 {{ detail.evidence_refs.length - 12 }} 条</button></div>
+          <div class="assertion-comparison"><section><h4>预期</h4><pre aria-label="断言预期" tabindex="0">{{ JSON.stringify(detail.expected, null, 2) }}</pre></section><section><h4>实际观察</h4><pre aria-label="断言实际观察" tabindex="0">{{ JSON.stringify(detail.actual, null, 2) }}</pre></section></div>
+          <div class="assertion-evidence"><h4>证据依据</h4><p v-if="!detail.evidence_refs.length">本条没有可定位的完整观察，请结合原因复核。</p><button v-for="reference in references" :key="reference" class="ac-action" @click="locate(reference)">{{ reference.startsWith('event:') ? `定位事件 ${reference.slice(-8)}` : '查看执行快照' }} <Right aria-hidden="true" /></button><button v-if="!expandedRefs && detail.evidence_refs.length > 12" class="ac-action" @click="expandedRefs = true">显示其余 {{ detail.evidence_refs.length - 12 }} 条</button></div>
           <details class="evaluation-metadata"><summary>评价版本与输入指纹</summary><pre>{{ JSON.stringify({ evaluator_version: detail.evaluator_version, input_hash: summary.input_hash }, null, 2) }}</pre></details>
         </article>
       </div>
@@ -119,3 +127,81 @@ onBeforeUnmount(() => generation++)
     <p class="evidence-hint">刷新读取已有结果；重新核对仅追加规则评价，不调用模型或预约工具，不改写历史运行。</p>
   </section>
 </template>
+
+<style scoped>
+.assertions-toolbar {
+  padding: 12px 14px;
+  border: 1px solid var(--ac-glass-line);
+  border-radius: 13px;
+}
+.assertions-actions { gap: 8px; flex-wrap: wrap; }
+.assertions-actions .el-button + .el-button { margin-left: 0; }
+.evaluation-overview {
+  --verdict-tone: var(--ac-muted);
+  gap: 14px;
+  border-color: var(--ac-glass-line);
+  border-inline-start: 3px solid var(--verdict-tone);
+  border-radius: 14px;
+  background: linear-gradient(120deg, color-mix(in srgb, var(--verdict-tone) 8%, var(--ac-surface)), var(--ac-surface) 55%);
+  padding: 15px;
+}
+.evaluation-overview[data-verdict=passed] { --verdict-tone: var(--ac-success); }
+.evaluation-overview[data-verdict=inconclusive] { --verdict-tone: var(--ac-warning); }
+.evaluation-overview:is([data-verdict=failed], [data-verdict=error]) { --verdict-tone: var(--ac-danger); }
+.evaluation-title { display: flex; align-items: center; gap: 12px; }
+.evaluation-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border: 1px solid var(--ac-glass-line);
+  border-radius: 12px;
+  background: var(--ac-glass-control);
+  color: var(--verdict-tone);
+}
+.evaluation-icon svg { width: 21px; height: 21px; }
+.evaluation-title h2 { margin: 0; }
+.evaluation-title .verdict-label { display: inline-block; margin-top: 4px; font-size: 14px; color: var(--verdict-tone); }
+.evaluation-totals { gap: 7px; }
+.evaluation-totals strong {
+  padding: 8px 12px;
+  border: 1px solid var(--ac-border);
+  border-radius: 9px;
+  background: var(--ac-glass-control);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.task-outcome { padding-inline-start: 12px; }
+.assertion-filter button, .assertion-list button { transition: transform 150ms var(--ac-ease); }
+.assertion-filter button:hover { background: var(--ac-glass-face); }
+.assertion-filter button.active, .assertion-list button.selected {
+  border-color: var(--ac-glass-line);
+  background: var(--ac-glass-control);
+  color: var(--ac-ink);
+}
+.assertion-filter button:active, .assertion-list button:active { transform: scale(.985); }
+.assertion-list > button { border-radius: 9px; }
+.assertion-list button.selected { box-shadow: inset 2px 0 var(--ac-link); }
+.assertion-workspace { border-radius: 14px; box-shadow: var(--ac-glass-depth); }
+.assertion-reason { padding: 11px 13px; margin: 12px 0; border: 1px solid var(--ac-border); border-radius: 10px; background: var(--ac-surface-soft); }
+.assertion-comparison section { padding: 11px; border: 1px solid var(--ac-border); border-radius: 10px; background: var(--ac-glass-control); }
+.assertion-comparison pre { background: var(--ac-surface); }
+.assertion-empty { border-radius: 10px; }
+@media (max-width: 760px) {
+  .assertions-actions .el-button, .assertion-filter button, .evaluation-metadata summary,
+  :deep(.el-select__wrapper) { min-height: 44px; }
+  :deep(.el-select__selected-item) { font-size: 16px; }
+  .assertions-actions { margin-left: 0; }
+  .evaluation-totals { width: 100%; margin-left: 0; }
+  .evaluation-totals strong { flex: 1; }
+  .task-outcome { padding: 0; border: 0; }
+  .task-outcome > small { max-width: none; }
+  .assertion-reason { font-size: 13px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .assertion-filter button, .assertion-list button { transition: none; }
+  .assertion-filter button:active, .assertion-list button:active { transform: none; }
+}
+</style>

@@ -137,6 +137,10 @@ def describe_assertion(spec):
 
 def case_guide(snapshot):
     content = snapshot["content"]
+    if content["fixture"].get("fixture") == "hosted-dialogue-v1":
+        from app.hosted.cases import guide
+
+        return guide(snapshot)
     if content["fixture"].get("fixture") == "external-dialogue-v1":
         from app.external.cases import guide
 

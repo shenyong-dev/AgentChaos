@@ -16,7 +16,7 @@ from app.core.config import PROJECT_ROOT
 from app.core.roles import permits
 from app.executors.control import advisory
 from app.judging import evidence
-from app.judging.budget import JudgeBudget, authorization
+from app.judging.budget import LOCAL_BATCH_CAP, JudgeBudget, authorization
 from app.judging.engine import agreement, interpret, manifest
 from app.judging.protocol import messages as judge_messages
 from app.judging.protocol import parse_response
@@ -91,17 +91,26 @@ class JudgeService:
     def _protocol_compatible(self, frozen, current):
         if frozen == current:
             return True
-        if not cloud_authorized(self.settings, "judge"):
-            return False
-        new_sources = current.get("sources", {})
         fixture_dir = PROJECT_ROOT / "docs/fixtures/T17B"
         try:
+            maintenance = json.loads(
+                (fixture_dir / "maintenance-20261129-local-authorization.json").read_bytes()
+            )
+            sources = current.get("sources", {})
+            reviewed_sources = maintenance["current"]
+            if {name: sources.get(name) for name in reviewed_sources} == reviewed_sources:
+                current = {**current, "sources": {**sources, **maintenance["prior"]}}
+                if frozen == current:
+                    return True
+            if not cloud_authorized(self.settings, "judge"):
+                return False
             accounts = json.loads((fixture_dir / "maintenance-20261119-accounts.json").read_bytes())
         except (OSError, ValueError):
             return False
         # The account-aware gateway takes an optional authorization callback only
         # for Agent calls. The frozen judge protocol and all other sources match.
         reviewed = accounts["current"]
+        new_sources = current.get("sources", {})
         if (
             current["gateway_hash"] != reviewed["gateway_hash"]
             or {name: new_sources.get(name) for name in reviewed["sources"]} != reviewed["sources"]
@@ -116,6 +125,92 @@ class JudgeService:
             }
             for prior in accounts["prior"]
         )
+
+    @staticmethod
+    def _local_scope(owner, batch, frozen, seal):
+        return {
+            "batch_id": str(batch),
+            "owner_id": owner,
+            "dataset_hash": frozen["dataset"]["dataset_hash"],
+            "manifest_hash": canonical_hash(frozen["manifest"]),
+            "labels_hash": seal["labels_hash"],
+        }
+
+    def _local_approval(self, batch, frozen, rows, seal):
+        approvals = [
+            (r.owner_id, v)
+            for r, v in rows
+            if r.metadata_json.get("phase") == "local_authorization"
+        ]
+        if not approvals:
+            return None
+        owner, proof = approvals[0]
+        scope = self._local_scope(owner, batch, frozen, seal)
+        if (
+            len(approvals) != 1
+            or proof.get("scope") != scope
+            or proof.get("cap_microusd") != LOCAL_BATCH_CAP
+        ):
+            raise AgentError(
+                "judge_task_authorization", "批次授权记录无法核对，请联系维护者。", 403
+            )
+        return canonical_hash(scope)
+
+    def approve_local_batch(self, owner, batch, labels_hash):
+        """Run from local maintenance only. Never replenish an approved batch's ledger."""
+        with advisory(self.engine, "judge-batch:" + str(batch)):
+            with Session(self.engine) as s:
+                self.role(s, owner, "operator")
+                source, rows = self._rows(s, owner, batch)
+                frozen = evidence.read(source)
+            schema = frozen["dataset"]["schema_version"]
+            authorization(self.settings, schema, local_approval=True)
+            seal = next((v for r, v in rows if r.metadata_json.get("phase") == "seal"), None)
+            if (
+                source.owner_id != owner
+                or not schema.startswith("T17B")
+                or frozen["mode"] != "real_provider"
+                or not seal
+                or seal["labels_hash"] != labels_hash
+                or seal["dataset_hash"] != frozen["dataset"]["dataset_hash"]
+                or canonical_hash(self._values(rows, "label")) != labels_hash
+                or seal["manifest"] != frozen["manifest"]
+                or not self._protocol_compatible(frozen["manifest"], manifest(self.settings))
+            ):
+                raise AgentError("judge_approval_mismatch", "批次、封存或评价定义无法核对。", 409)
+            if self._local_approval(batch, frozen, rows, seal):
+                return
+            if any(r.kind == "judge_call" for r, _ in rows):
+                raise AgentError("judge_call_incomplete", "已有调用尝试，请先查证原回执。", 409)
+            scope = self._local_scope(owner, batch, frozen, seal)
+            approval = canonical_hash(scope)
+            budget = JudgeBudget(self.redis, self.settings, str(batch), None, approval=approval)
+            initial = {b"limit": str(LOCAL_BATCH_CAP).encode(), b"approval": approval.encode()}
+            with self.redis.pipeline() as pipe:
+                pipe.watch(budget.key, budget.batch_key, budget.calls_key)
+                current = pipe.hgetall(budget.key)
+                if (current and current != initial) or pipe.exists(
+                    budget.batch_key, budget.calls_key
+                ):
+                    raise AgentError(
+                        "judge_ledger_unavailable", "本批账本已存在历史用量，请核对原记录。", 409
+                    )
+                if not current:
+                    pipe.multi()
+                    pipe.hset(budget.key, mapping=initial)
+                    pipe.execute()
+            self._append(
+                owner,
+                batch,
+                "judge_result",
+                {
+                    "scope": scope,
+                    "cap_microusd": LOCAL_BATCH_CAP,
+                    "source": "local_maintenance",
+                    "approved_at": datetime.now(UTC).isoformat(),
+                },
+                "local_authorization",
+            )
 
     def _evaluation_access(self, role, batch, frozen, rows, seal):
         results = self._values(rows, "result")
@@ -170,10 +265,25 @@ class JudgeService:
                     "judge_version_changed", "评价定义与封存版本不兼容，请新建独立批次。", 409
                 )
             if not self.gateway_factory:
-                authorization(self.settings, frozen["dataset"]["schema_version"])
+                approval = self._local_approval(batch, frozen, rows, seal)
+                authorization(
+                    self.settings,
+                    frozen["dataset"]["schema_version"],
+                    local_approval=bool(approval),
+                )
                 JudgeBudget(
-                    self.redis, self.settings, str(batch), None, limits=protocol["limits"]
+                    self.redis,
+                    self.settings,
+                    str(batch),
+                    None,
+                    limits=protocol["limits"],
+                    approval=approval,
                 ).check_ready()
+                if approval:
+                    value["authorization"] = {
+                        "scope": "local_batch",
+                        "cap_microusd": LOCAL_BATCH_CAP,
+                    }
             value["allowed"] = True
         except AgentError as exc:
             value.update(code=exc.code, reason=exc.message, http_status=exc.status_code)
@@ -356,7 +466,7 @@ class JudgeService:
                     batch,
                     "judge_result",
                     {
-                        "maintenance": "judge-cloud-authorization-20261114",
+                        "maintenance": "judge-authorization-compatibility",
                         "original_manifest_hash": canonical_hash(protocol),
                         "implementation_manifest_hash": canonical_hash(current_protocol),
                         "labels_hash": seal["labels_hash"],
@@ -373,7 +483,12 @@ class JudgeService:
                 )
 
             budget = JudgeBudget(
-                self.redis, self.settings, str(batch), record, limits=protocol["limits"]
+                self.redis,
+                self.settings,
+                str(batch),
+                record,
+                limits=protocol["limits"],
+                approval=self._local_approval(batch, frozen, rows, seal),
             )
             gateway = (
                 self.gateway_factory(str(batch), sample_id)

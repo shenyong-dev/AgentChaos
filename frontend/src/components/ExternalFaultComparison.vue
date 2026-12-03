@@ -34,12 +34,12 @@ function observedValue(evidence: unknown) {
 
 <template>
   <section class="external-fault-pair">
-    <header>
+    <header class="quality-toolbar" :data-conditions-match="value.conditions_match">
       <h2>{{ value.conditions_match ? '正常组与故障组' : '对照条件有差异' }}</h2>
       <p v-if="!value.conditions_match">{{ value.differences.map(key => conditions[key] ?? key).join('、') }}</p>
       <p v-else>{{ value.pairs.length }} 个用例执行对照</p>
     </header>
-    <article v-for="pair in value.pairs" :key="pair.normal.execution">
+    <article v-for="pair in value.pairs" :key="pair.normal.execution" class="quality-surface">
       <h3>{{ pair.case_key }} · 第 {{ pair.repeat_no }} 次</h3>
       <table>
         <thead>
@@ -76,7 +76,7 @@ function observedValue(evidence: unknown) {
           <tr>
             <td></td>
             <td v-for="side in sides" :key="side">
-              <RouterLink :to="{ path: '/runs/' + (side === 'normal' ? value.normal_run : value.fault_run), query: { view: 'assertions', execution: pair[side].execution } }">查看执行证据 →</RouterLink>
+              <RouterLink class="ac-action" :to="{ path: '/runs/' + (side === 'normal' ? value.normal_run : value.fault_run), query: { view: 'assertions', execution: pair[side].execution } }">查看执行证据 →</RouterLink>
             </td>
           </tr>
         </tfoot>
@@ -86,15 +86,18 @@ function observedValue(evidence: unknown) {
 </template>
 
 <style scoped>
-.external-fault-pair { display:grid; gap:16px; margin-top:20px; }
+.external-fault-pair { display:grid; gap:12px; margin-top:14px; }
+.external-fault-pair > header { display:flex; justify-content:space-between; align-items:center; }
+.external-fault-pair > header[data-conditions-match=false] { border-inline-start:3px solid var(--ac-warning); }
 .external-fault-pair h2, .external-fault-pair h3 { margin:0; }
-.external-fault-pair p { margin:6px 0; color:var(--el-text-color-secondary); }
-.external-fault-pair article { border:1px solid var(--ac-border); border-radius:12px; overflow:hidden; background:var(--el-bg-color); }
+.external-fault-pair h2 { font-size:17px; }
+.external-fault-pair p { margin:0; color:var(--ac-muted); font-size:13px; }
+.external-fault-pair article { overflow:hidden; }
 .external-fault-pair h3 { font-size:16px; padding:14px 16px; border-bottom:1px solid var(--ac-border); }
 .external-fault-pair table { width:100%; border-collapse:collapse; table-layout:fixed; font-size:14px; }
 .external-fault-pair th, .external-fault-pair td { text-align:start; vertical-align:top; padding:11px 16px; overflow-wrap:anywhere; }
 .external-fault-pair tr + tr, .external-fault-pair tbody, .external-fault-pair tfoot { border-top:1px solid var(--ac-border); }
-.external-fault-pair thead { background:var(--ac-surface-raised); }
+.external-fault-pair thead { background:var(--ac-glass-control); }
 .external-fault-pair thead th:first-child { width:24%; }
 .external-fault-pair th + th, .external-fault-pair th + td, .external-fault-pair td + td { border-inline-start:1px solid var(--ac-border); }
 .pair-heading { display:flex; gap:4px 12px; flex-wrap:wrap; align-items:baseline; justify-content:space-between; }
@@ -102,7 +105,7 @@ function observedValue(evidence: unknown) {
 [data-verdict="passed"],[data-status="passed"] { color:var(--el-color-success); }
 [data-verdict="failed"],[data-status="failed"] { color:var(--el-color-danger); }
 [data-verdict="inconclusive"],[data-status="inconclusive"] { color:var(--el-color-warning); }
-.external-fault-pair a { color:var(--ac-link); }
+.external-fault-pair a { max-width:100%; text-align:center; }
 @media(max-width:580px) {
   .external-fault-pair th, .external-fault-pair td { padding:9px 8px; }
   .external-fault-pair table { font-size:13px; }

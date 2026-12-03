@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ArrowRight, ChatDotRound, Collection, Document, Monitor, Plus, Refresh, VideoPlay } from '@element-plus/icons-vue'
+import { ArrowRight, Monitor, Plus, Refresh, VideoPlay } from '@element-plus/icons-vue'
+import { moduleIcons } from '../icons'
 import { session } from '../api/session'
 import { evidenceGet } from '../api/evidence'
 import { workspace } from '../api/workspace'
@@ -48,9 +49,9 @@ function resetFeatureTilt() {
 
 const terminal = ['completed', 'cancelled', 'failed']
 const shortcuts = [
-  { to: '/interactive', label: 'Agent 测试', description: '场地预约、模拟订单与退款', icon: ChatDotRound },
-  { to: '/library', label: '开发用例库', description: '查找用例并核对预期', icon: Collection },
-  { to: '/reports', label: '运行报告', description: '查看结果、比较与导出', icon: Document },
+  { to: '/interactive', label: 'Agent 测试', description: '场地预约、模拟订单与退款', icon: moduleIcons.agentTest },
+  { to: '/library', label: '开发用例库', description: '查找用例并核对预期', icon: moduleIcons.library },
+  { to: '/reports', label: '运行报告', description: '查看结果、比较与导出', icon: moduleIcons.report },
 ]
 const metrics = computed(() => {
   const counts = data.value?.counts
@@ -102,7 +103,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="workspace-page member-home">
     <header class="member-heading">
-      <div><h1>项目概览</h1><p>欢迎回来，{{ session.identity.value?.username }}</p></div>
+      <p>欢迎回来，{{ session.identity.value?.username }}</p>
       <button type="button" class="member-refresh" aria-label="刷新项目概览" :disabled="loading" @click="load"><Refresh aria-hidden="true" />刷新</button>
     </header>
 
@@ -111,7 +112,7 @@ onBeforeUnmount(() => {
         @pointerleave="resetFeatureTilt" @pointercancel="resetFeatureTilt" @focusin="resetFeatureTilt">
         <section class="member-feature" aria-labelledby="member-feature-title">
           <Monitor class="member-feature-icon" aria-hidden="true" />
-          <h2 id="member-feature-title">测试工作台</h2>
+          <h1 id="member-feature-title">测试工作台</h1>
           <p>选择开发用例运行测试，跟进执行状态，结束后导出报告。</p>
           <div class="member-feature-actions">
             <RouterLink class="member-create" to="/workbench?create=1"><Plus aria-hidden="true" />新建运行</RouterLink>
@@ -160,20 +161,20 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.member-home { display: grid; gap: 24px; max-width: 1380px; margin-inline: auto; }
+.member-home { display: grid; gap: 18px; max-width: 1380px; margin-inline: auto; }
 .member-heading, .member-panel > header { display: flex; justify-content: space-between; align-items: center; gap: 14px; }
-.member-heading h1, .member-heading p, .member-panel h2 { margin: 0; }
-.member-heading p { margin-top: 6px; color: var(--ac-muted); font-size: 14px; }
+.member-heading p, .member-panel h2 { margin: 0; }
+.member-heading p { color: var(--ac-muted); font-size: 14px; }
 .member-refresh { display: inline-flex; align-items: center; gap: 7px; padding: 9px 13px; border: 1px solid var(--ac-border); border-radius: 8px; background: var(--ac-surface); color: var(--ac-muted); font: inherit; font-size: 13px; cursor: pointer; }
 .member-refresh:disabled { opacity: .65; cursor: wait; }
 .member-home svg { width: 16px; height: 16px; flex-shrink: 0; }
 .member-summary, .member-details { display: grid; gap: 20px; grid-template-columns: minmax(0, 1.75fr) minmax(285px, 1fr); align-items: stretch; }
 .member-feature, .member-panel, .member-metrics { min-width: 0; border: 1px solid var(--ac-border); border-radius: 14px; }
 .member-feature-stage { display: grid; min-width: 0; }
-.member-feature { display: grid; position: relative; isolation: isolate; align-content: center; gap: 12px; padding: clamp(23px, 4vw, 43px); overflow: hidden; background: linear-gradient(112deg, #132646 8%, #234b87 100%); color: #f4f8ff; }
+.member-feature { display: grid; position: relative; isolation: isolate; align-content: center; gap: 12px; padding: clamp(20px, 3.1vw, 36px); overflow: hidden; background: linear-gradient(112deg, #132646 8%, #234b87 100%); color: #f4f8ff; }
 .member-feature::after { content: ''; position: absolute; z-index: -1; inset: 0 0 0 60%; background-image: linear-gradient(90deg, #94bafd23 1px, transparent 1px), linear-gradient(#94bafd23 1px, transparent 1px); background-size: 28px 28px; mask-image: linear-gradient(90deg, transparent, #000); pointer-events: none; }
 .member-feature .member-feature-icon { width: 20px; height: 20px; color: #adcaff; margin-bottom: 4px; }
-.member-feature h2 { color: inherit; margin: 0; font-size: clamp(23px, 2.7vw, 33px); letter-spacing: -.5px; }
+.member-feature h1 { color: inherit; margin: 0; font-size: clamp(23px, 2.7vw, 33px); letter-spacing: -.5px; }
 .member-feature p { color: #d6e5ff; margin: 0; line-height: 1.65; font-size: 14px; }
 .member-feature-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 17px; margin-top: 10px; }
 .member-feature-actions a, .member-panel header a, .member-empty a { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }

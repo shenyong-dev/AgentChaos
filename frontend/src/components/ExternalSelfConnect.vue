@@ -1,59 +1,148 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { workspace, workspacePost } from '../api/workspace'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { ElButton } from 'element-plus'
+import { workspace, workspacePost, WorkspaceHttpError } from '../api/workspace'
 
 type Protocol = 'http-json' | 'dify' | 'agentchaos-http-1'
 type Challenge = { name?: string; value?: string; managed?: boolean }
-const props = defineProps<{ enabled: boolean }>()
+type DifyField = { variable: string; label: string; type: 'text-input' | 'paragraph' | 'number' | 'select' | 'checkbox'; max_length?: number; options?: string[] }
+type DifyDiscovery = { schema_hash: string } & (
+  { status: 'available'; fields: DifyField[] } | { status: 'unavailable'; reason: 'invalid_form' | 'unsupported_field' }
+)
+type InputValue = string | number | boolean
+const DIFY_API_ADDRESS = 'https://api.dify.ai/v1'
+const props = defineProps<{ enabled: boolean; initialProtocol?: Protocol }>()
 const emit = defineEmits<{ registered: [id: string, version: number] }>()
-const protocol = ref<Protocol>('http-json')
+const protocol = ref<Protocol>(props.initialProtocol ?? 'http-json')
 const protocols: { id: Protocol; name: string }[] = [
-  { id: 'http-json', name: '通用 HTTP' },
+  { id: 'http-json', name: '通用 HTTP（JSON）' },
   { id: 'dify', name: 'Dify' },
   { id: 'agentchaos-http-1', name: 'AgentChaos v1' },
 ]
-const endpoint = ref(''), name = ref(''), revision = ref('v1'), token = ref('')
+const endpoint = ref(protocol.value === 'dify' ? DIFY_API_ADDRESS : ''), name = ref(''), revision = ref('v1'), token = ref('')
 const message = ref('message'), answer = ref('answer'), sessionMode = ref('none')
 const sessionField = ref('session_id'), sessionPath = ref('session_id'), historyField = ref('messages')
 const retrievalPath = ref(''), documentIdPath = ref('document_id')
 const readbackPath = ref(''), readbackIdPath = ref('request_id'), toolFault = ref(false)
 const extraBody = ref('')
-const paid = ref(false), cost = ref<number | string>('')
+const paid = ref(protocol.value === 'dify'), cost = ref<number | string>('')
 const proof = ref<Challenge>(), stage = ref<'address' | 'verify'>('address')
 const busy = ref(false), error = ref('')
+const difySchema = ref<DifyDiscovery>(), discoveryError = ref(''), manualDify = ref(false)
+const difyValues = ref<Record<string, InputValue>>({})
+const difySection = ref<HTMLFieldSetElement>()
+const difyFields = computed(() => difySchema.value?.status === 'available' ? difySchema.value.fields : [])
 let active = true
+const addressInput = ref<HTMLInputElement>()
+const difyAddress = computed(() => {
+  try {
+    const address = new URL(endpoint.value.trim())
+    if (address.protocol !== 'https:' || address.port || address.username || address.password) return
+    if (address.hostname === 'udify.app' && /^\/(?:agent|chat)\/[^/]+\/?$/.test(address.pathname)) return 'share'
+    if (address.hostname === 'api.dify.ai' && /^\/v1(?:\/chat-messages|\/)?$/.test(address.pathname) &&
+      !address.search && !address.hash) return 'api'
+  } catch {
+    // The URL input handles incomplete or invalid addresses.
+  }
+})
+const showDifySuggestion = computed(() => difyAddress.value === 'share' ||
+  (difyAddress.value === 'api' && protocol.value !== 'dify'))
 const mapped = computed(() => protocol.value !== 'agentchaos-http-1')
-const managedDify = computed(() => protocol.value === 'dify' &&
-  /^https:\/\/api\.dify\.ai\/v1(?:\/chat-messages|\/)?$/.test(endpoint.value.trim()))
+const managedDify = computed(() => protocol.value === 'dify' && difyAddress.value === 'api')
 const placeholders: Record<Protocol, string> = {
   'http-json': 'https://agent.example.com/chat',
-  'dify': 'https://api.dify.ai/v1',
+  'dify': DIFY_API_ADDRESS,
   'agentchaos-http-1': 'https://agent.example.com/agentchaos/v1',
 }
 const canVerify = computed(() => props.enabled && proof.value && name.value.trim() &&
   /^[a-zA-Z0-9._-]{1,64}$/.test(revision.value.trim()) && /^[!-~]{16,512}$/.test(token.value) &&
   (!paid.value || (Number(cost.value) >= 0.000001 && Number(cost.value) <= 0.1)))
+const canSubmitDify = computed(() => manualDify.value || (difySchema.value?.status === 'available' &&
+  difyFields.value.every(field => validValue(field, difyValues.value[field.variable]))))
 const submitDisabled = computed(() => busy.value || !props.enabled ||
-  (stage.value === 'address' ? !endpoint.value.trim() : !canVerify.value))
+  (stage.value === 'address' ? !endpoint.value.trim() || difyAddress.value === 'share'
+    : !canVerify.value || (protocol.value === 'dify' && !canSubmitDify.value)))
 const submitLabel = computed(() => stage.value === 'address'
   ? (managedDify.value ? '继续配置' : '获取域名验证记录')
   : (protocol.value === 'http-json' ? '验证域名并登记' : '验证并接入'))
 defineExpose({ busy, submitDisabled, submitLabel })
 
 watch(protocol, kind => {
-  endpoint.value = kind === 'dify' ? 'https://api.dify.ai/v1' : ''
-  token.value = ''
+  endpoint.value = kind === 'dify' ? DIFY_API_ADDRESS : ''
   if (kind === 'dify') paid.value = true
 }, { flush: 'sync' })
-watch([endpoint, protocol], () => { proof.value = undefined; stage.value = 'address'; error.value = '' }, { flush: 'sync' })
+function resetDifyInputs() {
+  difySchema.value = undefined
+  manualDify.value = false
+  difyValues.value = {}
+  discoveryError.value = ''
+}
+watch([endpoint, protocol], ([, kind], [, prior]) => {
+  proof.value = undefined
+  token.value = ''
+  stage.value = 'address'
+  error.value = ''
+  resetDifyInputs()
+  if (kind === 'dify' || prior === 'dify') extraBody.value = ''
+}, { flush: 'sync' })
+watch(token, (_, prior) => {
+  if (protocol.value === 'dify' && prior) {
+    resetDifyInputs()
+    extraBody.value = ''
+  }
+}, { flush: 'sync' })
+watch(workspace.authorization, () => {
+  token.value = ''
+  proof.value = undefined
+  stage.value = 'address'
+  busy.value = false
+  extraBody.value = ''
+  error.value = ''
+  resetDifyInputs()
+}, { flush: 'sync' })
 onBeforeUnmount(() => { active = false; token.value = '' })
 
-function mappings() {
-  let fields = {}
-  if (extraBody.value.trim()) {
-    const parsed: unknown = JSON.parse(extraBody.value)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('附加字段需填写一个 JSON 对象。')
-    fields = parsed
+function useDifyAddress() {
+  protocol.value = 'dify'
+  endpoint.value = DIFY_API_ADDRESS
+  addressInput.value?.focus()
+}
+
+function bodyFields() {
+  if (!extraBody.value.trim()) return {}
+  const parsed: unknown = JSON.parse(extraBody.value, (_key, value: unknown) => {
+    if (protocol.value === 'dify' && typeof value === 'number' && !validNumber(value)) {
+      throw new Error('请使用有限、可准确表示的 JSON 数字。')
+    }
+    return value
+  })
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('附加字段需填写一个 JSON 对象。')
+  const fields = parsed as Record<string, unknown>
+  if (protocol.value === 'dify' && Object.hasOwn(fields, 'inputs') &&
+    (!fields.inputs || typeof fields.inputs !== 'object' || Array.isArray(fields.inputs))) {
+    throw new Error('Dify inputs 需填写 JSON 对象。')
+  }
+  return fields
+}
+function validNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
+}
+function validValue(field: DifyField, value: unknown): value is InputValue {
+  if (field.type === 'checkbox') return typeof value === 'boolean'
+  if (field.type === 'number') return validNumber(value)
+  if (field.type === 'select') return typeof value === 'string' && field.options?.includes(value) === true
+  return typeof value === 'string' && !!value.trim() && Array.from(value).length <= (field.max_length ?? 4096)
+}
+function guidedInputs() {
+  return Object.fromEntries(difyFields.value.flatMap(field => {
+    const value = difyValues.value[field.variable]
+    return validValue(field, value) ? [[field.variable, value]] : []
+  }))
+}
+function mappings(preview = false) {
+  let fields = preview ? {} : bodyFields()
+  if (protocol.value === 'dify' && !preview && !manualDify.value && difyFields.value.length) {
+    fields = { ...fields, inputs: { ...fields.inputs as Record<string, unknown> | undefined, ...guidedInputs() } }
   }
   return {
     ...(protocol.value === 'http-json' ? {
@@ -71,10 +160,75 @@ function mappings() {
   }
 }
 
+function connection(preview = false) {
+  return {
+    endpoint: endpoint.value.trim(), protocol: protocol.value, name: name.value.trim(), revision: revision.value.trim(),
+    access_token: token.value, cost_upper_microusd: paid.value ? Math.round(Number(cost.value) * 1e6) : 0,
+    ...(mapped.value ? { http: mappings(preview) } : {}),
+    ...(!preview && protocol.value === 'dify' && !manualDify.value && difySchema.value?.status === 'available'
+      ? { expected_inputs_hash: difySchema.value.schema_hash } : {}),
+  }
+}
+
+function useManualInputs(values = guidedInputs()) {
+  if (!manualDify.value && Object.keys(values).length) {
+    const fields = bodyFields()
+    extraBody.value = JSON.stringify({ ...fields, inputs: { ...fields.inputs as Record<string, unknown> | undefined, ...values } }, null, 2)
+  }
+  manualDify.value = true
+}
+function useGuidedInputs() {
+  try {
+    const typed = bodyFields().inputs as Record<string, unknown> | undefined
+    for (const field of difyFields.value) {
+      const value = typed && Object.hasOwn(typed, field.variable) ? typed[field.variable] : undefined
+      if (validValue(field, value)) difyValues.value[field.variable] = value
+    }
+    error.value = ''
+    manualDify.value = false
+  } catch (e) { error.value = e instanceof SyntaxError ? '请修正 JSON 后再切换到表单。' : (e as Error).message }
+}
+
+async function discoverInputs() {
+  if (protocol.value !== 'dify' || !canVerify.value || busy.value) return
+  const identity = workspace.authorization.value, address = endpoint.value, credential = token.value
+  const current = () => active && workspace.authorization.value === identity && protocol.value === 'dify' &&
+    endpoint.value === address && token.value === credential
+  busy.value = true; error.value = ''; discoveryError.value = ''
+  try {
+    const result = await workspacePost<DifyDiscovery>('/external-agents/self-service/dify-inputs', connection(true), identity, 40000)
+    if (!current()) return
+    if (!result || !/^[a-f0-9]{64}$/.test(result.schema_hash) ||
+      (result.status === 'available' ? !Array.isArray(result.fields) : result.status !== 'unavailable')) {
+      throw new Error('Invalid input discovery response')
+    }
+    const previous = guidedInputs()
+    difySchema.value = result
+    if (result.status === 'available') {
+      difyValues.value = Object.fromEntries(result.fields.map(field => {
+        const value = Object.hasOwn(previous, field.variable) ? previous[field.variable] : undefined
+        return [field.variable, validValue(field, value) ? value : '']
+      }))
+    } else useManualInputs(previous)
+  } catch (e) {
+    if (!current()) return
+    useManualInputs()
+    difySchema.value = undefined
+    discoveryError.value = e instanceof WorkspaceHttpError ? e.message : '暂时无法读取应用配置。'
+  } finally {
+    if (current()) {
+      busy.value = false
+      await nextTick()
+      if (current()) difySection.value?.querySelector<HTMLElement>('[data-dify-value]')?.focus()
+    }
+  }
+}
+
 async function submit() {
-  if (busy.value || !props.enabled) return
+  if (submitDisabled.value) return
   const identity = workspace.authorization.value
   const current = () => active && workspace.authorization.value === identity
+  if (managedDify.value && stage.value === 'address') endpoint.value = DIFY_API_ADDRESS
   const address = { endpoint: endpoint.value.trim(), protocol: protocol.value }
   error.value = ''; busy.value = true
   try {
@@ -82,15 +236,13 @@ async function submit() {
       const result = await workspacePost<Challenge>('/external-agents/self-service/challenge', address, identity)
       if (current()) { proof.value = result; stage.value = 'verify' }
     } else if (canVerify.value) {
-      const result = await workspacePost<{ registered_id: string; version_id: number }>('/external-agents/self-service/connect', {
-        ...address, name: name.value.trim(), revision: revision.value.trim(),
-        access_token: token.value, cost_upper_microusd: paid.value ? Math.round(Number(cost.value) * 1e6) : 0,
-        ...(mapped.value ? { http: mappings() } : {}),
-      }, identity, 40000)
+      const result = await workspacePost<{ registered_id: string; version_id: number }>('/external-agents/self-service/connect', connection(), identity, 40000)
       if (current()) { token.value = ''; emit('registered', result.registered_id, result.version_id) }
     }
   } catch (e) {
-    if (current()) error.value = e instanceof SyntaxError ? '附加字段的 JSON 格式有误。' : (e as Error).message
+    if (current()) error.value = e instanceof SyntaxError
+      ? (protocol.value === 'dify' ? 'Dify inputs 的 JSON 格式有误。' : '附加字段的 JSON 格式有误。')
+      : (e as Error).message
   } finally {
     if (current()) busy.value = false
   }
@@ -107,9 +259,18 @@ async function submit() {
       </label>
     </fieldset>
     <label>Agent 服务地址
-      <input v-model="endpoint" type="url" autocomplete="url" maxlength="420"
+      <input ref="addressInput" v-model="endpoint" type="url" autocomplete="url" maxlength="420"
+        :aria-describedby="showDifySuggestion ? 'dify-address-hint' : undefined"
         :placeholder="placeholders[protocol]" required :disabled="busy" />
     </label>
+    <div v-if="showDifySuggestion" class="dify-address-suggestion">
+      <p id="dify-address-hint" role="status">{{ difyAddress === 'share'
+        ? '这是 Dify 分享页。请使用 Dify API 地址接入。'
+        : '这是 Dify Cloud API 地址。选择 Dify 可自动配置回复格式。' }}</p>
+      <ElButton size="small" :disabled="busy || !enabled" @click="useDifyAddress">
+        {{ protocol === 'dify' ? '使用 Dify API 地址' : '切换到 Dify' }}
+      </ElButton>
+    </div>
     <template v-if="stage === 'verify' && proof">
       <div v-if="!proof.managed" class="dns-panel" role="region" aria-label="域名验证">
         <p>在域名管理面板添加以下 TXT 记录。</p>
@@ -140,8 +301,8 @@ async function submit() {
         </div>
         <label v-if="sessionMode === 'history'">历史字段<input v-model="historyField" maxlength="64" required /></label>
       </fieldset>
-      <details v-if="mapped" class="connection-details">
-        <summary>检索、业务查证与附加字段</summary>
+      <details v-if="mapped && !managedDify" class="connection-details">
+        <summary>{{ protocol === 'dify' ? '业务查证与工具故障' : '检索、业务查证与附加字段' }}</summary>
         <fieldset :disabled="busy" aria-label="证据配置">
           <div v-if="protocol === 'http-json'" class="self-row">
             <label>检索来源列表路径<input v-model="retrievalPath" maxlength="160" placeholder="metadata.documents" /></label>
@@ -153,7 +314,7 @@ async function submit() {
           </div>
           <label v-if="!managedDify" class="check-line"><input v-model="toolFault" type="checkbox" />测试工具支持接收故障请求</label>
           <p v-if="toolFault && !managedDify"><code>X-AgentChaos-Test-Fault: tool_error</code></p>
-          <label>附加请求字段<textarea v-model="extraBody" rows="2" maxlength="4096" placeholder='例如 {"inputs":{"language":"zh"}}' /></label>
+          <label v-if="protocol !== 'dify'">附加请求字段<textarea v-model="extraBody" rows="2" maxlength="4096" placeholder='例如 {"inputs":{"language":"zh"}}' /></label>
         </fieldset>
       </details>
       <div class="self-row">
@@ -162,6 +323,48 @@ async function submit() {
           <input v-model.number="cost" type="number" min="0.000001" max="0.1" step="0.000001" required :disabled="busy" />
         </label>
       </div>
+      <fieldset v-if="protocol === 'dify'" ref="difySection" class="dify-inputs" :disabled="busy">
+        <legend>Dify 应用输入</legend>
+        <div class="dify-actions">
+          <ElButton :disabled="!canVerify || busy" @click="discoverInputs">
+            {{ difySchema || discoveryError ? '重新识别字段' : '识别必填字段' }}
+          </ElButton>
+          <ElButton v-if="!manualDify" text type="primary" @click="useManualInputs()">手动填写 inputs</ElButton>
+          <ElButton v-else-if="difySchema?.status === 'available'" text type="primary" @click="useGuidedInputs">使用字段表单</ElButton>
+        </div>
+        <p v-if="discoveryError" role="alert">字段识别未完成。{{ discoveryError }}可先填写 JSON，保存时会再次验证密钥。</p>
+        <p v-else-if="difySchema?.status === 'unavailable'" role="status">
+          {{ difySchema.reason === 'unsupported_field' ? '应用含自动表单暂不支持的必填字段，请手动填写 inputs。'
+            : 'Dify 未返回可可靠识别的字段定义，请手动填写 inputs。' }}
+        </p>
+        <p v-else-if="difySchema?.status === 'available' && !difyFields.length" role="status">应用配置未声明必填字段。</p>
+        <p v-else-if="!difySchema && !manualDify">填好服务信息和密钥后，可读取应用的必填字段。</p>
+        <template v-if="manualDify">
+          <label>手动配置 inputs（JSON）
+            <textarea v-model="extraBody" data-dify-value rows="3" maxlength="4096" spellcheck="false"
+              placeholder='{"inputs":{"department":"客服"}}' aria-describedby="dify-json-help" />
+          </label>
+          <p id="dify-json-help">按 Dify 应用的字段要求填写。确认无需传值时可留空。</p>
+        </template>
+        <template v-else-if="difyFields.length">
+          <p role="status">识别到 {{ difyFields.length }} 个必填字段。请填写测试值。</p>
+          <label v-for="field in difyFields" :key="field.variable">
+            <span class="dify-field-label">{{ field.label }} <code v-if="field.label !== field.variable">{{ field.variable }}</code></span>
+            <textarea v-if="field.type === 'paragraph'" :value="difyValues[field.variable] as string"
+              @input="difyValues[field.variable] = ($event.target as HTMLTextAreaElement).value" data-dify-value
+              rows="2" :maxlength="field.max_length ?? 4096" required />
+            <select v-else-if="field.type === 'select'" v-model="difyValues[field.variable]" data-dify-value required>
+              <option value="" disabled>请选择</option>
+              <option v-for="option in field.options" :key="option" :value="option">{{ option }}</option>
+            </select>
+            <select v-else-if="field.type === 'checkbox'" v-model="difyValues[field.variable]" data-dify-value required>
+              <option value="" disabled>请选择</option><option :value="true">是</option><option :value="false">否</option>
+            </select>
+            <input v-else-if="field.type === 'number'" v-model.number="difyValues[field.variable]" data-dify-value type="number" step="any" required />
+            <input v-else v-model="difyValues[field.variable]" data-dify-value :maxlength="field.max_length ?? 4096" required />
+          </label>
+        </template>
+      </fieldset>
     </template>
     <p v-if="error" role="alert" class="evidence-error">{{ error }}</p>
   </form>
@@ -181,11 +384,21 @@ async function submit() {
 }
 .self-form :is(input, select, textarea):focus-visible { outline: 2px solid var(--ac-link); outline-offset: -2px; }
 .dns-panel, .self-row { display: grid; gap: 10px; }
-.dns-panel { background: var(--ac-surface-raised); padding: 12px; border-radius: 8px; }
+.dns-panel, .dify-address-suggestion { background: var(--ac-surface-raised); padding: 12px; border-radius: 8px; }
+.dify-address-suggestion { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; justify-content: space-between; }
 .self-row { grid-template-columns: repeat(2,minmax(0,1fr)); }
 .self-form .protocol-picker { display:flex; flex-wrap:wrap; align-items:center; gap: 8px 16px; }
 .self-form .protocol-picker label, .self-form .check-line { display: flex; align-items: center; gap:6px; cursor:pointer; min-height:32px; }
 .connection-details summary { cursor: pointer; color: var(--ac-link); font-size: 13px; padding-block: 4px; }
 .connection-details fieldset { margin-top: 8px; }
-@media (max-width: 540px) { .self-row { grid-template-columns: 1fr; } }
+.dify-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.dify-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.dify-field-label { overflow-wrap: anywhere; }
+.dify-field-label code { color: var(--ac-muted); font-weight: 400; }
+.dify-inputs p[role="alert"] { color: var(--ac-danger); }
+@media (max-width: 540px) {
+  .self-row { grid-template-columns: 1fr; }
+  .self-form .dify-inputs :is(input, select, textarea) { min-height: 44px; font-size: 16px; }
+  .dify-actions :deep(.el-button) { min-height: 44px; }
+}
 </style>

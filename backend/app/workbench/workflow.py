@@ -14,8 +14,11 @@ from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
 from app.core.deployment import database_binding, execution_fingerprint, source_fingerprint
 from app.core.model_access import require_model_call
+from app.executors.control import advisory
 from app.executors.service import RunService, frozen_case
 from app.external.registry import entry_for, is_external
+from app.hosted import MODE as HOSTED_MODE
+from app.hosted import is_hosted
 from app.models import TargetVersion, TestCase, TestRun
 from app.schemas.runs import CreateRun
 from app.schemas.workflow import RunPlan
@@ -43,6 +46,12 @@ def differences(before, after, prefix=""):
         elif a != b:
             changes.append({"field": field, "before": a, "after": b})
     return changes
+
+
+def gateway_mode(adapter_type, default):
+    if is_hosted(adapter_type):
+        return HOSTED_MODE
+    return "external_http" if is_external(adapter_type) else default
 
 
 class WorkflowService:
@@ -143,9 +152,7 @@ class WorkflowService:
             else []
         )
         if source and plan.action == "rerun":
-            expected_mode = (
-                "external_http" if is_external(source.get("adapter_type")) else self.mode
-            )
+            expected_mode = gateway_mode(source.get("adapter_type"), self.mode)
             if delta or source["gateway_modes"] and source["gateway_modes"] != [expected_mode]:
                 raise AgentError(
                     "rerun_conditions_changed",
@@ -154,7 +161,12 @@ class WorkflowService:
                 )
         with Session(self.engine) as session:
             workbench._identity(session, owner)
-            if self.mode == "real_provider" and plan.configuration.budgets.agent_microusd <= 0:
+            version = session.get(TargetVersion, plan.configuration.target_version_id)
+            hosted = bool(version and is_hosted(version.model_config_json.get("adapter_type")))
+            if (
+                not hosted and self.mode == "real_provider"
+                and plan.configuration.budgets.agent_microusd <= 0
+            ):
                 raise AgentError(
                     "run_budget_required",
                     "本次运行预算必须大于0；0表示禁止模型调用。原配置为0时，请复制并修改预算后再创建。",
@@ -199,9 +211,13 @@ class WorkflowService:
             _, manifest, _, _ = RunService(self.engine, self.settings).prepare_configuration(
                 session, owner, plan.configuration, "preview"
             )
-            if self.mode == "real_provider" and not is_external(manifest.get("adapter_type")):
+            if self.mode == "real_provider" and not (
+                is_external(manifest.get("adapter_type")) or hosted
+            ):
                 require_model_call(session, owner)
-            if self.mode == "offline_test_double" and is_external(manifest.get("adapter_type")):
+            if self.mode == "offline_test_double" and (
+                is_external(manifest.get("adapter_type")) or hosted
+            ):
                 raise AgentError(
                     "external_offline_not_allowed", "离线模型执行器不会连接外部服务。", 409
                 )
@@ -216,7 +232,8 @@ class WorkflowService:
             else ["api", "mysql", "schema", "redis", "checkpoints", "version"]
         )
         external = bool(manifest and is_external(manifest.get("adapter_type")))
-        if external:
+        hosted = bool(manifest and is_hosted(manifest.get("adapter_type")))
+        if hosted or external:
             # The chosen target is validated separately; no dependency on booking checkpoints,
             # DeepSeek credentials or its separate authorization ledger is implied.
             required = [
@@ -224,7 +241,7 @@ class WorkflowService:
                 for c in required
                 if c not in {"version", "checkpoints", "credential", "executor_budget"}
             ]
-            if plan.dispatch == "ready":
+            if external and plan.dispatch == "ready":
                 from app.external.http_port import HttpPort
                 from app.external.runner import request
                 from app.external.schema import HttpEntry
@@ -263,6 +280,15 @@ class WorkflowService:
                     )
                 )
                 required = [*required, "external_target"]
+        if hosted:
+            from app.services.readiness import observation
+
+            report.checks.append(observation(
+                "hosted_model", "个人模型连接", "ready", "hosted_model_configured",
+                "个人凭据、版本及调用权限已核对。模型商在实际调用时返回结果。",
+                "核对个人账户的模型、用量及上限。",
+            ))
+            required = [*required, "hosted_model"]
         if self.mode == "offline_test_double" and plan.dispatch == "ready":
             required = [x for x in required if x not in ("credential", "executor_budget")]
         by_id = {c.id: c for c in report.checks}
@@ -277,7 +303,7 @@ class WorkflowService:
             blocked.append("worker")
         return report, list(dict.fromkeys(blocked))
 
-    async def preview(self, owner, plan):
+    async def preview(self, owner, plan, *, trial=None):
         source, delta, manifest = self.validate(owner, plan)
         report, blockers = await self.observe(plan, manifest, owner=owner)
         identifier = secrets.token_hex(32)
@@ -289,13 +315,12 @@ class WorkflowService:
             "source_manifest_hash": source["source_manifest_hash"] if source else None,
             "differences": delta,
             "dispatch": plan.dispatch,
-            "declared_gateway_mode": "external_http"
-            if is_external(manifest.get("adapter_type"))
-            else self.mode,
+            "declared_gateway_mode": gateway_mode(manifest.get("adapter_type"), self.mode),
             "queue_deadline": (
                 now + timedelta(seconds=plan.configuration.limits.timeout_seconds)
             ).isoformat(),
             "source_modes": source["gateway_modes"] if source else [],
+            **({"trial": trial} if trial else {}),
         }
         record = {
             "owner": owner,
@@ -320,7 +345,8 @@ class WorkflowService:
             "configuration": plan.configuration.model_dump(mode="json"),
             "effective_limits": manifest["limits"],
             "workflow": context,
-            "mode_label": "外部 HTTP 对话服务"
+            "mode_label": "个人模型账户"
+            if is_hosted(manifest.get("adapter_type")) else "外部 HTTP 对话服务"
             if is_external(manifest.get("adapter_type"))
             else "明确离线受控模型"
             if self.mode == "offline_test_double"
@@ -330,7 +356,7 @@ class WorkflowService:
             else "预检不执行模型或工具；创建时重新检查，实际执行仍受租约、确认与预算保护。",
         }
 
-    async def commit(self, owner, body):
+    async def commit(self, owner, body, *, trial_approved=False, authorize=None):
         with Session(self.engine) as session:
             WorkbenchService(self.engine, self.settings)._identity(session, owner)
             existing = session.scalar(
@@ -345,12 +371,16 @@ class WorkflowService:
                         "请求标识已用于另一份配置，请先查证原创建回执。",
                         409,
                     )
+                self.check_approval(existing.manifest_json["workflow"], trial_approved)
+                if authorize:
+                    authorize()
                 return {"run_id": existing.run_uuid, "receipt_reused": True}
         with self.client() as client:
             raw = client.get(self.key(owner, body.plan_id))
         if not raw:
             raise AgentError("run_plan_expired", "预检不存在或已过期，请重新核对配置。", 409)
         record = json.loads(raw)
+        self.check_approval(record["workflow"], trial_approved)
         if record["owner"] != owner or record["request"]["configuration"]["request_id"] != str(
             body.request_id
         ):
@@ -371,7 +401,58 @@ class WorkflowService:
             )
         if datetime.fromisoformat(record["workflow"]["queue_deadline"]) <= datetime.now(UTC):
             raise AgentError("run_queue_expired", "本次排队有效期已过，请重新核对。", 409)
+        workflow = record["workflow"]
+        if trial_approved:
+            workflow["trial"] = {**workflow["trial"], "approved_by": owner}
+
+        def verify_approval():
+            self.require_live_trial_plan(owner, body)
+            if authorize:
+                authorize()
+
         identifier = RunService(self.engine, self.settings).create(
-            owner, plan.configuration, workflow=record["workflow"]
+            owner, plan.configuration, workflow=workflow,
+            expected_configuration_hash=record["configuration_hash"],
+            approval=verify_approval if trial_approved else None,
         )
         return {"run_id": identifier, "receipt_reused": False}
+
+    @staticmethod
+    def check_approval(workflow, trial_approved):
+        if bool(workflow.get("trial")) != trial_approved:
+            raise AgentError(
+                "trial_approval_required", "该运行由原助手指令创建，请查阅原回执。", 409
+            )
+
+    def require_live_trial_plan(self, owner, body):
+        with self.client() as client:
+            raw = client.get(self.key(owner, body.plan_id))
+        if raw:
+            active = json.loads(raw)
+            if (
+                active["owner"] == owner and active["workflow"].get("trial")
+                and active["request"]["configuration"]["request_id"] == str(body.request_id)
+                and datetime.fromisoformat(active["expires_at"]) > datetime.now(UTC)
+            ):
+                return
+        raise AgentError("trial_plan_expired", "原运行预检已过期。", 409)
+
+    def resolve_trial(self, owner, body):
+        # A lost HTTP response can race a commit. Serialize the absence check with creation.
+        with advisory(self.engine, "create:" + str(body.request_id)) as connection:
+            with Session(connection) as session:
+                WorkbenchService(self.engine, self.settings)._identity(session, owner)
+                existing = session.scalar(
+                    select(TestRun).where(TestRun.run_uuid == str(body.request_id))
+                )
+                if existing:
+                    context = existing.manifest_json.get("workflow") or {}
+                    if (existing.created_by != owner or not context.get("trial")
+                            or context.get("plan_id") != body.plan_id):
+                        raise AgentError("trial_not_found", "找不到这次操作的运行回执。", 404)
+                    return {"state": "created", "run_id": existing.run_uuid}
+            try:
+                self.require_live_trial_plan(owner, body)
+            except AgentError:
+                return {"state": "expired", "run_id": None}
+            return {"state": "pending", "run_id": None}

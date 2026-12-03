@@ -131,7 +131,7 @@ defineExpose({ refresh: () => void load(), loading })
         <ElOption label="近 30 天" value="30" />
         <ElOption label="近 90 天" value="90" />
       </ElSelect>
-      <ElButton native-type="submit" :disabled="loading">筛选</ElButton>
+      <ElButton native-type="submit" :icon="Search" :disabled="loading">筛选</ElButton>
     </form>
     <div v-if="account" class="login-audit-account">
       <ElTag closable disable-transitions @close="emit('clearAccount')">账号 {{ account.username }}</ElTag>
@@ -164,7 +164,7 @@ defineExpose({ refresh: () => void load(), loading })
               <span class="audit-mobile-label">浏览器与系统</span>{{ row.browser }}<small v-if="row.platform">{{ row.platform }}</small>
             </td>
             <td class="audit-action" role="cell">
-              <ElButton link type="primary" :aria-label="`查看登录明细 · ${row.username ?? '未知账号'}`" @click="showDetail(row)">查看</ElButton>
+              <ElButton class="login-audit-open" :aria-label="`查看登录明细 · ${row.username ?? '未知账号'}`" @click="showDetail(row)">查看明细</ElButton>
             </td>
           </tr>
         </tbody>
@@ -193,23 +193,23 @@ defineExpose({ refresh: () => void load(), loading })
 </template>
 
 <style scoped>
-.login-audit { display: grid; gap: 12px; min-width: 0; }
+.login-audit { container-type: inline-size; display: grid; gap: 12px; min-width: 0; }
 .login-audit-filters { display: grid; grid-template-columns: minmax(180px, 1fr) 128px 132px auto; gap: 10px; max-width: 740px; align-items: stretch; }
 .login-audit-account { display: flex; }
-.login-audit-results { min-width: 0; border: 1px solid var(--ac-border); border-radius: 10px; }
+.login-audit-results { min-width: 0; border: 1px solid var(--ac-border); border-radius: 11px; }
 .login-audit-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 13px; text-align: start; }
 .login-audit-table th, .login-audit-table td { padding: 11px 12px; text-align: start; vertical-align: middle; overflow-wrap: anywhere; }
 .login-audit-table th { background: var(--ac-surface-soft); color: var(--ac-muted); font-weight: 600; }
 .login-audit-table th:nth-child(1) { width: 15%; border-start-start-radius: 10px; }
 .login-audit-table th:nth-child(2) { width: 13%; }
 .login-audit-table th:nth-child(3) { width: 21%; }
-.login-audit-table th:nth-child(4) { width: 24%; }
+.login-audit-table th:nth-child(4) { width: 20%; }
 .login-audit-table th:nth-child(5) { width: 18%; }
-.login-audit-table th:last-child { width: 9%; border-start-end-radius: 10px; }
+.login-audit-table th:last-child { width: 13%; border-start-end-radius: 10px; }
 .login-audit-table td { border-top: 1px solid var(--ac-border); }
 .login-audit-table td small, .login-audit-table th small { display: block; margin-top: 3px; color: var(--ac-muted); font-size: 11px; }
 .login-audit-table time { font-variant-numeric: tabular-nums; }
-.login-audit-table .el-button.is-link { min-width: 42px; padding-inline: 4px; }
+.login-audit-open { min-height: 29px; padding-inline: 7px; font-size: 12px; }
 .audit-mobile-label { display: none; }
 .login-audit-empty { margin: 0; padding: 32px 12px; color: var(--ac-muted); text-align: center; }
 .login-audit-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-height: 36px; color: var(--ac-muted); font-size: 12px; }
@@ -219,11 +219,11 @@ defineExpose({ refresh: () => void load(), loading })
 .login-audit-detail dt { color: var(--ac-muted); }
 .login-audit-detail dd { margin: 0; overflow-wrap: anywhere; }
 .login-audit-detail .login-agent { padding: 8px; border-radius: 6px; background: var(--ac-surface-soft); font-size: 12px; }
-@media (max-width: 900px) {
+@container (max-width: 790px) {
   .login-audit-filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
   .login-audit-filters > :first-child { grid-column: 1 / -1; }
 }
-@media (max-width: 860px) {
+@container (max-width: 740px) {
   .login-audit-table, .login-audit-table tbody { display: block; }
   .login-audit-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .login-audit-table tbody tr {
@@ -242,5 +242,9 @@ defineExpose({ refresh: () => void load(), loading })
   .audit-client { grid-area: client; }
   .audit-action { grid-area: action; justify-self: end; }
   .audit-mobile-label { display: block; margin-bottom: 2px; color: var(--ac-muted); font-size: 11px; }
+}
+@media (max-width: 760px) {
+  .login-audit :deep(.el-button), .login-audit :deep(.el-input__wrapper), .login-audit :deep(.el-select__wrapper) { min-height: 44px; }
+  .login-audit :deep(input), .login-audit :deep(.el-select__wrapper) { font-size: 16px; }
 }
 </style>
