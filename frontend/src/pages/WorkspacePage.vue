@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OfflineDemoLink from '../components/OfflineDemoLink.vue'
 import { targetDisplayName } from '../types/workbench'
 import InfoHint from '../components/InfoHint.vue'
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
@@ -102,6 +103,7 @@ async function load(reset = false) {
   try {
     if (section.value === 'overview') {
       const data = await evidenceGet<Overview>('/workbench/overview', header)
+      if (token !== generation) return
       const recent = await evidenceGet<Page<RunRow>>('/workbench/runs?limit=5', header)
       if (token !== generation) return
       workspace.overview.value = data; runs.value = recent
@@ -198,6 +200,7 @@ onBeforeUnmount(() => generation++)
             <p>选好对象版本和开发用例，预检后即可创建运行。</p>
             <div class="overview-command-actions">
               <ElButton :icon="Plus" type="primary" :loading="busy" @click="openCreate">新建运行</ElButton>
+              <OfflineDemoLink />
               <RouterLink class="ac-action" to="/environment"><component :is="moduleIcons.environment" aria-hidden="true" />检查工程环境</RouterLink>
             </div>
           </div>

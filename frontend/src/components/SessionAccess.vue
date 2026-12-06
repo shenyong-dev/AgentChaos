@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import InfoHint from './InfoHint.vue'
+import OfflineDemoLink from './OfflineDemoLink.vue'
 import SignInArtwork from './SignInArtwork.vue'
 import ThemeToggle from './ThemeToggle.vue'
 import { computed, nextTick, ref } from 'vue'
@@ -11,6 +12,7 @@ import { ArrowRight, Eye, EyeOff, LockKeyhole, LogOut, TriangleAlert, UserRound 
 import { session, loginSession, logoutSession, restoreSession } from '../api/session'
 
 const brandIcon = `${import.meta.env.BASE_URL}favicon.svg?v=ac2`
+const teamCloud = import.meta.env.VITE_DEPLOYMENT_MODE === 'team'
 const username = ref(''), password = ref(''), busy = ref(false), error = ref(''), revealed = ref(false)
 const passwordField = ref<InstanceType<typeof ElInput>>()
 const signedOut = computed(() => session.message.value === '已退出登录。')
@@ -88,6 +90,7 @@ async function logout() {
         <p class="sign-in-announcement" role="status">{{ busy ? '正在验证账号' : '' }}</p>
       </div>
       <footer class="sign-in-footer">
+        <OfflineDemoLink v-if="!teamCloud" />
         <div class="sign-in-session"><InfoHint label="登录会话" text="登录时间与账号权限由服务端核对。退出后会关闭服务端会话。" /><span aria-hidden="true">登录会话</span></div>
         <ElButton v-if="session.ready.value && session.message.value && !signedOut && !error" class="sign-in-retry" text @click="restoreSession">重试恢复会话</ElButton>
       </footer>

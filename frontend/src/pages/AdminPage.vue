@@ -242,8 +242,8 @@ onMounted(() => void load())
               <section v-if="section === 'accounts' && summary" class="model-call-policy" aria-label="模型调用权限">
                 <span class="admin-policy-icon"><Cpu aria-hidden="true" /></span>
                 <div class="admin-policy-copy">
-                  <h3>真实模型调用</h3>
-                  <p>适用于场地预约、模拟退款和批量测试。全局与账号均开启后才可发起新调用。</p>
+                  <h3>平台模型调用</h3>
+                  <p>使用平台模型的测试须同时开启全局和账号授权。个人模型测试使用成员保存的厂商密钥。</p>
                   <small v-if="!summary.interactive_configured || !summary.batch_configured">
                     {{ !summary.interactive_configured && !summary.batch_configured ? '对话和批量测试的模型配置尚未就绪。' : !summary.interactive_configured ? '对话测试的模型配置尚未就绪。' : '批量测试的模型配置尚未就绪。' }}
                   </small>

@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElDrawer } from 'element-plus'
 import 'element-plus/es/components/drawer/style/css'
 import { CircleHelp, Menu, PanelLeftClose, PanelLeftOpen } from '@lucide/vue'
 import AppSidebar from './components/AppSidebar.vue'
 import QuickNavigate from './components/QuickNavigate.vue'
 import ThemeToggle from './components/ThemeToggle.vue'
+import PersonalModelSetup from './components/PersonalModelSetup.vue'
 import SessionAccess from './components/SessionAccess.vue'
-import { session, startSession } from './api/session'
+import { restoreSession, session, startSession } from './api/session'
 import { accessible, groupsFor, navigationPath, pageTitle } from './navigation'
 import { guideNotice, openGuide } from './guidance'
 import './copilotHistory'
@@ -16,7 +17,10 @@ const PageGuidance = defineAsyncComponent(() => import('./components/PageGuidanc
 const AssistantWindow = defineAsyncComponent(() => import('./components/AssistantWindow.vue'))
 const BasicHome = defineAsyncComponent(() => import('./pages/BasicHome.vue'))
 const route = useRoute()
+const router = useRouter()
+const offlineDemo = computed(() => route.name === 'offline-demo')
 const basic = computed(() => session.identity.value?.role === 'user')
+const personalModels = computed(() => ['user', 'operator', 'admin'].includes(session.identity.value?.role ?? ''))
 const administration = computed(() => route.matched.some(record => record.path === '/admin'))
 const currentPath = computed(() => administration.value ? '/admin' : route.path)
 const permitted = computed(() => accessible(currentPath.value, session.identity.value?.role))
@@ -24,7 +28,10 @@ const showSignIn = computed(() => !session.identity.value && route.path !== '/en
 const locationTitle = computed(() => pageTitle(currentPath.value, session.identity.value?.role))
 const locationIcon = computed(() => groupsFor(session.identity.value?.role).flatMap(group => group.items)
   .find(item => item.path === navigationPath(currentPath.value))?.icon)
-startSession()
+void router.isReady().then(() => startSession(() => !offlineDemo.value))
+watch(offlineDemo, (offline, wasOffline) => {
+  if (!offline && wasOffline) void restoreSession()
+})
 const collapsed = ref(false), mobileNavigation = ref(false)
 let media: MediaQueryList | undefined
 function viewportChanged() { if (!media?.matches) mobileNavigation.value = false }
@@ -50,7 +57,8 @@ watch([() => route.fullPath, session.epoch], (_, __, cleanup) => {
 </script>
 <template>
   <a class="skip-navigation" href="#main-content">跳到主要内容</a>
-  <main v-if="showSignIn" id="main-content" class="sign-in-main" tabindex="-1">
+  <RouterView v-if="offlineDemo" />
+  <main v-else-if="showSignIn" id="main-content" class="sign-in-main" tabindex="-1">
     <SessionAccess />
   </main>
   <template v-else>
@@ -73,6 +81,7 @@ watch([() => route.fullPath, session.epoch], (_, __, cleanup) => {
             <div class="app-topbar-tools">
               <div class="app-topbar-preferences">
                 <button v-if="!basic && !administration" class="navigation-icon-button" type="button" aria-label="打开页面使用指引" title="使用指引" @click="openGuide('page')"><CircleHelp aria-hidden="true" /></button>
+                <PersonalModelSetup v-if="personalModels && permitted" :key="session.epoch.value" />
                 <ThemeToggle />
               </div>
               <SessionAccess v-if="session.identity.value" />

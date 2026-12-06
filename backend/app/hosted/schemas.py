@@ -57,6 +57,12 @@ class PublishVersion(Strict):
     model: str = Field(pattern=MODEL_PATTERN)
     temperature: float = Field(default=0.2, ge=0, le=2, allow_inf_nan=False)
     max_output_tokens: int = Field(default=512, ge=64, le=2048)
+    expected_generation: int | None = Field(default=None, ge=1)
+
+
+class QuickTestVersion(Strict):
+    model: str = Field(pattern=MODEL_PATTERN)
+    expected_generation: int = Field(ge=1)
 
 
 class SendTurn(Strict):

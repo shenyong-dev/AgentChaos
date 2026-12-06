@@ -18,6 +18,7 @@ from app.hosted.conversations import HostedConversations, conversation_view, own
 from app.hosted.schemas import (
     ConnectionChange,
     PublishVersion,
+    QuickTestVersion,
     RevokeConnection,
     SaveCase,
     SendTurn,
@@ -64,6 +65,11 @@ def version(identifier: int, request: Request, owner: Identity, service: Service
 @router.post("/versions")
 def publish(body: PublishVersion, request: Request, owner: Identity, service: Service):
     return envelope(request, service.publish(owner, body))
+
+
+@router.post("/quick-test")
+def quick_test(body: QuickTestVersion, request: Request, owner: Identity, service: Service):
+    return envelope(request, service.quick_test(owner, body))
 
 
 @router.get("/chats")

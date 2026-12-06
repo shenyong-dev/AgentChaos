@@ -5,12 +5,11 @@ import { Plus } from '@element-plus/icons-vue'
 import { moduleIcons } from '../icons'
 import { ElButton, ElDialog, ElOption, ElSelect } from 'element-plus'
 import {
-  HOSTED_OPERATORS, hostedRequest,
-  type HostedOverview, type HostedVersion, type ModelConnection, type ModelOperator,
+  HOSTED_OPERATORS, HOSTED_MODEL_ID, hostedRequest, saveHostedConnection, supportsHostedTemperature,
+  type HostedOverview, type HostedVersion, type ModelOperator,
 } from '../api/hostedAgents'
 import '../hosted.css'
 
-const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$/
 const data = ref<HostedOverview>(), apiKey = ref(''), extraModel = ref(''), added = ref<string[]>([])
 const busy = ref(false), error = ref(''), notice = ref(''), revokeOpen = ref(false)
 const editing = ref<number>(), name = ref(''), prompt = ref(''), model = ref('')
@@ -33,8 +32,9 @@ const catalogModels = computed(() => {
   })
 })
 const canPublish = computed(() => !!data.value?.vault_ready && !!data.value?.connection.connected &&
-  !!name.value.trim() && !!prompt.value.trim() && MODEL_ID.test(model.value))
+  !!name.value.trim() && !!prompt.value.trim() && HOSTED_MODEL_ID.test(model.value))
 const canSave = computed(() => !!apiKey.value.trim() && !!data.value?.vault_ready)
+const adjustableTemperature = computed(() => supportsHostedTemperature(data.value?.connection.provider ?? 'deepseek', model.value))
 
 async function refresh() {
   data.value = await hostedRequest<HostedOverview>()
@@ -51,11 +51,7 @@ async function saveConnection() {
   const current = data.value
   if (!apiKey.value.trim() || !current?.vault_ready) return
   const provider = currentOperator.value.id
-  const result = await hostedRequest<ModelConnection>('/connection', {
-    api_key: apiKey.value.trim(),
-    provider,
-    expected_generation: current.connection.generation,
-  }, 'PUT')
+  const result = await saveHostedConnection(provider, apiKey.value, current.connection.generation)
   apiKey.value = ''
   if (provider !== current.connection.provider) { added.value = []; model.value = '' }
   current.connection = result
@@ -76,7 +72,7 @@ function resetConnectionForm() {
 }
 function addModel() {
   const value = extraModel.value.trim()
-  if (!MODEL_ID.test(value)) { error.value = '请填写可用的模型标识。'; return }
+  if (!HOSTED_MODEL_ID.test(value)) { error.value = '请填写可用的模型标识。'; return }
   if (!added.value.includes(value)) added.value = [...added.value, value]
   model.value = value
   extraModel.value = ''
@@ -88,14 +84,15 @@ function resetEditor() {
 const edit = (version: HostedVersion) => act(async () => {
   const saved = await hostedRequest<HostedVersion>('/versions/' + version.id)
   editing.value = saved.target_id; name.value = saved.name; prompt.value = saved.system_prompt ?? ''
-  model.value = saved.model; temperature.value = saved.temperature; maxOutput.value = saved.max_output_tokens
+  model.value = saved.model; temperature.value = saved.temperature ?? 0.2; maxOutput.value = saved.max_output_tokens
   document.getElementById('hosted-name')?.focus()
 })
 const publish = () => act(async () => {
-  if (!canPublish.value) return
+  if (!canPublish.value || !data.value) return
   const saved = await hostedRequest<HostedVersion>('/versions', {
     target_id: editing.value ?? null, name: name.value.trim(), system_prompt: prompt.value.trim(),
     model: model.value, temperature: temperature.value, max_output_tokens: maxOutput.value,
+    expected_generation: data.value.connection.generation,
   })
   resetEditor(); await refresh(); notice.value = `${saved.name} V${saved.version_no} 已发布。`
 })
@@ -160,7 +157,7 @@ onMounted(() => void act(refresh))
         <label>系统提示词<textarea v-model="prompt" maxlength="4000" rows="4" :disabled="busy" placeholder="描述 Agent 的角色、任务以及回答要求…" /></label>
         <details class="hosted-disclosure">
           <summary>生成参数</summary>
-          <div class="hosted-columns"><label>温度<input v-model.number="temperature" type="number" min="0" max="2" step="0.1" required :disabled="busy" /></label><label>输出 Token 上限<input v-model.number="maxOutput" type="number" min="64" max="2048" step="1" required :disabled="busy" /></label></div>
+          <div class="hosted-columns"><label v-if="adjustableTemperature">温度<input v-model.number="temperature" type="number" min="0" max="2" step="0.1" required :disabled="busy" /></label><label>输出 Token 上限<input v-model.number="maxOutput" type="number" min="64" max="2048" step="1" required :disabled="busy" /></label></div>
         </details>
         <div class="hosted-actions">
           <ElButton type="primary" native-type="submit" :disabled="busy || !canPublish">发布版本</ElButton>

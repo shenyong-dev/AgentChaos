@@ -294,11 +294,13 @@ class RunService:
             )
         shared = target.owner_id != user_id
         if hosted:
-            from app.core.model_access import require_model_call
             from app.hosted.cases import evaluator_manifest as hosted_evaluator
+            from app.hosted.service import actor as hosted_actor
             from app.hosted.service import checked_connection, validate_version
 
-            require_model_call(session, user_id)
+            hosted_actor(session, user_id)
+            if shared:
+                raise AgentError("target_version_not_found", "找不到当前账号的自建 Agent。", 404)
             current, _ = validate_version(version, target)
             credential, _ = checked_connection(
                 session, self.settings, user_id, current["model_requested"],
@@ -434,7 +436,8 @@ class RunService:
             "fault_profile": frozen_profile(session, values.fault_profile_id)
             if values.fault_profile_id
             else None,
-            "roles": {"agent": {"provider": "deepseek", "model": current["model_requested"],
+            "roles": {"agent": {"provider": current.get("provider", "deepseek"),
+                                "model": current["model_requested"],
                                 "automatic_retries": 0, "billing": "owner"}}
             if hosted else role_configs(s),
             "pricing": {**PRICING, "verified_on": "2026-10-26"},

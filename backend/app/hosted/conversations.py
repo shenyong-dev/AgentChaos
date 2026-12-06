@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
-from app.core.model_access import require_model_call
 from app.hosted import provider
 from app.hosted.schemas import MAX_TOKENS, MAX_TURNS
 from app.hosted.service import (
@@ -124,7 +123,6 @@ class HostedConversations:
                 )
             if len(turns) >= min(max_turns, MAX_TURNS) or timeout <= 0:
                 raise AgentError("hosted_turn_limit", "当前对话达到调用或时间上限。", 429)
-            require_model_call(db, owner)
             version, target = owned_version(db, owner, body.version_id)
             manifest, prompt = validate_version(version, target)
             current, key = checked_connection(
@@ -134,7 +132,7 @@ class HostedConversations:
                 manifest["model_requested"],
                 generation=saved.generation if saved else generation,
                 lock=True,
-                provider_id=manifest.get("provider"),
+                provider_id=manifest.get("provider", "deepseek"),
             )
             now = datetime.now(UTC)
             if current.active_until and current.active_until > now:
@@ -197,14 +195,14 @@ class HostedConversations:
             if before_send:
                 before_send()
             with Session(self.engine) as db:
-                require_model_call(db, owner)
+                actor(db, owner)
                 checked_connection(
                     db,
                     self.settings,
                     owner,
                     manifest["model_requested"],
                     generation=admitted_generation,
-                    provider_id=manifest.get("provider"),
+                    provider_id=manifest.get("provider", "deepseek"),
                 )
         except AgentError as exc:
             result = {"status": "failed", "code": exc.code, "usage": None, "not_sent": True}

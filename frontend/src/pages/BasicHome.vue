@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OfflineDemoLink from '../components/OfflineDemoLink.vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ArrowRight, Monitor, Plus, Refresh, VideoPlay } from '@element-plus/icons-vue'
 import { moduleIcons } from '../icons'
@@ -116,6 +117,7 @@ onBeforeUnmount(() => {
           <p>选择开发用例运行测试，跟进执行状态，结束后导出报告。</p>
           <div class="member-feature-actions">
             <RouterLink class="member-create" to="/workbench?create=1"><Plus aria-hidden="true" />新建运行</RouterLink>
+            <OfflineDemoLink />
             <RouterLink class="member-all" to="/workbench">查看运行列表 <ArrowRight aria-hidden="true" /></RouterLink>
           </div>
         </section>

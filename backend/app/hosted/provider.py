@@ -1,4 +1,4 @@
-"""Bounded OpenAI-compatible transport using only the supplied personal key."""
+"""Bounded model transport using only the supplied personal key."""
 
 import json
 import re
@@ -10,6 +10,7 @@ import httpx
 from app.agents.errors import AgentError
 
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,79}")
+OPENAI_REASONING_MODEL = re.compile(r"^(?:gpt-[56](?:[.-]|$)|o[1-9](?:-|$))")
 REPLY_BYTES = 12_000
 TIMEOUT = 35
 OPERATORS = {
@@ -23,6 +24,16 @@ OPERATORS = {
         "id": "openai",
         "label": "OpenAI",
         "base_url": "https://api.openai.com/v1",
+    },
+    "anthropic": {
+        "id": "anthropic",
+        "label": "Claude",
+        "base_url": "https://api.anthropic.com/v1",
+    },
+    "gemini": {
+        "id": "gemini",
+        "label": "Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
     },
     "dashscope": {
         "id": "dashscope",
@@ -86,6 +97,11 @@ def catalog():
 
 def request(path, key, operator_id, *, body=None, timeout=TIMEOUT):
     spec = operator(operator_id)
+    headers = {"Accept-Encoding": "identity"}
+    if operator_id == "anthropic":
+        headers.update({"x-api-key": key, "anthropic-version": "2026-10-21"})
+    else:
+        headers["Authorization"] = f"Bearer {key}"
     deadline = monotonic() + timeout
     try:
         with (
@@ -98,7 +114,7 @@ def request(path, key, operator_id, *, body=None, timeout=TIMEOUT):
             client.stream(
                 "GET" if body is None else "POST",
                 spec["base_url"] + path,
-                headers={"Authorization": f"Bearer {key}", "Accept-Encoding": "identity"},
+                headers=headers,
                 json=body,
             ) as response,
         ):
@@ -150,49 +166,94 @@ def models(key, operator_id="deepseek"):
     return result[:100]
 
 
+def sampling_temperature(operator_id, model, value):
+    if operator_id == "anthropic" or (
+        operator_id == "openai" and OPENAI_REASONING_MODEL.match(model)
+    ):
+        return None
+    return value
+
+
 def complete(key, version, messages, timeout):
     operator_id = version.get("provider", "deepseek")
     spec = operator(operator_id)
+    model = version["model_requested"]
+    anthropic = operator_id == "anthropic"
+    limit = version["hosted"]["max_output_tokens"]
     payload = {
-        "model": version["model_requested"],
+        "model": model,
         "messages": messages,
-        "max_tokens": version["hosted"]["max_output_tokens"],
-        "temperature": version["hosted"]["temperature"],
+        "max_completion_tokens" if operator_id == "openai" else "max_tokens": limit,
         "stream": False,
     }
+    temperature = sampling_temperature(operator_id, model, version["hosted"]["temperature"])
+    if temperature is not None:
+        payload["temperature"] = temperature
+    if anthropic:
+        system = "\n\n".join(
+            message["content"] for message in messages if message["role"] == "system"
+        )
+        if system:
+            payload["system"] = system
+        payload["messages"] = [message for message in messages if message["role"] != "system"]
+    elif operator_id == "openai" and OPENAI_REASONING_MODEL.match(model):
+        payload["messages"] = [
+            {**message, "role": "developer"} if message["role"] == "system" else message
+            for message in messages
+        ]
     if spec.get("thinking"):
         payload["thinking"] = {"type": "disabled"}
     result = request(
-        "/chat/completions",
+        "/messages" if anthropic else "/chat/completions",
         key,
         operator_id,
         timeout=timeout,
         body=payload,
     )
     try:
-        choice = result["choices"][0]
-        answer = choice["message"]["content"]
-        finish = choice["finish_reason"]
+        if anthropic:
+            finish = {
+                "end_turn": "stop",
+                "stop_sequence": "stop",
+                "max_tokens": "length",
+                "model_context_window_exceeded": "length",
+                "refusal": "content_filter",
+            }.get(result["stop_reason"])
+            answer = "".join(
+                block["text"] for block in result["content"] if block["type"] == "text"
+            )
+        else:
+            choice = result["choices"][0]
+            answer = choice["message"]["content"]
+            finish = choice["finish_reason"]
+        tokens = usage(result, anthropic=anthropic)
         if finish not in {"stop", "length", "content_filter"}:
             raise ValueError("unknown finish status")
         if finish == "content_filter":
-            return {"status": "failed", "code": "hosted_provider_filtered", "usage": usage(result)}
+            return {"status": "failed", "code": "hosted_provider_filtered", "usage": tokens}
+        if finish == "length" and (
+            answer is None or (isinstance(answer, str) and not answer.strip())
+        ):
+            return {"status": "failed", "code": "hosted_reply_truncated", "usage": tokens}
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError("missing reply")
         encoded = answer.encode()
         if len(encoded) > REPLY_BYTES:
             answer = encoded[:REPLY_BYTES].decode(errors="ignore")
             finish = "length"
-        return {"status": "received", "reply": answer, "finish": finish, "usage": usage(result)}
+        return {"status": "received", "reply": answer, "finish": finish, "usage": tokens}
     except (KeyError, ValueError, TypeError, IndexError):
         raise error("hosted_receipt_unknown") from None
 
 
-def usage(result):
+def usage(result, *, anthropic=False):
     raw = result.get("usage")
     if not isinstance(raw, dict):
         return None
-    prompt, reply = raw.get("prompt_tokens"), raw.get("completion_tokens")
+    fields = (
+        ("input_tokens", "output_tokens") if anthropic else ("prompt_tokens", "completion_tokens")
+    )
+    prompt, reply = (raw.get(field) for field in fields)
     if any(type(n) is not int or not 0 <= n <= 2_000_000 for n in (prompt, reply)):
         return None
     return {"input_tokens": prompt, "output_tokens": reply}

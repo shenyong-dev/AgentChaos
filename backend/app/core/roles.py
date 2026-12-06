@@ -54,6 +54,7 @@ def basic_route(request):
         "/api/v1/external-agents/cases",
         "/api/v1/hosted-agents/connection/revoke",
         "/api/v1/hosted-agents/versions",
+        "/api/v1/hosted-agents/quick-test",
         "/api/v1/hosted-agents/turns",
         "/api/v1/hosted-agents/cases",
         "/api/v1/runs/{run_id}/cancel",

@@ -28,6 +28,7 @@ const router = createRouter({
   history: createWebHistory(),
   scrollBehavior(to, from, savedPosition) {
     if (savedPosition) return savedPosition
+    if (to.name === 'offline-demo' || from.name === 'offline-demo') return { top: 0 }
     if (navigationPath(to.path) === agentManagement.path && to.path !== from.path) {
       return { top: 0 }
     }
@@ -36,6 +37,7 @@ const router = createRouter({
   routes: [
     { path: '/', redirect: '/workspace' },
     { path: '/workspace', component: WorkspacePage },
+    { path: '/offline-demo', name: 'offline-demo', component: () => import('./pages/OfflineDemoPage.vue') },
     { path: '/admin', component: () => import('./pages/AdminPage.vue') },
     { path: '/targets', component: WorkspacePage },
     {
@@ -62,6 +64,6 @@ const router = createRouter({
     { path: '/:pathMatch(.*)*', redirect: '/environment' },
   ],
 })
-router.afterEach(to => { document.title = `${pageTitle(to.path)} · AgentChaos` })
+router.afterEach(to => { document.title = `${to.name === 'offline-demo' ? '离线演示' : pageTitle(to.path)} · AgentChaos` })
 
 createApp(App).use(createPinia()).use(router).mount('#app')

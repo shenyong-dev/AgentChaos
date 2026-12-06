@@ -1,6 +1,7 @@
 """Public search never accepts a destination or attaches platform records."""
 
 import json
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 from io import BytesIO
 from types import SimpleNamespace
@@ -9,10 +10,13 @@ from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 from urllib.response import addinfourl
 
 import pytest
+from langchain_core.messages import AIMessage
 from pydantic import SecretStr
+from sqlalchemy import create_engine
 
 from app.agents.errors import AgentError
 from app.copilot import public_search
+from app.copilot.service import CopilotService
 from app.core.config import Settings
 
 
@@ -62,6 +66,204 @@ def test_automatic_lookup_keyword_cannot_be_derived_from_a_private_case_or_histo
         with pytest.raises(AgentError) as blocked:
             public_search.tool_topic({"topic": topic}, question)
         assert blocked.value.code == "copilot_tool_forbidden"
+
+
+@pytest.mark.parametrize(
+    ("question", "topic"),
+    [
+        ("合肥今天天气怎么样？", "合肥 今天 天气"),
+        ("今天合肥的天气如何？", "合肥 今天 天气"),
+        ("明天重庆会下雨吗？", "重庆 明天 下雨"),
+        ("广州后天气温多少？", "广州 后天 气温"),
+        ("杭州天气怎么样。", "杭州 天气"),
+        ("今天天气怎么样？", None),
+        ("今天会不会下雨？", None),
+        ("周末的天气怎么样？", None),
+        ("合肥今天明天天气怎么样？", None),
+        ("我在合肥今天天气怎么样？", None),
+        ("张三今天天气怎么样？", None),
+        ("合肥市长江西路今天天气怎么样？", None),
+        ("合肥市长江西路99号今天天气怎么样？", None),
+        ("工作台今天天气怎么样？", None),
+    ],
+)
+def test_weather_topic_only_uses_public_terms_in_the_current_question(question, topic):
+    assert public_search.weather_topic(question) == topic
+
+
+def test_weather_routing_does_not_require_search_for_other_future_questions():
+    question = "广州后天气温多少？"
+    assert public_search.scope(question, []) == ("web", question)
+    assert public_search.scope("帮我写一份后天发布的体育新闻稿", []) == ("general", None)
+
+
+def test_explicit_weather_location_is_searched_before_calling_the_model(monkeypatch):
+    question = "合肥今天天气怎么样？"
+    source = {
+        "source_id": "search_web:forecast",
+        "title": "合肥天气",
+        "content": {"publisher": "Bing 网页搜索", "text": "合肥天气预报入口"},
+    }
+    calls = []
+
+    def search(owner, topic, tools, check, *, realtime, forecast):
+        assert owner == 1 and realtime and forecast
+        calls.append(topic)
+        return [source]
+
+    def invoke(messages, tools, *, deadline):
+        assert calls == ["合肥 今天 天气"]
+        assert tools == []
+        assert json.loads(messages[-1].content)["public_sources"] == [source]
+        calls.append("model")
+        return AIMessage(content=json.dumps({
+            "text": "可以在气象站页面核对合肥天气。",
+            "citations": [source["source_id"]],
+        })), {"status": "completed"}
+
+    service = CopilotService(
+        create_engine("sqlite://"),
+        redis=None,
+        settings=Settings(_env_file=None, copilot_web_search_provider="bing_rss"),
+        gateway_factory=lambda _: SimpleNamespace(invoke=invoke),
+    )
+    monkeypatch.setattr(service, "web_sources", search)
+    result = {"calls": [], "answer_scope": "web"}
+    service.run_general(
+        1, {"session_id": "test"}, question, [], None, result, lambda: None,
+        query=public_search.candidate(question), search_required=True,
+    )
+    assert calls == ["合肥 今天 天气", "model"]
+    assert result["status"] == "completed"
+    assert result["answer"]["facts"][0]["citations"] == [source["source_id"]]
+
+
+def test_verified_weather_forecast_answers_before_invoking_the_model(monkeypatch):
+    def unexpected_gateway(_budget):
+        pytest.fail("A reported forecast needs no model rewrite")
+
+    source = {
+        "source_id": "search_web:forecast",
+        "title": "合肥12月6日天气预报",
+        "content": {"publisher": "中国天气网", "text": "预报小雨，最低9℃。"},
+    }
+    service = CopilotService(
+        create_engine("sqlite://"),
+        redis=None,
+        settings=Settings(_env_file=None, copilot_web_search_provider="bing_rss"),
+        gateway_factory=unexpected_gateway,
+    )
+    monkeypatch.setattr(service, "web_sources", lambda *_args, **_kwargs: [source])
+    result = {"calls": [], "answer_scope": "web"}
+    question = "合肥今天天气怎么样？"
+    service.run_general(
+        1, {"session_id": "test"}, question, [], None, result, lambda: None,
+        query=public_search.candidate(question), search_required=True,
+    )
+    assert result["status"] == "completed" and result["mode"] == "deterministic"
+    assert result["calls"] == []
+    assert result["answer"]["facts"][0]["citations"] == [source["source_id"]]
+    assert "最低9℃" in result["answer"]["facts"][0]["text"]
+
+
+WEATHER_PAGE = "https://www.weather.com.cn/weather/101220101.shtml"
+
+
+@pytest.mark.parametrize(
+    ("url", "city", "stamp", "heading", "expected"),
+    [
+        (WEATHER_PAGE, "合肥", "2026120620", "6日（今天）", True),
+        (WEATHER_PAGE, "合肥", "2026120520", "6日（今天）", False),
+        (WEATHER_PAGE, "合肥", "2026120620", "5日（今天）", False),
+        (WEATHER_PAGE, "合肥", "2026120620", "6日（今天）</h1><h1>5日（今天）", False),
+        (WEATHER_PAGE, "北京", "2026120620", "6日（今天）", False),
+        ("https://example.org/weather/101220101.shtml", "合肥", "2026120620", "6日（今天）", False),
+        (WEATHER_PAGE + "?next=/", "合肥", "2026120620", "6日（今天）", False),
+    ],
+)
+def test_read_only_dated_forecast_from_the_matching_city_page(
+    monkeypatch, url, city, stamp, heading, expected
+):
+    def read(requested, params, media_types):
+        assert requested == url and params == {} and media_types == ("text/html",)
+        assert requested == WEATHER_PAGE
+        return f'''
+            <title>{city}天气预报</title>
+            <div class="crumbs fl"><a>全国</a><a>安徽</a><a>{city}</a></div>
+            <div id="7d" class="c7d">
+            <input type="hidden" id="fc_24h_internal_update_time" value="{stamp}"/>
+            <ul class="t clearfix"><li class="sky"><h1>{heading}</h1>
+            <p class="wea">小雨</p><p class="tem"><span>16℃</span>/<i>9℃</i></p></li></ul>
+        '''.encode()
+
+    monkeypatch.setattr(public_search, "_read", read)
+    now = datetime(2026, 12, 6, 22, 30, tzinfo=timezone(timedelta(hours=8)))
+    row = public_search.city_forecast("合肥 今天 天气", [{"title": "合肥天气", "url": url}], now)
+    assert bool(row) is expected
+    if row:
+        assert row["url"] == url and "2026-12-06 20:00" in row["text"]
+        assert "小雨" in row["text"] and "9℃至16℃" in row["text"]
+
+
+@pytest.mark.parametrize("query", ["合肥 现在 气温", "合肥 今晚 下雨"])
+def test_daily_forecast_does_not_replace_current_or_nighttime_data(monkeypatch, query):
+    monkeypatch.setattr(
+        public_search, "_read", lambda *_: pytest.fail("Daily forecast is not enough")
+    )
+    now = datetime(2026, 12, 6, 22, tzinfo=timezone(timedelta(hours=8)))
+    rows = [{"title": "合肥天气", "url": WEATHER_PAGE}]
+    assert public_search.city_forecast(query, rows, now) is None
+
+
+def test_daily_forecast_does_not_use_a_homonymous_district(monkeypatch):
+    page = '''
+        <title>朝阳天气预报</title><div class="crumbs fl"><a>全国</a><a>北京</a><a>朝阳</a></div>
+        <div id="7d"><input id="fc_24h_internal_update_time" value="2026120620"/>
+        <ul class="t clearfix"><li><h1>6日（今天）</h1><p class="wea">晴</p>
+        <p class="tem"><i>9℃</i></p></li></ul></div>
+    '''
+    monkeypatch.setattr(public_search, "_read", lambda *_: page.encode())
+    now = datetime(2026, 12, 6, 22, tzinfo=timezone(timedelta(hours=8)))
+    rows = [{"title": "朝阳天气", "url": "https://www.weather.com.cn/weather/101010300.shtml"}]
+    assert public_search.city_forecast("朝阳市 今天 天气", rows, now) is None
+
+
+@pytest.mark.parametrize(
+    ("before_list", "heading"),
+    [("", "<!-- <h1>6日（今天）</h1> --><h1>5日（今天）</h1>"), ("</div>", "<h1>6日（今天）</h1>")],
+)
+def test_daily_forecast_requires_a_visible_date_in_the_forecast_section(
+    monkeypatch, before_list, heading
+):
+    page = f'''
+        <title>合肥天气预报</title><div class="crumbs fl"><a>全国</a><a>安徽</a><a>合肥</a></div>
+        <div id="7d"><input id="fc_24h_internal_update_time" value="2026120620"/>{before_list}
+        <ul class="t clearfix"><li>{heading}<p class="wea">晴</p>
+        <p class="tem"><i>9℃</i></p></li></ul>
+    '''
+    monkeypatch.setattr(public_search, "_read", lambda *_: page.encode())
+    now = datetime(2026, 12, 6, 22, tzinfo=timezone(timedelta(hours=8)))
+    rows = [{"title": "合肥天气", "url": WEATHER_PAGE}]
+    assert public_search.city_forecast("合肥 今天 天气", rows, now) is None
+
+
+def test_weather_without_a_public_place_does_not_search_ahead_of_the_model(monkeypatch):
+    question = "今天会不会下雨？"
+    service = CopilotService(
+        create_engine("sqlite://"),
+        redis=None,
+        settings=Settings(_env_file=None, copilot_web_search_provider="bing_rss"),
+        gateway_factory=lambda _: SimpleNamespace(
+            invoke=lambda *_args, **_kwargs: (AIMessage(content="地点？"), {"status": "completed"})
+        ),
+    )
+    monkeypatch.setattr(service, "web_sources", lambda *_args, **_kwargs: pytest.fail("No city"))
+    with pytest.raises(AgentError) as failure:
+        service.run_general(
+            1, {"session_id": "test"}, question, [], None, {"calls": []}, lambda: None,
+            query=public_search.candidate(question), search_required=True,
+        )
+    assert failure.value.code == "copilot_web_missing"
 
 
 def test_search_uses_fixed_endpoints_strips_markup_and_ignores_bad_urls(monkeypatch):

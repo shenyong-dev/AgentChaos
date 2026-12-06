@@ -4,6 +4,9 @@ import html
 import json
 import re
 import time
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from xml.etree import ElementTree
@@ -14,6 +17,9 @@ WIKI = "https://zh.wikipedia.org/w/rest.php/v1/search/page"
 BRAVE = "https://api.search.brave.com/res/v1/web/search"
 BING_RSS = "https://www.bing.com/search"
 BING_RSS_CN = "https://cn.bing.com/search"
+FORECAST_PUBLISHER = "中国天气网"
+FORECAST_URL = re.compile(r"https://www\.weather\.com\.cn/weather/[0-9]{9}\.shtml")
+BEIJING_TIME = timezone(timedelta(hours=8))
 WEB_COMMAND = re.compile(
     r"^(?:小狐狸[，,\s]*)?(?:请|帮我)?\s*(?:联网|上网)\s*"
     r"(?:查(?:询)?|搜索|搜)?(?:一下)?\s*[：:]?\s*"
@@ -22,6 +28,12 @@ CURRENT = re.compile(
     r"天气预报|(?:今天|今晚|明天|现在|最新|实时|今日|目前|当前|此刻|近期|刚刚)"
     r".{0,36}(?:天气|下雨|气温|新闻|比分|股价|行情|汇率|价格|票价|预警|路况)|"
     r"(?:天气|新闻|比分|股价|汇率|预警).{0,18}(?:今天|今晚|明天|怎么样|多少|最新)"
+)
+WEATHER_TIME = r"今天|今晚|明天|后天|现在|今日|目前|当前|此刻|实时"
+WEATHER_QUESTION = re.compile(
+    rf"(?:(?P<before>{WEATHER_TIME})\s*)?(?P<place>[\u3400-\u9fff]{{2,16}}?)\s*"
+    rf"(?:(?P<after>{WEATHER_TIME})\s*)?(?:的\s*)?(?:会不会|是否|会)?"
+    r"(?P<condition>天气(?:预报)?|下雨|气温)(?:怎么样|如何|多少|吗|呢)?"
 )
 PUBLIC_TECH = re.compile(r"Dify|HTTP|DeepSeek|LangGraph|OpenAPI|WebSocket|JSON Schema|SSE", re.I)
 PERSONAL = re.compile(
@@ -84,7 +96,9 @@ def scope(question, history):
     if REFRESH_FOLLOWUP.fullmatch(question):
         latest = history[-1].get("scope") if history else None
         return ("platform" if latest == "platform" else "general"), None
-    if CURRENT.search(question) and not PLATFORM_RECORDS.search(question):
+    if not PLATFORM_RECORDS.search(question) and (
+        CURRENT.search(question) or weather_topic(question)
+    ):
         return "web", question
     if PLATFORM.search(question):
         return "platform", None
@@ -128,6 +142,32 @@ def candidate(question, *, platform=False):
         return validate_query(text)
     except AgentError:
         return None
+
+
+@lru_cache(maxsize=1)
+def weather_places():
+    path = Path(__file__).with_name("weather_places.json")
+    regions = json.loads(path.read_text(encoding="utf-8"))["regions"]
+    places = dict(regions)
+    for name, region in regions.items():
+        alias = name.removesuffix("市").removesuffix("地区")
+        places[alias] = region if places.get(alias, region) == region else None
+    return places
+
+
+def weather_topic(question):
+    """Extract a short weather query from a standalone place and optional date."""
+    approved = candidate(question) if question else None
+    if not approved:
+        return None
+    match = WEATHER_QUESTION.fullmatch(approved.strip(" 。"))
+    if not match or (match["before"] and match["after"]):
+        return None
+    place = match["place"]
+    if place not in weather_places():
+        return None
+    when = match["before"] or match["after"]
+    return " ".join(term for term in (place, when, match["condition"]) if term)
 
 
 def tool_topic(arguments, approved):
@@ -201,7 +241,9 @@ def _read(url, params, media_types, *, key=""):
     if key:
         headers["X-Subscription-Token"] = key
     opener = build_opener(NoRedirect())
-    request = Request(f"{url}?{urlencode(params, quote_via=quote)}", headers=headers)
+    if params:
+        url = f"{url}?{urlencode(params, quote_via=quote)}"
+    request = Request(url, headers=headers)
     deadline = time.monotonic() + 8
     with opener.open(request, timeout=5) as response:
         if response.status != 200 or response.headers.get_content_type() not in media_types:
@@ -244,7 +286,79 @@ def _rss_search(query):
     ]
 
 
-def search(query, settings, *, realtime=False):
+def city_forecast(query, results, now):
+    place, *words = query.split()
+    when = words[0] if len(words) > 1 else "今天"
+    offset = {"今天": 0, "今日": 0, "明天": 1, "后天": 2}.get(when)
+    region = weather_places().get(place)
+    if offset is None or not region:
+        return None
+    title_prefix = f"{place.removesuffix('市')}天气"
+    url = next(
+        (
+            row["url"] for row in results
+            if FORECAST_URL.fullmatch(row["url"]) and row["title"].startswith(title_prefix)
+        ),
+        None,
+    )
+    if not url:
+        return None
+    try:
+        page = _read(url, {}, ("text/html",)).decode("utf-8")
+    except (OSError, ValueError):
+        return None
+    page = re.sub(r"<!--.*?-->|<script\b[^>]*>.*?</script>", "", page, flags=re.S | re.I)
+    title = re.search(r"<title>\s*([^<]+)</title>", page)
+    crumbs = re.search(r'<div\s+class="crumbs fl"[^>]*>(.*?)</div>', page, re.S)
+    section = re.search(
+        r'<div\b[^>]*\sid="7d"[^>]*>'
+        r'((?:\s*<input\b[^>]*>)*)\s*<ul\s+class="t clearfix">(.*?)</ul>',
+        page,
+        re.S,
+    )
+    if not title or not title[1].startswith(title_prefix) or not crumbs or not section:
+        return None
+    areas = re.findall(r"<a(?:\s[^<>]*)?>(.*?)</a>", crumbs[1], re.S)
+    if [excerpt(area, 24) for area in areas[:2]] != ["全国", region]:
+        return None
+    issued = re.search(r'id="fc_24h_internal_update_time"\s+value="([0-9]{10})"', section[1])
+    if not issued:
+        return None
+    try:
+        published = datetime.strptime(issued[1], "%Y%m%d%H").replace(tzinfo=BEIJING_TIME)
+    except ValueError:
+        return None
+    if not timedelta(0) <= now - published <= timedelta(hours=24):
+        return None
+    day = now.date() + timedelta(days=offset)
+    label = ("今天", "明天", "后天")[offset]
+    items = re.findall(r"<li\b[^>]*>(.*?)</li>", section[2], re.S)
+    expected = f"{day.day}日（{label}）"
+    item = next(
+        (row for row in items if re.findall(r"<h1>\s*([^<]+)\s*</h1>", row) == [expected]),
+        "",
+    )
+    condition = re.search(r'<p\b[^>]*\bclass="wea"[^>]*>(.*?)</p>', item, re.S)
+    temperature = re.search(r'<p\b[^>]*\bclass="tem"[^>]*>(.*?)</p>', item, re.S)
+    if not condition or not temperature:
+        return None
+    description = excerpt(condition[1], 40)
+    matched = re.fullmatch(r"(?:(-?[0-9]{1,2})℃\s*/\s*)?(-?[0-9]{1,2})℃",
+                           excerpt(temperature[1], 50))
+    if not re.fullmatch(r"[\u3400-\u9fff]{1,18}", description) or not matched:
+        return None
+    high, low = matched.groups()
+    if high is not None and int(low) > int(high):
+        return None
+    temperatures = f"{low}℃至{high}℃" if high is not None else f"最低{low}℃"
+    return {
+        "title": f"{place}{day.month}月{day.day}日天气预报",
+        "text": f"预计{description}，{temperatures}。{published:%Y-%m-%d %H:%M} 发布（北京时间）。",
+        "url": url,
+    }
+
+
+def search(query, settings, *, realtime=False, forecast=False):
     validate_query(query)
     selected = provider(settings)
     key = settings.copilot_web_search_api_key.get_secret_value()
@@ -279,6 +393,10 @@ def search(query, settings, *, realtime=False):
         raise AgentError(
             "copilot_web_unavailable", "公开资料查询暂时失败，请稍后再试。", 503
         ) from None
+    if forecast and weather_topic(query):
+        dated = city_forecast(query, results, datetime.now(BEIJING_TIME))
+        if dated:
+            return FORECAST_PUBLISHER, [dated]
     return {"bing_rss": "Bing 网页搜索", "brave": "Brave Search", "wikipedia": "中文维基百科"}[
         selected
     ], results

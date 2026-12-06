@@ -13,6 +13,7 @@ from app.cases.service import CaseService
 from app.evidence.recorder import redact
 from app.hosted import FIXTURE, PREFIX, is_hosted, provider
 from app.hosted.provider import MODEL_ID
+from app.hosted.schemas import PublishVersion
 from app.hosted.vault import cipher
 from app.models import HostedConnection, Target, TargetVersion, User
 
@@ -223,14 +224,58 @@ class HostedService:
             row.ciphertext, row.key_suffix, row.models_json = None, None, []
             return connection_view(row)
 
-    def publish(self, owner, body):
+    def quick_test(self, owner, body):
+        return self.publish(
+            owner,
+            PublishVersion(
+                name="个人模型测试",
+                system_prompt="你是一个对话测试助手。请直接回答用户的问题，信息不足时说明缺什么。",
+                model=body.model,
+                expected_generation=body.expected_generation,
+            ),
+            reuse=True,
+        )
+
+    def publish(self, owner, body, *, reuse=False):
         with Session(self.engine) as db, db.begin():
             db.get(User, owner, with_for_update=True)
             actor(db, owner)
             current, key = checked_connection(db, self.settings, owner, body.model, lock=True)
+            if body.expected_generation is not None:
+                self._expect(current, body.expected_generation)
             model = clean_text(self.settings, body.model, key, reject=True)
             name = clean_text(self.settings, body.name, key, reject=True)
             prompt = clean_text(self.settings, body.system_prompt, key, reject=True)
+            prompt_hash = canonical_hash(prompt)
+            profile = {
+                "name": name,
+                "temperature": provider.sampling_temperature(
+                    current.provider, model, body.temperature
+                ),
+                "max_output_tokens": body.max_output_tokens,
+            }
+            if reuse:
+                candidates = db.execute(
+                    select(TargetVersion, Target)
+                    .join(Target)
+                    .where(
+                        Target.owner_id == owner,
+                        Target.archived_at.is_(None),
+                        Target.name == name,
+                        Target.adapter_type.startswith(PREFIX, autoescape=True),
+                        TargetVersion.prompt_hash == prompt_hash,
+                        TargetVersion.model_config_json["model_requested"].as_string() == model,
+                    )
+                    .order_by(TargetVersion.id.desc())
+                )
+                for saved, target in candidates:
+                    manifest = saved.model_config_json
+                    if (
+                        manifest.get("provider", "deepseek") == current.provider
+                        and manifest["hosted"] == profile
+                    ):
+                        validate_version(saved, target)
+                        return version_view(saved, target, current)
             if body.target_id:
                 target = db.scalar(
                     select(Target)
@@ -265,16 +310,12 @@ class HostedService:
                 "baseline": FIXTURE,
                 "provider": current.provider,
                 "model_requested": model,
-                "prompt_hash": canonical_hash(prompt),
+                "prompt_hash": prompt_hash,
                 "retrieval": {"mode": "not_applicable", "documents": []},
                 "tools": [],
                 "capabilities": CAPABILITIES,
                 "context": {"mode": "hosted_conversation", "cross_execution_memory": False},
-                "hosted": {
-                    "name": name,
-                    "temperature": body.temperature,
-                    "max_output_tokens": body.max_output_tokens,
-                },
+                "hosted": profile,
             }
             manifest["config_hash"] = canonical_hash(manifest)
             version = TargetVersion(
@@ -290,4 +331,4 @@ class HostedService:
             )
             db.add(version)
             db.flush()
-            return version_view(version, target, connection(db, owner))
+            return version_view(version, target, current)

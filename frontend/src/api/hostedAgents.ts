@@ -4,6 +4,8 @@ export interface ModelOperator { id: string; label: string; origin: string; endp
 export const HOSTED_OPERATORS: ModelOperator[] = [
   { id: 'deepseek', label: 'DeepSeek', origin: 'api.deepseek.com', endpoint: 'https://api.deepseek.com' },
   { id: 'openai', label: 'OpenAI', origin: 'api.openai.com', endpoint: 'https://api.openai.com/v1' },
+  { id: 'anthropic', label: 'Claude', origin: 'api.anthropic.com', endpoint: 'https://api.anthropic.com/v1' },
+  { id: 'gemini', label: 'Gemini', origin: 'generativelanguage.googleapis.com', endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai' },
   { id: 'dashscope', label: '阿里云百炼', origin: 'dashscope.aliyuncs.com', endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
   { id: 'moonshot', label: 'Moonshot', origin: 'api.moonshot.cn', endpoint: 'https://api.moonshot.cn/v1' },
   { id: 'zhipu', label: '智谱 GLM', origin: 'open.bigmodel.cn', endpoint: 'https://open.bigmodel.cn/api/paas/v4' },
@@ -16,7 +18,7 @@ export interface ModelConnection {
 }
 export interface HostedVersion {
   id: number; target_id: number; version_no: number; name: string; adapter_type: string
-  config_hash: string; model: string; provider?: string; temperature: number; max_output_tokens: number; runnable: boolean
+  config_hash: string; model: string; provider?: string; temperature: number | null; max_output_tokens: number; runnable: boolean
   system_prompt?: string
 }
 export interface HostedOverview {
@@ -50,6 +52,15 @@ export async function privateRequest<T>(path: string, body?: unknown, method = b
 
 export function hostedRequest<T>(path = '', body?: unknown, method?: string) {
   return privateRequest<T>('/hosted-agents' + path, body, method)
+}
+export const HOSTED_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$/
+export function supportsHostedTemperature(provider: string, model: string) {
+  return provider !== 'anthropic' && !(provider === 'openai' && /^(?:gpt-[56](?:[.-]|$)|o[1-9](?:-|$))/.test(model))
+}
+export function saveHostedConnection(provider: string, apiKey: string, generation: number) {
+  return hostedRequest<ModelConnection>('/connection', {
+    provider, api_key: apiKey.trim(), expected_generation: generation,
+  }, 'PUT')
 }
 export const hostedStatus: Record<HostedTurn['status'], string> = {
   pending: '等待原回执', received: '已收到回复', failed: '调用失败', unknown: '回执未知',

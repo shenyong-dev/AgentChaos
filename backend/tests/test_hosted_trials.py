@@ -30,6 +30,7 @@ from app.hosted.conversations import HostedConversations
 from app.hosted.schemas import (
     ConnectionChange,
     PublishVersion,
+    QuickTestVersion,
     RevokeConnection,
     SaveCase,
     SendTurn,
@@ -57,6 +58,7 @@ def test_basic_account_can_reach_exact_hosted_routes():
         return SimpleNamespace(method=method, scope={"route": SimpleNamespace(path=path)})
 
     assert basic_route(request("PUT", "/api/v1/hosted-agents/connection"))
+    assert basic_route(request("POST", "/api/v1/hosted-agents/quick-test"))
     assert not basic_route(request("POST", "/api/v1/trial-cards/approve"))
     assert basic_route(request("GET", "/api/v1/hosted-agents/chats/{identifier}"))
     assert not basic_route(request("GET", "/api/v1/hosted-agents/connection"))
@@ -130,6 +132,97 @@ def test_connection_change_accepts_catalog_provider():
         ConnectionChange(
             api_key=PERSONAL, provider="https://example.invalid", expected_generation=1
         )
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "model", "origin", "path"),
+    [
+        ("anthropic", "claude-sonnet-test", "https://api.anthropic.com/v1", "/messages"),
+        (
+            "gemini", "gemini-test",
+            "https://generativelanguage.googleapis.com/v1beta/openai", "/chat/completions",
+        ),
+        ("openai", "gpt-5-test", "https://api.openai.com/v1", "/chat/completions"),
+        ("openai", "o3-test", "https://api.openai.com/v1", "/chat/completions"),
+    ],
+)
+def test_personal_provider_requests_follow_the_vendor_protocol(
+    monkeypatch, provider_id, model, origin, path
+):
+    def handle(request):
+        if provider_id == "anthropic":
+            assert request.headers["x-api-key"] == PERSONAL
+            assert request.headers["anthropic-version"] == "2026-10-21"
+            assert "authorization" not in request.headers
+        else:
+            assert request.headers["authorization"] == f"Bearer {PERSONAL}"
+        if request.method == "GET":
+            assert str(request.url) == origin + "/models"
+            result = {"data": [{"id": model}]}
+        else:
+            assert str(request.url) == origin + path and PERSONAL.encode() not in request.content
+            body = json.loads(request.content)
+            assert body["model"] == model and body["stream"] is False
+            if provider_id == "anthropic":
+                assert body["system"] == "Use short answers."
+                assert body["messages"] == [{"role": "user", "content": "check"}]
+                assert body["max_tokens"] == 80 and "temperature" not in body
+                result = {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                }
+            else:
+                limit = "max_completion_tokens" if provider_id == "openai" else "max_tokens"
+                quoted_role = "developer" if provider_id == "openai" else "system"
+                assert body[limit] == 80 and body["messages"][0]["role"] == quoted_role
+                assert ("temperature" in body) == (provider_id == "gemini")
+                result = {
+                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                }
+        return httpx.Response(200, stream=httpx.ByteStream(json.dumps(result).encode()))
+
+    monkeypatch.setattr(httpx, "HTTPTransport", lambda **_: httpx.MockTransport(handle))
+    assert provider.models(PERSONAL, provider_id) == [model]
+    outcome = provider.complete(
+        PERSONAL,
+        {"provider": provider_id, "model_requested": model,
+         "hosted": {"max_output_tokens": 80, "temperature": 0.2}},
+        [{"role": "system", "content": "Use short answers."}, {"role": "user", "content": "check"}],
+        5,
+    )
+    assert outcome == {
+        "status": "received", "reply": "ok", "finish": "stop",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+
+@pytest.mark.parametrize(
+    ("operator", "receipt"), [
+        ("openai", {
+            "choices": [{"message": {"content": None}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 80},
+        }),
+        ("anthropic", {
+            "content": [], "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 10, "output_tokens": 80},
+        }),
+    ],
+)
+def test_truncation_with_empty_answer_preserves_known_usage(monkeypatch, operator, receipt):
+    monkeypatch.setattr(provider, "request", lambda *args, **kwargs: receipt)
+    result = provider.complete(
+        PERSONAL,
+        {"provider": operator, "model_requested": "synthetic-model",
+         "hosted": {"max_output_tokens": 80, "temperature": None}},
+        [{"role": "user", "content": "check"}],
+        5,
+    )
+    assert result == {
+        "status": "failed", "code": "hosted_reply_truncated",
+        "usage": {"input_tokens": 10, "output_tokens": 80},
+    }
 
 
 @INTEGRATION
@@ -313,13 +406,14 @@ def context(monkeypatch):
 
         def available(key, operator_id="deepseek"):
             assert key in (PERSONAL, ROTATED)
-            assert operator_id == "deepseek"
-            return ["deepseek-test"]
+            return [{"deepseek": "deepseek-test", "anthropic": "claude-sonnet-test"}[operator_id]]
 
         def complete(key, version, messages, timeout):
             assert key in (PERSONAL, ROTATED)
             assert key not in str(messages) and PLATFORM not in str(messages)
-            assert version["model_requested"] == "deepseek-test"
+            assert version["model_requested"] == {
+                "deepseek": "deepseek-test", "anthropic": "claude-sonnet-test"
+            }[version["provider"]]
             assert 0 < timeout <= provider.TIMEOUT
             provider_calls.append((key, messages))
             if messages[-1]["content"] == "模拟丢回执":
@@ -373,6 +467,33 @@ def turn(ctx, text, *, session_id=None, expected_turns=0):
         text=text,
         expected_turns=expected_turns,
     )
+
+
+@INTEGRATION
+def test_quick_test_is_owner_scoped_and_reuses_its_version_without_platform_approval(context):
+    c = context
+    with Session(c.engine) as db, db.begin():
+        db.get(User, c.owner).model_calls_enabled = False
+        db.get(ModelCallPolicy, 1).enabled = False
+    body = QuickTestVersion(model="deepseek-test", expected_generation=1)
+    first = c.service.quick_test(c.owner, body)
+    assert first["name"] == "个人模型测试" and first["runnable"]
+    assert c.service.quick_test(c.owner, body)["id"] == first["id"]
+    assert c.calls == []
+    with pytest.raises(AgentError) as other:
+        c.service.quick_test(c.second, body)
+    assert other.value.code == "hosted_key_missing"
+    received = c.chat.send(
+        c.owner, turn(c, "查询订单").model_copy(update={"version_id": first["id"]})
+    )
+    assert received["turns"][0]["status"] == "received" and c.calls[0][0] == PERSONAL
+    c.service.connect(c.owner, ConnectionChange(api_key=ROTATED, expected_generation=1))
+    with pytest.raises(AgentError) as stale:
+        c.service.quick_test(c.owner, body)
+    assert stale.value.code == "hosted_key_changed"
+    assert c.service.quick_test(c.owner, body.model_copy(update={"expected_generation": 2}))[
+        "id"
+    ] == first["id"]
 
 
 @INTEGRATION
@@ -471,6 +592,15 @@ def private_case(c, text):
 @INTEGRATION
 def test_trial_same_approved_plan_runs_once_and_persists_rule_evidence(context):
     c = context
+    with Session(c.engine) as db, db.begin():
+        db.get(User, c.owner).model_calls_enabled = False
+        db.get(ModelCallPolicy, 1).enabled = False
+    c.service.connect(
+        c.owner, ConnectionChange(api_key=ROTATED, provider="anthropic", expected_generation=1)
+    )
+    c.version = c.service.quick_test(
+        c.owner, QuickTestVersion(model="claude-sonnet-test", expected_generation=2)
+    )
     case = private_case(c, "输出 JSON")
     visible = WorkbenchService(c.engine, c.settings)
     assert case["id"] in {row["id"] for row in visible.cases(c.owner)["items"]}
@@ -508,6 +638,7 @@ def test_trial_same_approved_plan_runs_once_and_persists_rule_evidence(context):
 
     run = RunService(c.engine, c.settings).read(c.owner, first["run_id"])
     assert run["manifest"]["workflow"]["trial"]["approved_by"] == c.owner
+    assert run["manifest"]["roles"]["agent"]["provider"] == "anthropic"
     assert PERSONAL not in json.dumps(run) and PLATFORM not in json.dumps(run)
     identifier = run["executions"][0]["execution_id"]
     assert RunService(c.engine, c.settings).can_consume(identifier)

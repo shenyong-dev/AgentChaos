@@ -5,16 +5,17 @@ export interface Identity {
   idle_expires_at: number; absolute_expires_at: number; idle_seconds: number
 }
 const identity = shallowRef<Identity>(), epoch = ref(0), ready = ref(false), message = ref('')
+const signedInHere = ref(false)
 const controllers = new Set<AbortController>(), resets = new Set<() => void>()
 let channel: BroadcastChannel | undefined
 let restoring: { generation: number; promise: Promise<void> } | undefined
 let lastActive = Date.now(), idleDeadline = 0
 
-export const session = { identity, epoch, ready, message }
+export const session = { identity, epoch, ready, message, signedInHere }
 export function onSessionReset(reset: () => void) { resets.add(reset); return () => resets.delete(reset) }
 function stale() { return new DOMException('账号已改变，此请求已停止。', 'AbortError') }
 function clear(reason = '') {
-  epoch.value++; identity.value = undefined; message.value = reason
+  epoch.value++; identity.value = undefined; message.value = reason; signedInHere.value = false
   for (const controller of controllers) controller.abort()
   controllers.clear(); resets.forEach(reset => reset())
 }
@@ -104,7 +105,7 @@ export async function loginSession(username: string, password: string) {
   clear()
   const generation = epoch.value, value = await authRequest('/login', { username, password })
   if (generation !== epoch.value) throw stale()
-  accepted(value); ready.value = true; notify()
+  accepted(value); ready.value = true; signedInHere.value = true; notify()
 }
 export async function logoutSession() {
   // Keep the current CSRF token until the server confirms revocation; failure is visible.
@@ -113,15 +114,16 @@ export async function logoutSession() {
   if (generation !== epoch.value) throw stale()
   clear('已退出登录。'); notify()
 }
-export function startSession() {
+export function startSession(onlinePage: () => boolean) {
+  const refresh = () => { if (onlinePage()) void restoreSession() }
   if ('BroadcastChannel' in window) {
     channel = new BroadcastChannel('agentchaos.session.' + location.origin)
-    channel.onmessage = () => { clear(); void restoreSession() }
+    channel.onmessage = () => { clear(); refresh() }
   }
   // Focus checks also cover browsers where BroadcastChannel is unavailable.
   window.addEventListener('focus', () => {
     lastActive = Date.now()
-    void restoreSession()
+    refresh()
   })
   for (const event of ['pointerdown', 'keydown']) window.addEventListener(event, () => { lastActive = Date.now() }, { passive: true })
   setInterval(() => {
@@ -130,7 +132,7 @@ export function startSession() {
     if (Date.now() >= Math.min(idleDeadline, user.absolute_expires_at * 1000)) { clear('会话已过期，请重新登录。'); return }
     // Keep an actively used page alive, without turning background polling/SSE into activity.
     if (document.visibilityState === 'visible' && Date.now() - lastActive < 60000)
-      void restoreSession()
+      refresh()
   }, 30000)
-  void restoreSession()
+  refresh()
 }
