@@ -94,7 +94,7 @@ async function verify() {
       </ul>
     </div>
 
-    <AgentRunSummary v-if="item && !diagnosis" :execution="item" source="自建 Agent · 个人模型账户计费" :receipts="receipts" :reply="reply">
+    <AgentRunSummary v-if="item && !diagnosis" glass :execution="item" source="自建 Agent · 个人模型账户计费" :receipts="receipts" :reply="reply">
       <template #actions>
         <ElButton type="primary" @click="emit('diagnose', item.execution_id)">前往链路诊断</ElButton>
         <ElButton class="ac-action" @click="emit('assertions')">查看规则判定</ElButton>
