@@ -11,7 +11,7 @@ import PersonalModelSetup from './components/PersonalModelSetup.vue'
 import SessionAccess from './components/SessionAccess.vue'
 import { restoreSession, session, startSession } from './api/session'
 import { accessible, groupsFor, navigationPath, pageTitle } from './navigation'
-import { guideNotice, openGuide } from './guidance'
+import { guideAnchorPath, guideNotice, openGuide } from './guidance'
 import './copilotHistory'
 const PageGuidance = defineAsyncComponent(() => import('./components/PageGuidance.vue'))
 const AssistantWindow = defineAsyncComponent(() => import('./components/AssistantWindow.vue'))
@@ -38,10 +38,9 @@ function viewportChanged() { if (!media?.matches) mobileNavigation.value = false
 onMounted(() => { media = window.matchMedia('(max-width: 760px)'); media.addEventListener('change', viewportChanged) })
 onBeforeUnmount(() => media?.removeEventListener('change', viewportChanged))
 watch([() => route.path, session.epoch], () => { mobileNavigation.value = false })
-watch([() => route.fullPath, session.epoch], (_, __, cleanup) => {
-  const path = route.fullPath
-  guideNotice.value = ''
-  if (!['#worker-operations', '#execution-controls'].includes(route.hash)) return
+watch([() => route.fullPath, session.epoch], () => { guideNotice.value = '' })
+watch([guideAnchorPath, session.epoch], ([path], _, cleanup) => {
+  if (!path || route.fullPath !== path) return
   const id = route.hash.slice(1), deadline = Date.now() + 5000
   let timer: ReturnType<typeof setTimeout> | undefined, cancelled = false
   function locate() {
@@ -81,7 +80,7 @@ watch([() => route.fullPath, session.epoch], (_, __, cleanup) => {
             <div class="app-topbar-tools">
               <div class="app-topbar-preferences">
                 <button v-if="!basic && !administration" class="navigation-icon-button" type="button" aria-label="打开页面使用指引" title="使用指引" @click="openGuide('page')"><CircleHelp aria-hidden="true" /></button>
-                <PersonalModelSetup v-if="personalModels && permitted" :key="session.epoch.value" />
+                <PersonalModelSetup v-if="personalModels" :key="session.epoch.value" :show-trigger="permitted" />
                 <ThemeToggle />
               </div>
               <SessionAccess v-if="session.identity.value" />
@@ -100,7 +99,7 @@ watch([() => route.fullPath, session.epoch], (_, __, cleanup) => {
         </main>
       </div>
     </div>
-    <AssistantWindow v-if="!basic && (!administration || permitted)" :local-only="administration" />
+    <AssistantWindow v-if="!administration || permitted" :local-only="administration" />
     <ElDrawer v-model="mobileNavigation" title="导航菜单" direction="ltr" size="min(258px,84vw)" :with-header="false" class="app-navigation-drawer">
       <AppSidebar drawer @navigate="mobileNavigation = false" @close="mobileNavigation = false" />
     </ElDrawer>
@@ -180,15 +179,17 @@ watch([() => route.fullPath, session.epoch], (_, __, cleanup) => {
   .app-topbar-preferences { gap: 0; padding: 0; }
 }
 @media (max-width: 560px) {
-  .app-topbar-grid { grid-template-areas: 'location location' 'search tools'; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 8px; padding-block: 5px 7px; }
+  .app-topbar-grid { grid-template-areas: 'location search' 'tools tools'; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; padding-block: 4px 6px; }
   .app-topbar .topbar-location { gap: 9px; }
   .topbar-current { border: 0; padding: 0; }
   .topbar-module { display: none; }
   .app-topbar :deep(.quick-nav-trigger) { justify-content: flex-start; padding-inline: 8px; gap: 6px; }
   .app-topbar :deep(.quick-nav-trigger > span) { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .app-topbar :deep(.quick-nav-trigger kbd) { display: none; }
-  .app-topbar-tools { gap: 6px; }
-  :global(html:has(.app-topbar)) { scroll-padding-block-start: 46px; }
+  .app-topbar-tools { justify-self: stretch; justify-content: space-between; gap: 6px; }
+  .app-topbar :deep(.session-identity) { min-width: 0; flex-shrink: 1; }
+  .app-topbar :deep(.session-username) { max-width: 114px; }
+  :global(html:has(.app-topbar)) { scroll-padding-block-start: 112px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .app-topbar :is(.navigation-icon-button, .topbar-login-link),

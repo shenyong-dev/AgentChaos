@@ -7,7 +7,7 @@ from importlib.metadata import version
 
 from sqlalchemy import text
 
-from app.agents.versions import canonical_hash
+from app.agents.versions import build_base_manifest, canonical_hash
 from app.core.config import PROJECT_ROOT
 from app.db.fixtures import validate_test_scope
 from reference_agents.refund.store import RefundStore
@@ -16,6 +16,7 @@ from reference_agents.refund.tools import schemas
 
 class RefundAdapter:
     kind = "reference_refund"
+    domain = "refund"
 
     def __init__(self, engine, settings):
         self.engine, self.settings = engine, settings
@@ -32,24 +33,30 @@ class RefundAdapter:
         path = root / "refund-ledgers" / binding / (canonical_hash(scope) + ".sqlite3")
         return RefundStore(path, owner)
 
-    def prepare(self, scope, owner):
+    def prepare(self, scope, owner, *, session=None):
+        _ = session
         self.store(scope, owner).prepare()
 
-    def snapshot(self, scope, owner):
+    def snapshot(self, scope, owner, *, session=None):
+        _ = session
         return self.store(scope, owner).snapshot()
+
+    def evaluator_manifest(self):
+        from app.adapters.refund_rules import evaluator_manifest
+
+        return evaluator_manifest()
+
+    def evaluate(self, definitions, bundle, *, goal=None, owner=None):
+        from app.adapters.refund_rules import evaluate
+
+        return evaluate(definitions, bundle, goal=goal, owner=owner)
 
     def manifest(self):
         from app.adapters.refund_rules import evaluator_manifest
-        from app.agents.registry import ToolRegistry
-        from app.agents.retrieval import KnowledgeRetriever
-        from app.agents.versions import build_manifest
-        from app.services.booking import BookingService
 
         s = self.settings
-        # Common provider/dependency/source inventory, then replace domain-specific parts.
-        retriever = KnowledgeRetriever(self.engine)
-        value = build_manifest(s, retriever, ToolRegistry(BookingService(self.engine), retriever))
-        value.pop("config_hash")
+        # Common provider/dependency/source inventory without coupling to BookingService.
+        value = build_base_manifest(s)
         for p in sorted((PROJECT_ROOT / "backend/reference_agents").rglob("*")):
             if p.is_file() and p.suffix in {".py", ".txt"}:
                 value["sources"][p.relative_to(PROJECT_ROOT).as_posix()] = hashlib.sha256(

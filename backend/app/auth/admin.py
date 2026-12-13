@@ -10,25 +10,18 @@ from sqlalchemy.orm import Session
 
 from app.agents.errors import AgentError
 from app.auth.service import account_stamp
-from app.core.model_access import global_enabled
 from app.core.passwords import hash_password
-from app.executors.budget import authorization_limit
+from app.executors.budget import executor_configured
 from app.executors.control import advisory
 from app.interactive.budget import authorized
-from app.models import ModelCallPolicy, Target, TargetVersion, TestRun, User
+from app.models import Target, TargetVersion, TestRun, User
 
 log = logging.getLogger("agentchaos.admin")
 SESSION_ID = re.compile(r"[a-f0-9]{64}")
 
 
 def account(user):
-    return dict(
-        id=user.id,
-        username=user.username,
-        role=user.role,
-        enabled=user.enabled,
-        model_calls_enabled=user.model_calls_enabled,
-    )
+    return dict(id=user.id, username=user.username, role=user.role, enabled=user.enabled)
 
 
 def require_current_admin(db, actor):
@@ -58,7 +51,6 @@ class AdminService:
             counts = dict(db.execute(select(User.role, func.count()).group_by(User.role)).all())
             runs = db.scalar(select(func.count()).select_from(TestRun))
             targets = db.scalar(select(func.count()).select_from(Target))
-            model_calls = global_enabled(db)
         settings = self.auth.settings
         has_key = bool(settings.deepseek_api_key.get_secret_value())
         return dict(
@@ -66,33 +58,9 @@ class AdminService:
             roles=counts,
             targets=targets,
             runs=runs,
-            model_calls_enabled=model_calls,
             interactive_configured=has_key and authorized(settings),
-            batch_configured=has_key
-            and settings.executor_allow_paid_model_calls
-            and bool(authorization_limit(settings)),
+            batch_configured=has_key and executor_configured(settings),
         )
-
-    def change_model_calls(self, actor, enabled, target=None):
-        with (
-            advisory(self.engine, "admin-account-change") as connection,
-            Session(connection) as db,
-            db.begin(),
-        ):
-            require_current_admin(db, actor)
-            if target is None:
-                policy = db.get(ModelCallPolicy, 1, with_for_update=True)
-                if policy is None:
-                    db.add(ModelCallPolicy(id=1, enabled=enabled))
-                else:
-                    policy.enabled = enabled
-            else:
-                row = db.get(User, target, with_for_update=True)
-                if row is None:
-                    raise AgentError("account_not_found", "账号不存在。", 404)
-                row.model_calls_enabled = enabled
-        log.info("real model access changed actor=%s target=%s enabled=%s", actor, target, enabled)
-        return {"model_calls_enabled": enabled}
 
     def runs(self, cursor):
         with Session(self.engine) as db:

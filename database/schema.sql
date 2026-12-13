@@ -1,7 +1,7 @@
 -- AgentChaos public schema; generated from all Alembic upgrades.
 -- EMPTY MySQL 8 database only. Never import into the local/cloud working database.
 -- No CREATE DATABASE, USE, account passwords or historical records.
--- Schema revision: 20261129_0013
+-- Schema revision: 20261210_0015
 SET NAMES utf8mb4;
 SET SESSION time_zone = '+00:00';
 
@@ -778,3 +778,51 @@ UPDATE alembic_version SET version_num='20261129_0012' WHERE alembic_version.ver
 ALTER TABLE ac_hosted_model_connections ADD COLUMN provider VARCHAR(32) NOT NULL DEFAULT 'deepseek';
 
 UPDATE alembic_version SET version_num='20261129_0013' WHERE alembic_version.version_num = '20261129_0012';
+
+-- Running upgrade 20261129_0013 -> 20261209_0014
+
+CREATE TABLE ac_copilot_sessions (
+    session_id VARCHAR(36) COLLATE utf8mb4_bin NOT NULL,
+    owner_id BIGINT UNSIGNED NOT NULL,
+    identity_stamp VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+    title VARCHAR(160) NOT NULL DEFAULT '',
+    context_json JSON NOT NULL,
+    context_hash VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+    configuration_hash VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+    selected_json JSON,
+    pending_task_json JSON,
+    history_json JSON NOT NULL,
+    turns_count INTEGER NOT NULL DEFAULT '0',
+    created_at DATETIME(6) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    CONSTRAINT pk_ac_copilot_sessions PRIMARY KEY (session_id),
+    CONSTRAINT fk_ac_copilot_sessions_owner_id_ac_users FOREIGN KEY(owner_id) REFERENCES ac_users (id)
+)ENGINE=InnoDB CHARSET=utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+
+CREATE INDEX ix_copilot_sessions_owner_updated ON ac_copilot_sessions (owner_id, identity_stamp, updated_at);
+
+CREATE TABLE ac_copilot_turns (
+    session_id VARCHAR(36) COLLATE utf8mb4_bin NOT NULL,
+    request_id VARCHAR(36) COLLATE utf8mb4_bin NOT NULL,
+    owner_id BIGINT UNSIGNED NOT NULL,
+    seq_no INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    question_hash VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+    status VARCHAR(24) NOT NULL,
+    receipt_json JSON NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    finished_at DATETIME(6),
+    CONSTRAINT pk_ac_copilot_turns PRIMARY KEY (session_id, request_id),
+    CONSTRAINT fk_ac_copilot_turns_session_id_ac_copilot_sessions FOREIGN KEY(session_id) REFERENCES ac_copilot_sessions (session_id),
+    CONSTRAINT fk_ac_copilot_turns_owner_id_ac_users FOREIGN KEY(owner_id) REFERENCES ac_users (id)
+)ENGINE=InnoDB CHARSET=utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+
+CREATE INDEX ix_copilot_turns_session_seq ON ac_copilot_turns (session_id, seq_no);
+
+UPDATE alembic_version SET version_num='20261209_0014' WHERE alembic_version.version_num = '20261129_0013';
+
+-- Running upgrade 20261209_0014 -> 20261210_0015
+
+ALTER TABLE ac_hosted_model_connections ADD COLUMN base_url VARCHAR(255) NULL, ADD COLUMN label VARCHAR(64) NULL, DROP PRIMARY KEY, ADD PRIMARY KEY (owner_id, provider);
+
+UPDATE alembic_version SET version_num='20261210_0015' WHERE alembic_version.version_num = '20261209_0014';

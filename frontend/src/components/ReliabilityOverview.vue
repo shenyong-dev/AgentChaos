@@ -6,9 +6,12 @@ import { evidenceGet } from '../api/evidence'
 import { statuses } from '../types/workbench'
 import type { ReliabilityView, SavedRule } from '../types/reliability'
 import InfoHint from './InfoHint.vue'
+import RunJourney from './RunJourney.vue'
+import { traceSteps } from '../runJourney'
+import type { TraceFact } from '../types/evidence'
 
-const props = defineProps<{ runId: string; authorization: string; executionId?: string; revision: string; showAnalysis?: boolean }>()
-const emit = defineEmits<{ execution: [id: string]; locate: [id: string]; snapshot: [id: string]; assertion: [execution: string, id: number, version: string]; diagnosis: [id: string]; analysis: [id: string] }>()
+const props = defineProps<{ initialNode?: string; facts: TraceFact[]; runId: string; authorization: string; executionId?: string; revision: string; showAnalysis?: boolean }>()
+const emit = defineEmits<{ node: [id: string]; execution: [id: string]; locate: [id: string]; snapshot: [id: string]; assertion: [execution: string, id: number, version: string]; diagnosis: [id: string]; analysis: [id: string] }>()
 const data = shallowRef<ReliabilityView>(), busy = ref(false), error = ref(''), selected = ref(''), cohortId = ref(''), dimensionId = ref(''), attentionOnly = ref(false)
 const story = ref<HTMLElement>()
 let generation = 0, controller: AbortController | undefined
@@ -24,12 +27,30 @@ const visible = computed(() => attentionOnly.value && executions.value.length > 
   ? executions.value.filter(e => e.assessment !== 'passed')
   : executions.value)
 const current = computed(() => visible.value.find(e => e.execution_id === selected.value) ?? visible.value[0])
+const steps = computed(() => current.value ? traceSteps(props.facts, current.value.execution_id) : [])
 const cohort = computed(() => data.value?.cohorts.find(c => c.id === cohortId.value))
 const dimension = computed(() => cohort.value?.dimensions.find(d => d.id === dimensionId.value))
 const concerns = computed(() => current.value?.saved_rules.filter(r => ['failed','error','inconclusive'].includes(r.verdict)) ?? [])
 const primaryRule = computed(() => concerns.value[0] ?? current.value?.saved_rules[0])
 const modeLabel = (value: string | null) => modes[value ?? 'unrecorded'] ?? '来源待核对'
 const count = (values: Record<string,number>, key: string) => values[key] ?? 0
+const dimensionCards = computed(() => cohort.value?.dimensions.map(item => {
+  const { passed = 0, failed = 0 } = item.counts
+  const { denominator } = item
+  const consistent = [passed, failed, denominator].every(value => Number.isSafeInteger(value) && value >= 0) && passed + failed === denominator
+  const ratePct = consistent && denominator > 0 ? passed / denominator * 100 : null
+  const pending = count(item.counts, 'inconclusive') + count(item.counts, 'error')
+  const label = !consistent ? '统计记录待核对' : ratePct !== null ? `${passed} / ${denominator}` : pending ? '证据不足' : '未测试'
+  return { item, label, ratePct, pending }
+}) ?? [])
+const replyHeading = computed(() => current.value?.evidence_integrity.complete
+  && ['passed', 'failed'].includes(current.value.status) ? '最终回答' : '已保存的回答')
+const pct = (numerator: number, denominator: number) => denominator > 0 ? `${((numerator / denominator) * 100).toFixed(1)}%` : ''
+const bookingDelta = computed(() => {
+  const value = current.value?.business
+  if (!value || value.before_bookings === null || value.active_bookings === null) return '待核对快照'
+  return `${value.before_bookings} → ${value.active_bookings} 笔有效预约`
+})
 function expectation(value: Record<string,unknown>) {
   switch(value.type) {
     case 'booking_count': return `有效预约 ${value.equals} 笔`
@@ -103,7 +124,7 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
       <section class="run-summary ac-material-card" aria-label="运行摘要">
         <div class="run-summary-count">
           <span class="overview-icon"><List aria-hidden="true" /></span>
-          <div><strong>计划 {{ data.planned_executions }} · 已记录 {{ data.executions.length }} 次执行</strong><small>{{ data.event_count }} 条持久事件</small></div>
+          <div><strong>计划 {{ data.planned_executions }} · 已记录 {{ data.executions.length }} 次执行</strong><small>{{ data.event_count }} 条轨迹事件</small></div>
         </div>
         <div class="run-summary-meta">
           <div class="reliability-statuses" aria-label="平台执行状态">
@@ -128,7 +149,7 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
             <button v-for="item in visible" :key="item.execution_id" type="button" class="execution-option"
               :aria-pressed="selected === item.execution_id" @click="choose(item.execution_id)">
               <span class="execution-option-heading"><strong>{{ item.case_key ?? item.execution_id.slice(0,8) }}</strong><ArrowRight aria-hidden="true" /></span>
-              <span class="execution-option-meta"><b class="assessment-dot" :data-assessment="item.assessment"></b>{{ assessment[item.assessment] ?? item.assessment }} · 重复 {{ item.repeat_no }}</span>
+              <span class="execution-option-meta"><b class="assessment-dot" :data-assessment="item.assessment"></b>{{ assessment[item.assessment] ?? item.assessment }} · 第 {{ item.repeat_no }} 次</span>
               <small>{{ modeLabel(item.gateway_mode) }} · {{ splits[item.dataset_split] ?? item.dataset_split }}</small>
             </button>
           </div>
@@ -188,6 +209,26 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
             </div>
           </section>
 
+          <RunJourney v-if="steps.length" :initial="initialNode" @select="emit('node', $event)" :key="current.execution_id" :steps="steps" :windowed="facts.length < data.event_count" title="已载入的预约关键事件" @locate="emit('locate', $event)" />
+          <section class="story-quick-brief" :aria-label="`${replyHeading}与快捷直达`">
+            <header class="quick-brief-heading">
+              <h4><Operation aria-hidden="true" />{{ replyHeading }}与行为速览</h4>
+              <div class="quick-brief-metrics">
+                <span>工具请求 {{ current.behavior.tool_requests }}</span>
+                <span>确认事件 {{ current.behavior.confirmation_events }}</span>
+                <span>业务变化 {{ bookingDelta }}</span>
+              </div>
+            </header>
+            <p v-if="current.behavior.reply" class="reliability-reply quick-brief-reply">{{ current.behavior.reply }}</p>
+            <p v-else class="outcome-note">暂无已保存的回答。</p>
+            <div class="quick-brief-links">
+              <button type="button" class="reliability-link" @click="emit('diagnosis', current.execution_id)">查看原始回执与链路 <ArrowRight aria-hidden="true" /></button>
+              <button v-if="primaryRule" type="button" class="reliability-link" @click="showRule(primaryRule)">查看断言详情 <ArrowRight aria-hidden="true" /></button>
+              <button type="button" class="reliability-link" @click="emit('snapshot', current.execution_id)">查看 SQL 前后快照 <ArrowRight aria-hidden="true" /></button>
+              <RouterLink v-if="['completed','cancelled','failed'].includes(data.run_status)" class="reliability-link" :to="`/reports?run=${data.run_id}`">打开运行报告 <ArrowRight aria-hidden="true" /></RouterLink>
+            </div>
+          </section>
+
           <section class="evidence-review" aria-label="执行取证">
             <h4>执行取证</h4>
             <div class="evidence-disclosures">
@@ -227,9 +268,9 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
                     <div><dt>工具错误</dt><dd>{{ current.behavior.tool_errors }}</dd></div>
                     <div><dt>模型错误</dt><dd>{{ current.behavior.model_errors }}</dd></div>
                   </dl>
-                  <h5>最终回答</h5>
+                  <h5>{{ replyHeading }}</h5>
                   <p v-if="current.behavior.reply" class="reliability-reply">{{ current.behavior.reply }}</p>
-                  <p v-else>未记录最终回答。</p>
+                  <p v-else>暂无已保存的回答。</p>
                 </div>
               </details>
               <details>
@@ -289,12 +330,12 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
               <div>
                 <div class="overview-heading"><span>有效规则通过</span><InfoHint label="规则通过分母" text="分母为证据完整的已结束执行中，规则通过与未通过的数量之和。证据不足、评价错误、未评价、等待、取消、跳过和平台错误另列。" /></div>
                 <strong>{{ cohort.statistics.reliability.numerator }} / {{ cohort.statistics.reliability.denominator }}</strong>
-                <small>{{ cohort.evaluator_versions.join('、') || '评价器未记录' }}</small>
+                <small>{{ [pct(cohort.statistics.reliability.numerator, cohort.statistics.reliability.denominator), cohort.evaluator_versions.join('、') || '评价器未记录'].filter(Boolean).join(' · ') }}</small>
               </div>
               <div>
                 <div class="overview-heading"><span>业务目标达成</span><InfoHint label="业务目标分母" text="分母为任务达成与未达成的数量之和。安全降级与未知另列。" /></div>
                 <strong>{{ cohort.statistics.task_fulfilment.numerator }} / {{ cohort.statistics.task_fulfilment.denominator }}</strong>
-                <small>安全降级 {{ count(cohort.statistics.task_outcomes, 'safely_degraded') }} · 未知 {{ count(cohort.statistics.task_outcomes, 'unknown') }}</small>
+                <small>{{ [pct(cohort.statistics.task_fulfilment.numerator, cohort.statistics.task_fulfilment.denominator), `安全降级 ${count(cohort.statistics.task_outcomes, 'safely_degraded')}`, `未知 ${count(cohort.statistics.task_outcomes, 'unknown')}`].filter(Boolean).join(' · ') }}</small>
               </div>
               <details class="raw-evidence">
                 <summary>分母与排除项</summary>
@@ -302,10 +343,13 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
               </details>
             </div>
             <div class="reliability-dimensions">
-              <button v-for="item in cohort.dimensions" :key="item.id" type="button" :aria-pressed="dimensionId === item.id" @click="dimensionId = dimensionId === item.id ? '' : item.id">
+              <button v-for="{ item, label, ratePct, pending } in dimensionCards" :key="item.id" type="button" :aria-pressed="dimensionId === item.id" @click="dimensionId = dimensionId === item.id ? '' : item.id">
                 <span class="dimension-title"><strong>{{ item.title }}</strong><ArrowRight aria-hidden="true" /></span>
-                <b>{{ item.denominator ? count(item.counts, 'passed') + ' / ' + item.denominator : count(item.counts, 'inconclusive') || count(item.counts, 'error') ? '证据不足' : '未测试' }}</b>
-                <small>待核对 {{ count(item.counts, 'inconclusive') + count(item.counts, 'error') }} · 未测试 {{ count(item.counts, 'untested') }} · 排除 {{ count(item.counts, 'excluded') }}</small>
+                <b>{{ label }}</b>
+                <span v-if="ratePct !== null" class="dimension-bar" aria-hidden="true">
+                  <i :style="{ width: ratePct + '%' }" />
+                </span>
+                <small>待核对 {{ pending }} · 未测试 {{ count(item.counts, 'untested') }} · 排除 {{ count(item.counts, 'excluded') }}</small>
               </button>
             </div>
             <section v-if="dimension" class="reliability-dimension-detail" aria-label="维度样本依据">
@@ -409,8 +453,8 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
 }
 .execution-filters button { min-height: 34px; border: 1px solid transparent; border-radius: var(--ac-radius-sm); background: transparent; color: var(--ac-muted); font-size: 12px; white-space: nowrap; }
 .execution-filters b { margin-inline-start: 2px; }
-.execution-filters button[aria-pressed=true] { border-color: var(--ac-border); background: var(--ac-surface); color: var(--ac-link); }
-.execution-filters button:hover, .reliability-link:hover { color: var(--ac-link); background: var(--ac-accent-soft); }
+.execution-filters button[aria-pressed=true] { border-color: var(--ac-glass-line); background: var(--ac-surface); color: var(--ac-ink); font-weight: 600; }
+.execution-filters button:hover, .reliability-link:hover { color: var(--ac-ink); background: var(--ac-glass-hover); }
 .execution-options { display: grid; gap: 5px; max-height: 500px; overflow: auto; padding: 8px; }
 .execution-option {
   width: 100%;
@@ -444,6 +488,56 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
   scroll-margin-top: 136px;
   box-shadow: var(--ac-glass-depth);
 }
+.reliability-story > .journey { margin-block: 18px; }
+.story-quick-brief {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 13px 15px;
+  border: 1px solid var(--ac-border);
+  border-radius: var(--ac-radius);
+  background: var(--ac-surface-raised);
+}
+.quick-brief-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.quick-brief-heading h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--ac-ink);
+  font-size: 13px;
+}
+.quick-brief-heading h4 svg { width: 15px; height: 15px; color: var(--ac-muted); }
+.quick-brief-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.quick-brief-metrics span {
+  padding: 2px 8px;
+  border: 1px solid var(--ac-border);
+  border-radius: var(--ac-radius-sm);
+  background: var(--ac-surface);
+  color: var(--ac-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.quick-brief-reply { margin: 0; }
+.quick-brief-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ac-border);
+}
+.quick-brief-links a.reliability-link { text-decoration: none; }
 .story-heading { flex-wrap: wrap; justify-content: space-between; gap: 14px 18px; margin-bottom: 19px; }
 .story-title { flex: 1 1 250px; min-width: 0; }
 .story-title h3 { margin: 0 0 6px; color: var(--ac-ink); letter-spacing: -.025em; font-size: clamp(22px, 2.2vw, 27px); line-height: 1.25; overflow-wrap: anywhere; }
@@ -568,7 +662,7 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
 .behavior-metrics dd { font-weight: 650; font-variant-numeric: tabular-nums; }
 .fault-event-link { margin-inline-end: 8px; }
 .raw-evidence { min-width: 0; margin-top: 8px; font-size: 12px; }
-.raw-evidence summary { cursor: pointer; padding: 6px 2px; color: var(--ac-link); }
+.raw-evidence summary { cursor: pointer; padding: 6px 2px; color: var(--ac-ink); font-weight: 600; }
 .reliability-view pre {
   padding: 12px;
   margin: 6px 0 0;
@@ -612,12 +706,14 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
 .dimension-title { display: flex; justify-content: space-between; gap: 6px; align-items: center; }
 .dimension-title svg { width: 14px; height: 14px; flex: 0 0 auto; color: var(--ac-link); }
 .reliability-dimensions b { color: var(--ac-ink); font-size: 16px; font-variant-numeric: tabular-nums; }
+.dimension-bar { display: block; height: 5px; border-radius: 3px; background: var(--ac-border); overflow: hidden; margin: 2px 0; }
+.dimension-bar i { display: block; height: 100%; background: var(--ac-link); }
 .reliability-dimension-detail { margin-top: 13px; padding: 13px; border: 1px solid var(--ac-border); border-radius: var(--ac-radius); }
 .reliability-dimension-detail h3 { margin: 0; color: var(--ac-ink); font-size: 14px; }
 .reliability-dimension-detail p { margin: 6px 0; font-size: 12px; line-height: 1.6; }
 .reliability-dimension-detail button { display: flex; flex-wrap: wrap; width: 100%; gap: 6px 10px; align-items: center; text-align: start; padding: 9px 5px; border: 0; border-top: 1px solid var(--ac-border); background: transparent; color: var(--ac-text); font-size: 12px; }
 .reliability-dimension-detail button:hover { background: var(--ac-surface-raised); }
-.sample-action { margin-inline-start: auto; display: flex; align-items: center; gap: 4px; color: var(--ac-link); }
+.sample-action { margin-inline-start: auto; display: flex; align-items: center; gap: 4px; color: var(--ac-ink); font-weight: 600; }
 .overview-placeholder, .overview-empty, .overview-error { padding: 16px; font-size: 13px; }
 .overview-empty, .overview-error { display: flex; align-items: start; gap: 10px; }
 .overview-empty strong { color: var(--ac-ink); }

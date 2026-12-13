@@ -13,6 +13,7 @@ from langgraph.types import interrupt
 
 from app.agents.context import compose_context
 from app.agents.errors import AgentError
+from app.agents.gateway import ModelGateway
 from app.agents.participants import fields_for_input
 from app.agents.state import AgentState
 from app.evidence.recorder import semantic
@@ -61,11 +62,13 @@ def build_agent_graph(
                 **recorder.model_metadata,
             )
         try:
+            options = {"deadline": config["configurable"].get("deadline")}
             if authorize_call is not None:
-                authorize_call(state["actor_key"])
-            message, record = gateway.invoke(
-                context, registry.schemas, deadline=config["configurable"].get("deadline")
-            )
+                if isinstance(gateway, ModelGateway):
+                    options["authorize_attempt"] = lambda: authorize_call(state["actor_key"])
+                else:
+                    authorize_call(state["actor_key"])
+            message, record = gateway.invoke(context, registry.schemas, **options)
         except Exception as exc:
             if recorder:
                 recorder.model_end(
@@ -86,6 +89,11 @@ def build_agent_graph(
                 "type": "model",
                 "call_id": record["call_id"],
                 "source_turn": state["turn_index"],
+                "model_source": record.get("model_source", "platform"),
+                "provider": record.get("provider"),
+                "provider_label": record.get("provider_label"),
+                "billing": record.get("billing", "platform"),
+                "model_requested": record.get("model_requested"),
                 "usage": record.get("usage"),
                 "estimated_peak_microusd": record.get("estimated_peak_microusd"),
                 "model_returned": record.get("response", {}).get("model_returned"),

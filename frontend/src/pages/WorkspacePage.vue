@@ -12,21 +12,25 @@ import CaseReadingGuide from '../components/CaseReadingGuide.vue'
 import VersionRegistration from '../components/VersionRegistration.vue'
 import { workspace } from '../api/workspace'
 import { session } from '../api/session'
-import { agentManagement } from '../navigation'
+import { resumedView, useSectionView } from '../sectionMemory'
 import { canOperate } from '../roles'
 const RunWizard = defineAsyncComponent(() => import('../components/RunWizard.vue'))
 import { evidenceGet } from '../api/evidence'
 import { openGuide, useGuideSelection, guidanceGet, checkedRoute, type GuideDecision } from '../guidance'
-import { categories, externalFaultNames, type ExternalFault, statuses, knowledgeNames, runState, runLabel, runResults } from '../types/workbench'
+import { categories, externalFaultNames, type ExternalFault, statuses, knowledgeNames, runState, runLabel, runReadableTitle, runResults } from '../types/workbench'
+import { observedModesLabel } from '../productCopy'
 import type { Page, Overview, CaseRow, CaseDetail, RunRow, VersionRow } from '../types/workbench'
 const route = useRoute(), router = useRouter()
 const basic = computed(() => session.identity.value?.role === 'user')
 const initialExternalFault = computed(() => {
   const value = route.query.external_fault
-  return value === 'response_timeout' || value === 'tool_error' ? value : undefined
+  return typeof value === 'string' && Object.hasOwn(externalFaultNames, value) ? value as ExternalFault : undefined
 })
 const managesTargets = computed(() => canOperate(session.identity.value?.role))
-const section = computed(() => route.path === '/targets' ? 'targets' : route.path === '/library' ? 'library' : route.path === '/workbench' ? 'runs' : 'overview')
+const section = computed(() => {
+  const path = route.matched.at(-1)?.path
+  return path === '/targets' ? 'targets' : path === '/library' ? 'library' : path === '/workbench' ? 'runs' : 'overview'
+})
 const titles = { targets: '对象与版本', library: '开发用例库', runs: '测试工作台' }
 const busy = ref(false), error = ref(''), q = ref(''), filter = ref(''), cursor = ref(0), history = ref<number[]>([])
 const runs = ref<Page<RunRow>>(), cases = ref<Page<CaseRow>>(), versions = ref<Page<VersionRow>>()
@@ -34,6 +38,7 @@ const expandedVersionGroups = ref(new Set<number>())
 const detail = ref<CaseDetail>(), caseOpen = ref(false)
 const focusExpectedOnOpen = ref(false)
 const createOpen = ref(false), createRendered = ref(false), caseOrder = ref('newest')
+const directCase = ref<{ id: number; adapterType: string }>()
 let generation = 0, caseRequest = 0
 const selected = workspace.selection
 const guideVersion = ref(0)
@@ -84,9 +89,18 @@ function toggleVersionGroup(id: number) {
   else expandedVersionGroups.value.add(id)
 }
 function clearCaseFilters() { q.value = ''; filter.value = ''; caseOrder.value = 'newest'; void load(true) }
+const appliedRunQuery = ref('')
+useSectionView(path => ({
+  list: {
+    term: path === '/workbench' ? appliedRunQuery.value : q.value,
+    filter: filter.value, order: caseOrder.value, cursor: cursor.value,
+    history: [...history.value], expanded: [...expandedVersionGroups.value],
+  },
+}))
 function queryString() {
   const p = new URLSearchParams({ cursor: String(cursor.value), limit: '20' })
-  if (q.value) p.set('q', q.value)
+  const term = section.value === 'runs' ? appliedRunQuery.value : q.value
+  if (term) p.set('q', term)
   if (section.value === 'library') {
     p.set('order', caseOrder.value)
     if (filter.value) p.set('category', filter.value)
@@ -97,7 +111,7 @@ function queryString() {
 }
 async function load(reset = false) {
   if (!workspace.authorization.value) return
-  if (reset) { cursor.value = 0; history.value = [] }
+  if (reset) { cursor.value = 0; history.value = []; appliedRunQuery.value = section.value === 'runs' ? q.value.trim() : '' }
   const token = ++generation, header = workspace.authorization.value
   busy.value = true; error.value = ''
   try {
@@ -128,17 +142,50 @@ function focusExpectedSection() {
   focusExpectedOnOpen.value = false
   document.getElementById('guide-expected')?.focus()
 }
-function openCreate() { if (route.query.source) { createOpen.value = false; void router.replace({ query: { ...route.query, source: undefined, action: undefined } }).then(() => { createOpen.value = true }) } else createOpen.value = true }
+function openCreate() { directCase.value = undefined; if (route.query.source) { createOpen.value = false; void router.replace({ query: { ...route.query, source: undefined, action: undefined, pair: undefined, repair_version: undefined, external_fault: undefined } }).then(() => { createOpen.value = true }) } else createOpen.value = true }
 function closeWizard() {
   if (createOpen.value) return
   createRendered.value = false
+  directCase.value = undefined
 }
 function guideRow(data: CaseDetail): CaseRow { const g = data.guidance; return { id: data.case_revision_id, case_key: g.case_key, revision: g.revision, family_key: String(data.dsl.family_key), category: String(data.dsl.category), split: 'dev', content_hash: data.content_hash, turns: g.turns.length, review_status: String(data.dsl.review_status ?? 'approved'), runnable: true, adapter_type: String(data.dsl.adapter_type ?? 'langgraph_booking'), knowledge_profile: g.prerequisites.knowledge_profile, default_knowledge_compatible: g.prerequisites.default_knowledge_compatible, guidance: { title: g.title, risk: g.risk, status: g.status, guide_hash: g.guide_hash } } }
 function runThisCase() { const row = cases.value?.items.find(c => c.id === detail.value?.case_revision_id) ?? (detail.value ? guideRow(detail.value) : undefined); if (!row || !row.default_knowledge_compatible) return; selected.value = [row]; caseOpen.value = false; openCreate() }
 watch(createOpen, open => { if (open) createRendered.value = true }, { flush: 'sync' })
-watch([section, workspace.authorization], () => { generation++; q.value = ''; filter.value = ''; caseOrder.value = 'newest'; runs.value = undefined; cases.value = undefined; versions.value = undefined; expandedVersionGroups.value.clear(); detail.value = undefined; caseOpen.value = false; createOpen.value = false; if (workspace.authorization.value) void load(true) }, { immediate: true })
-watch([() => route.query.source, () => route.query.create, workspace.authorization], () => {
-  if (section.value === 'runs' && workspace.authorization.value && (route.query.source || route.query.create === '1')) {
+watch([section, workspace.authorization], () => {
+  generation++
+  const saved = resumedView(route.path)?.list
+  q.value = saved ? saved.term : ''
+  appliedRunQuery.value = section.value === 'runs' ? q.value : ''
+  filter.value = saved ? saved.filter : ''
+  caseOrder.value = saved ? saved.order : 'newest'
+  cursor.value = saved ? saved.cursor : 0
+  history.value = saved ? [...saved.history] : []
+  expandedVersionGroups.value = new Set(saved?.expanded)
+  runs.value = undefined; cases.value = undefined; versions.value = undefined
+  detail.value = undefined; caseOpen.value = false; createOpen.value = false
+  if (workspace.authorization.value) void load()
+}, { immediate: true })
+watch([() => route.query.source, () => route.query.pair, () => route.query.create, () => route.query.case_id, workspace.authorization], async () => {
+  const header = workspace.authorization.value, path = route.fullPath, epoch = session.epoch.value
+  if (section.value !== 'runs' || !header) return
+  const current = () => path === route.fullPath && epoch === session.epoch.value
+  if (typeof route.query.case_id === 'string' && /^\d+$/.test(route.query.case_id)) {
+    const cid = route.query.case_id
+    try {
+      const data = await evidenceGet<CaseDetail>(`/workbench/cases/${encodeURIComponent(cid)}`, header)
+      if (current()) {
+        const row = guideRow(data)
+        directCase.value = { id: row.id, adapterType: row.adapter_type ?? 'langgraph_booking' }
+        createOpen.value = true
+        void router.replace({ query: { ...route.query, case_id: undefined, source: undefined, action: undefined } })
+      }
+    } catch (e) {
+      if (current()) error.value = (e as Error).message
+    }
+    return
+  }
+  if (route.query.source || route.query.create === '1') {
+    directCase.value = undefined
     createOpen.value = true
     if (route.query.create === '1') void router.replace({ query: { ...route.query, create: undefined } })
   }
@@ -177,9 +224,8 @@ onBeforeUnmount(() => generation++)
           <RouterLink class="ac-action" to="/library"><component :is="moduleIcons.library" aria-hidden="true" />开发用例库</RouterLink>
           <ElButton :icon="Plus" type="primary" :loading="busy" @click="openCreate">新建运行</ElButton>
         </div>
-        <div v-if="section === 'targets' && (managesTargets || basic)" class="catalog-actions">
-          <RouterLink v-if="!basic" class="ac-action" to="/environment"><component :is="moduleIcons.environment" aria-hidden="true" />检查工程环境</RouterLink>
-          <RouterLink class="ac-action" :to="agentManagement.path"><component :is="agentManagement.icon" aria-hidden="true" />{{ agentManagement.label }}<Right aria-hidden="true" /></RouterLink>
+        <div v-if="section === 'targets' && !basic && managesTargets" class="catalog-actions">
+          <RouterLink class="ac-action" to="/environment"><component :is="moduleIcons.environment" aria-hidden="true" />检查工程环境</RouterLink>
         </div>
         <div v-else-if="section === 'library'" class="catalog-actions">
           <RouterLink v-if="!basic" class="ac-action" to="/cases"><component :is="moduleIcons.candidates" aria-hidden="true" />生成与审核</RouterLink>
@@ -188,7 +234,7 @@ onBeforeUnmount(() => generation++)
       </template>
     </div>
 
-    <p v-if="workspace.pendingRun.value" class="workspace-note" role="status">上一次创建结果尚待查证，原始请求参数已保留。点击“新建运行”可继续核对同一次请求。</p>
+    <p v-if="workspace.pendingRun.value" class="workspace-note" role="status">上一次创建结果尚未确认，原请求参数已保留。点击“新建运行”可核对同一次请求状态，不会重复创建。</p>
     <p v-if="workspace.overview.value?.executor.observed_gateway_modes?.includes('offline_test_double')" class="offline-notice" role="note">本工作区含明确的离线模型验收记录；SQL、Redis、工具和事件为实际运行，不能计为DeepSeek模型能力成绩。</p>
     <p v-if="error" class="evidence-error" role="alert">{{ error }}</p>
     <template v-if="workspace.authorization.value">
@@ -223,8 +269,8 @@ onBeforeUnmount(() => generation++)
       <form v-if="section === 'library' || section === 'runs'" class="workspace-filters workspace-result-filters" :class="{ 'library-filters ac-material-card': section === 'library' }" @submit.prevent="load(true)">
         <h2 v-if="section === 'library'" class="library-filter-title">查找用例</h2>
         <ElInput v-model="q" :aria-label="section === 'library' ? '搜索用例编号' : '搜索运行标识'"
-          :placeholder="section === 'library' ? '搜索用例编号…' : '搜索运行 UUID 前缀…'" clearable autocomplete="off" :spellcheck="false"
-          @clear="section === 'library' && load(true)">
+          :placeholder="section === 'library' ? '搜索用例编号…' : '搜索对象、用例、故障或运行 UUID…'" maxlength="80" clearable autocomplete="off" :spellcheck="false"
+          @clear="load(true)">
           <template #prefix><Search aria-hidden="true" /></template>
         </ElInput>
         <ElSelect v-model="filter" class="form-select" popper-class="form-select-dropdown" :fit-input-width="true"
@@ -289,7 +335,7 @@ onBeforeUnmount(() => generation++)
         <section v-if="cases" class="catalog-panel library-panel" aria-labelledby="library-results-title" :aria-busy="busy">
           <header class="catalog-panel-header library-panel-header">
             <div><h2 id="library-results-title">用例列表</h2><p>本页 {{ cases.items.length }} 条</p></div>
-            <div class="case-selection-summary"><span aria-live="polite">已选 <strong>{{ selected.length }}</strong> 条</span><ElButton v-if="selected.length" class="ac-action" @click="selected = []">清空选择</ElButton></div>
+            <div class="case-selection-summary"><span aria-live="polite">已选 <strong>{{ selected.length }}</strong> 条</span><ElButton v-if="selected.length" type="primary" size="small" :disabled="busy" @click="openCreate">使用已选 {{ selected.length }} 条新建运行</ElButton><ElButton v-if="selected.length" class="ac-action" @click="selected = []">清空选择</ElButton></div>
           </header>
           <div v-if="cases.items.length" class="table-scroll library-results">
           <table class="workspace-table" role="table" aria-label="开发用例">
@@ -320,21 +366,22 @@ onBeforeUnmount(() => generation++)
             <h2><List aria-hidden="true" />运行记录</h2>
             <span>本页 {{ runs.items.length }} 条</span>
           </header>
-          <div class="run-column-head" aria-hidden="true"><span>运行标识</span><span>运行状态与结果</span><span>持久事件</span><span>创建时间</span><span></span></div>
+          <div class="run-column-head" aria-hidden="true"><span>测试运行</span><span>运行状态与结果</span><span>轨迹事件</span><span>创建时间</span><span></span></div>
           <RouterLink v-for="row in runs.items" :key="row.run_id" :to="`/runs/${row.run_id}`" class="run-row">
             <div class="run-name">
-              <strong>{{ row.run_id.slice(0, 8) }}<small>{{ row.run_id.slice(8) }}</small></strong>
-              <span>版本 {{ row.target_version_id }} · {{ row.executions }} 次执行 · {{ (row.fault && (externalFaultNames[row.fault as ExternalFault] ?? row.fault)) || '未配置故障' }} · {{ row.observed_modes?.length ? row.observed_modes.map(m => m === 'offline_test_double' ? '离线受控模型' : m === 'real_provider' ? '真实模型' : m === 'external_http' ? '外部 HTTP 服务' : m === 'hosted_byok' ? '个人模型账户' : '来源待核对').join(' / ') : '尚无实际执行来源' }}</span>
+              <strong v-if="runReadableTitle(row)">{{ runReadableTitle(row) }}<small> · {{ row.run_id.slice(0, 8) }}</small></strong>
+              <strong v-else>{{ row.run_id.slice(0, 8) }}<small>{{ row.run_id.slice(8) }}</small></strong>
+              <span>版本 {{ row.target_version_id }} · {{ row.executions }} 次执行 · {{ (row.fault && (externalFaultNames[row.fault as ExternalFault] ?? row.fault)) || '未配置故障' }} · {{ observedModesLabel(row.observed_modes) }}</span>
             </div>
             <div class="run-state" :data-status="runState(row)">{{ runLabel(row) }}</div>
-            <div class="run-event-count"><strong>{{ row.event_count }}</strong><small>持久事件</small></div>
+            <div class="run-event-count"><strong>{{ row.event_count }}</strong><small>轨迹事件</small></div>
             <time :datetime="row.created_at">{{ runDate.format(new Date(row.created_at)) }}</time>
             <span class="run-open ac-action-mark"><Right aria-hidden="true" /></span>
           </RouterLink>
         </section>
         <div v-else-if="runs && !busy" class="workspace-empty">
-          <h2>{{ q || filter ? '没有匹配的运行' : '还没有运行记录' }}</h2>
-          <ElButton v-if="q || filter" @click="q = ''; filter = ''; load(true)">清空筛选</ElButton>
+          <h2>{{ appliedRunQuery || filter ? '没有匹配的运行' : '还没有运行记录' }}</h2>
+          <ElButton v-if="appliedRunQuery || filter" @click="q = ''; filter = ''; load(true)">清空筛选</ElButton>
           <RouterLink v-else class="ac-action" to="/library">浏览开发用例 <Right aria-hidden="true" /></RouterLink>
         </div>
       </template>
@@ -358,7 +405,7 @@ onBeforeUnmount(() => generation++)
         </ElButton>
       </template>
     </ElDialog>
-    <RunWizard v-if="createRendered" v-model="createOpen" :initial-external-fault="initialExternalFault" :source-run-id="typeof route.query.source === 'string' ? route.query.source : undefined" :initial-target-version-id="typeof route.query.repair_version === 'string' && /^\d+$/.test(route.query.repair_version) ? Number(route.query.repair_version) : undefined" :action="route.query.action === 'rerun' ? 'rerun' : route.query.action === 'copy' ? 'copy' : 'new'" @closed="closeWizard" />
+    <RunWizard v-if="createRendered" v-model="createOpen" :initial-case="directCase" :from-library="section === 'library' && selected.length > 0" :start-pair="route.query.pair === '1' && route.query.action === 'copy'" :initial-external-fault="initialExternalFault" :source-run-id="typeof route.query.source === 'string' ? route.query.source : undefined" :initial-target-version-id="typeof route.query.repair_version === 'string' && /^\d+$/.test(route.query.repair_version) ? Number(route.query.repair_version) : undefined" :action="route.query.action === 'rerun' ? 'rerun' : route.query.action === 'copy' ? 'copy' : 'new'" @closed="closeWizard" />
   </section>
 </template>
 
@@ -406,7 +453,9 @@ onBeforeUnmount(() => generation++)
 .workspace-result-filters.library-filters { gap: 9px; margin-bottom: 15px; }
 .library-filter-title { flex: 1 0 100%; }
 .library-filters .el-input { flex: 1 1 200px; max-width: 410px; }
-.case-selection-summary { display: flex; align-items: center; gap: 8px; }
+.case-selection-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.case-selection-summary > .el-button { margin: 0; }
+@media(max-width:760px) { .case-selection-summary > .el-button { min-height: 44px; } }
 .case-selection-summary > span { padding: 5px 9px; border-radius: 8px; background: var(--ac-surface-soft); color: var(--ac-muted); font-size: 13px; white-space: nowrap; }
 .case-selection-summary strong { color: var(--ac-ink); font-variant-numeric: tabular-nums; }
 .library-panel .library-results { margin: 0; border: 0; border-top: 1px solid var(--ac-border); border-radius: 0 0 15px 15px; box-shadow: none; }

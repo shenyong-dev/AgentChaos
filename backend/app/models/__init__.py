@@ -1,5 +1,6 @@
 from app.models.base import Base
 from app.models.booking import Booking, BookingDraft, BookingSlot, Room
+from app.models.copilot import CopilotSessionRecord, CopilotTurnRecord
 from app.models.hosted import HostedConnection, HostedConversation
 from app.models.login import LoginEvent
 from app.models.platform import (
@@ -25,6 +26,8 @@ __all__ = [
     "Booking",
     "BookingDraft",
     "BookingSlot",
+    "CopilotSessionRecord",
+    "CopilotTurnRecord",
     "Defect",
     "FaultProfile",
     "HostedConnection",

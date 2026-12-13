@@ -3,8 +3,9 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid5
 
+from app.evidence.recorder import append_event
 from app.hosted import MODE
-from app.hosted.conversations import HostedConversations
+from app.hosted.conversations import HostedConversations, provider_requests
 from app.hosted.schemas import SendTurn
 
 
@@ -12,23 +13,58 @@ def execute(engine, settings, claim, control, recorder):
     manifest = claim["manifest"]
     limits = manifest["limits"]
     chat = HostedConversations(engine, settings)
+    case_turns = claim["case"]["dsl"]["turns"]
+    total = len(case_turns)
+    fault = manifest.get("external_fault")
+    configured_turn = manifest.get("external_fault_turn")
+    target_fault_index = (
+        (min(configured_turn, total) - 1) if configured_turn else (total - 1)
+    ) if fault else None
     turns = []
-    for index, turn in enumerate(claim["case"]["dsl"]["turns"]):
+    for index, turn in enumerate(case_turns):
         with control.transaction() as (_, _, execution):
             deadline = datetime.fromisoformat(execution.timing_json["deadline"])
         request_id = str(uuid5(UUID(claim["session_id"]), f"hosted-turn:{index}"))
+        turn_fault = fault if target_fault_index == index else None
 
-        def before_send(request_id=request_id):
-            control.step("hosted_model")
-            event_id = recorder.emit(
-                "model.started", node="hosted_model", call_id=request_id, **recorder.model_metadata
-            )
-            with control.transaction() as (_, _, execution):
+        def record_dispatch(request_id=request_id):
+            with control.transaction() as (session, run, execution):
                 saved = execution.timing_json.get("hosted_model_events", {})
+                if request_id in saved:
+                    return
+                started = append_event(
+                    session, run, execution,
+                    {"kind": "model.started", "call_id": request_id, **recorder.model_metadata},
+                    settings=recorder.settings, node="hosted_model",
+                )
                 execution.timing_json = {
                     **execution.timing_json,
-                    "hosted_model_events": {**saved, request_id: {"started": event_id}},
+                    "hosted_model_events": {**saved, request_id: {"started": started.event_uuid}},
                 }
+
+        def on_tool_event(record, request_id=request_id):
+            call_id = f"{request_id}:{record['id']}"
+            requested = recorder.emit(
+                "tool.requested",
+                node="hosted_mock_tool",
+                tool_call_id=call_id,
+                tool=record["name"],
+                arguments=record["arguments"],
+            )
+            code = (
+                "simulated_tool_error" if record.get("fault_injected")
+                else "unknown_mock_tool" if record.get("unknown_tool") else None
+            )
+            recorder.emit(
+                "tool.error" if code else "tool.completed",
+                node="hosted_mock_tool",
+                tool_call_id=call_id,
+                parent=requested,
+                tool=record["name"],
+                visible_result=record["mock_response"],
+                code=code,
+                dispatched=False,
+            )
 
         receipt = chat.send(
             claim["owner_id"],
@@ -42,21 +78,24 @@ def execute(engine, settings, claim, control, recorder):
             batch=True,
             generation=manifest["credential_generation"],
             timeout=(deadline - datetime.now(UTC)).total_seconds(),
-            max_turns=limits["max_model_calls"],
+            max_calls=limits["max_model_calls"],
             max_tokens=limits["max_tokens"],
-            before_send=before_send,
+            before_send=lambda: control.step("hosted_model"),
+            record_dispatch=record_dispatch,
+            fault=turn_fault,
+            on_tool_event=on_tool_event,
         )
         observed = receipt["turns"][index]
         turns.append(observed)
         if observed["status"] != "pending":
-            record_receipt(control, recorder, request_id, observed)
+            record_receipt(control, recorder, request_id, observed, index + 1, turn_fault)
         if observed["status"] != "received":
             break
     final = turns[-1]
     unknown = final["status"] in {"pending", "unknown"}
     status = "error" if final["status"] == "failed" else "inconclusive"
-    code = "hosted_receipt_unknown" if unknown else final.get("code")
-    if final.get("finish") == "length":
+    code = final.get("code") or ("hosted_receipt_unknown" if unknown else None)
+    if final.get("finish") == "length" and not code:
         code = "hosted_reply_truncated"
     error = {"category": "model", "code": code} if code else None
     output = {
@@ -70,25 +109,45 @@ def execute(engine, settings, claim, control, recorder):
             **execution.usage_json,
             "hosted": {
                 "billing": MODE,
-                "requests": sum(not row.get("not_sent") for row in turns),
+                "requests": sum(provider_requests(row) for row in turns),
                 "reported_input_tokens": sum(row["input_tokens"] for row in usage),
                 "reported_output_tokens": sum(row["output_tokens"] for row in usage),
                 "receipt_usage_missing": sum(
-                    row.get("usage") is None and not row.get("not_sent") for row in turns
+                    row.get(
+                        "unreported_calls", provider_requests(row) if row["usage"] is None else 0
+                    )
+                    for row in turns
                 ),
             },
         }
     return status, output, error
 
 
-def record_receipt(control, recorder, request_id, observed):
-    from app.evidence.recorder import append_event
-
+def record_receipt(control, recorder, request_id, observed, turn, fault):
     with control.transaction() as (session, run, execution):
         events = execution.timing_json.get("hosted_model_events", {})
-        entry = events.get(request_id)
-        if not entry or "finished" in entry:
+        entry = events.get(request_id, {})
+        if "finished" in entry:
             return
+        parent = entry.get("started")
+        if fault:
+            applied = observed.get("simulated_fault") == fault
+            source = (
+                "mock_tool" if fault == "tool_error"
+                else "platform_after_receipt" if fault == "truncated_response"
+                else "platform_before_send"
+            )
+            fault_row = append_event(
+                session, run, execution,
+                {
+                    "kind": "hosted.fault.injected" if applied else "hosted.fault.not_applied",
+                    "fault_type": fault, "request_id": request_id, "turn": turn,
+                    "source": source, "delay_ms": observed.get("delay_ms"),
+                },
+                settings=recorder.settings, node="hosted_model", parent=parent,
+            )
+            if parent is None:
+                parent = fault_row.event_uuid
         row = append_event(
             session,
             run,
@@ -98,12 +157,13 @@ def record_receipt(control, recorder, request_id, observed):
                 "call_id": request_id,
                 "code": observed.get("code"),
                 "usage": observed["usage"],
+                "model_requests": provider_requests(observed),
                 "response": observed.get("reply"),
                 **recorder.model_metadata,
             },
             settings=recorder.settings,
             node="hosted_model",
-            parent=entry["started"],
+            parent=parent,
         )
         execution.timing_json = {
             **execution.timing_json,

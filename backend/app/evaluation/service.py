@@ -6,27 +6,48 @@ from copy import deepcopy
 from uuid import UUID, uuid5
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
 from app.core.config import PROJECT_ROOT
-from app.evaluation.engine import Evidence, evaluate, evaluator_manifest
+from app.evaluation.engine import Evidence
 from app.evidence.recorder import EVIDENCE_ROOT, append_event, redact
 from app.executors.control import TERMINAL
-from app.external.registry import is_external
-from app.hosted import is_hosted
 from app.models import Artifact, AssertionResult, TestExecution, TestRun, TraceEvent
 
 
+def latest_rule_assertions(execution_ids):
+    rules = select(AssertionResult).where(
+        AssertionResult.execution_id.in_(execution_ids),
+        AssertionResult.evaluator_kind == "rule",
+    )
+    latest_ids = (
+        rules.with_only_columns(func.max(AssertionResult.id).label("id"))
+        .group_by(AssertionResult.execution_id)
+        .subquery()
+    )
+    latest = aliased(AssertionResult)
+    return rules.join(
+        latest,
+        (latest.execution_id == AssertionResult.execution_id)
+        & (latest.evaluator_version == AssertionResult.evaluator_version),
+    ).join(latest_ids, latest.id == latest_ids.c.id)
+
+
 def load_evidence(session, run, execution, *, closing=False, lock_events=True):
-    events, issues, errors, cache = [], [], [], {}
     query = (
         select(TraceEvent)
         .where(TraceEvent.execution_id == execution.id)
         .order_by(TraceEvent.run_seq_no)
     )
     rows = list(session.scalars(query.with_for_update() if lock_events else query))
+    return evidence_from_events(session, run, execution, rows, closing=closing)
+
+
+def evidence_from_events(session, run, execution, rows, *, closing=False):
+    """Validate one execution in run sequence order, including preloaded report rows."""
+    events, issues, errors, cache = [], [], [], {}
     for attempt in {r.attempt_no for r in rows}:
         numbers = [r.seq_no for r in rows if r.attempt_no == attempt]
         if numbers != list(range(1, max(numbers) + 1)):
@@ -174,23 +195,10 @@ def bounded(value):
 
 
 def persist_evaluation(session, run, execution, settings, *, closing=False, automatic=False):
-    refund = run.manifest_json.get("adapter_type") == "reference_refund"
-    external = is_external(run.manifest_json.get("adapter_type"))
-    hosted = is_hosted(run.manifest_json.get("adapter_type"))
-    if external:
-        from app.external.rules import evaluator_manifest as external_manifest
+    from app.adapters import evaluator_for
 
-        manifest = external_manifest()
-    elif refund:
-        from app.adapters.refund_rules import evaluator_manifest as refund_manifest
-
-        manifest = refund_manifest()
-    elif hosted:
-        from app.hosted.cases import evaluator_manifest as hosted_manifest
-
-        manifest = hosted_manifest()
-    else:
-        manifest = evaluator_manifest()
+    adapter_type = run.manifest_json.get("adapter_type")
+    manifest, run_evaluator = evaluator_for(adapter_type)
     if automatic and run.manifest_json.get("evaluation") != manifest:
         raise AgentError("evaluator_version_unavailable", "当前评价器不匹配冻结版本。", 409)
     expected = execution.input_snapshot_json["dsl"]
@@ -211,20 +219,7 @@ def persist_evaluation(session, run, execution, settings, *, closing=False, auto
     )
     if existing:
         return summarize(existing)
-    if external:
-        from app.external.rules import evaluate as external_evaluate
-
-        outcome = external_evaluate(definitions, bundle, goal=goal)
-    elif refund:
-        from app.adapters.refund_rules import evaluate as evaluate_refund
-
-        outcome = evaluate_refund(definitions, bundle, goal=goal, owner=run.created_by)
-    elif hosted:
-        from app.hosted.cases import evaluate as evaluate_hosted
-
-        outcome = evaluate_hosted(definitions, bundle)
-    else:
-        outcome = evaluate(definitions, bundle, goal=goal)
+    outcome = run_evaluator(definitions, bundle, goal=goal, owner=run.created_by)
     for result in outcome["results"]:
         clean = redact(result, settings)
         row = AssertionResult(

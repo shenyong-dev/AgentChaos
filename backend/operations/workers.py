@@ -192,7 +192,7 @@ def snapshot(folder, settings):
             values[key] = "host.docker.internal"
     values["app_env"] = "test" if settings.app_env == "test" else "development"
     values["casegen_allow_paid_model_calls"] = False
-    values["judge_allow_paid_model_calls"] = False
+    # Preserve judge_allow_paid_model_calls so Celery S04 async batch judging matches API policy.
     path = folder / "runtime.env"
     lines = []
     for key, value in values.items():
@@ -286,10 +286,14 @@ def create_container(docker, role, record, release, env_file, image):
             "--mount",
             f"type=bind,source={source},target=/workspace/AgentChaos/{target},readonly",
         ]
-    for source, target in (
+    data_mounts = [
         (folder_path(record) / "data", ".local"),
         (PROJECT_ROOT / ".cache/jieba", ".cache/jieba"),
-    ):
+    ]
+    if role == "worker" and record.get("profile") == "main" and not record.get("control"):
+        # The Windows API reads the append-only files written by async judging.
+        data_mounts.append((PROJECT_ROOT / ".local/judging", ".local/judging"))
+    for source, target in data_mounts:
         source.mkdir(parents=True, exist_ok=True)
         args += ["--mount", f"type=bind,source={source},target=/workspace/AgentChaos/{target}"]
     entrypoint = (

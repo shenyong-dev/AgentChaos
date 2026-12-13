@@ -82,7 +82,7 @@ class Calls:
         self.control, self.entry, self.settings, self.recorder = control, entry, settings, recorder
         self.client = Client(entry, settings, owner=owner)
 
-    def reserve(self, original):
+    def reserve(self, original, *, local_diagnostic=None):
         key = original["request_id"]
         with self.control.transaction() as (_, run, execution):
             timing = deepcopy(execution.timing_json)
@@ -95,7 +95,7 @@ class Calls:
                 raise AgentError(
                     "external_pending_unknown", "存在未查明的原调用，禁止发送新输入。", 409
                 )
-            charge = original["operation"] == "execute"
+            charge = original["operation"] == "execute" and local_diagnostic is None
             upper = self.entry.cost_upper_microusd if charge else 0
             tokens = self.entry.token_upper if charge else 0
             usage = deepcopy(execution.usage_json)
@@ -122,6 +122,8 @@ class Calls:
                 "attempt": execution.attempt_no,
                 "response": None,
             }
+            if local_diagnostic is not None:
+                intent.update(state="simulated", transport_error=local_diagnostic)
             intents[key] = intent
             execution.timing_json, execution.usage_json = timing, usage
             run.summary_json = summary

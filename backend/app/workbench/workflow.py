@@ -33,6 +33,8 @@ def normalized(values):
         result.pop("fault_profile_id", None)
     if result.get("external_fault") is None:
         result.pop("external_fault", None)
+    if result.get("external_fault_turn") is None:
+        result.pop("external_fault_turn", None)
     return result
 
 
@@ -54,6 +56,23 @@ def gateway_mode(adapter_type, default):
     return "external_http" if is_external(adapter_type) else default
 
 
+def normal_plan(plan):
+    configuration = plan.configuration.model_copy(update={
+        "request_id": plan.normal_request_id,
+        "fault_profile_id": None,
+        "external_fault": None,
+        "external_fault_turn": None,
+    })
+    return plan.model_copy(update={"configuration": configuration, "normal_request_id": None})
+
+
+def comparable_conditions(manifest):
+    return {
+        key: value for key, value in manifest.items()
+        if key not in {"fault_profile", "external_fault", "external_fault_turn"}
+    }
+
+
 class WorkflowService:
     def __init__(self, engine, settings, *, readiness=collect_readiness, mode="real_provider"):
         self.engine, self.settings, self.readiness, self.mode = engine, settings, readiness, mode
@@ -67,6 +86,7 @@ class WorkflowService:
                     settings.executor_allow_paid_model_calls,
                     settings.casegen_allow_paid_model_calls,
                     settings.judge_allow_paid_model_calls,
+                    settings.dev_open_model_access,
                     settings.external_agent_calls_enabled,
                 )
             )
@@ -120,6 +140,8 @@ class WorkflowService:
             "fault_profile_id": (manifest.get("fault_profile") or {}).get("id"),
             **({"external_fault": manifest["external_fault"]} if manifest.get("external_fault")
                else {}),
+            **({"external_fault_turn": manifest["external_fault_turn"]}
+               if manifest.get("external_fault_turn") is not None else {}),
         }
         modes = sorted(
             {
@@ -134,6 +156,8 @@ class WorkflowService:
             "target_id": target_id,
             "source_manifest_hash": value["manifest_hash"],
             "configuration": configuration,
+            **({"credential_generation": manifest["credential_generation"]}
+               if "credential_generation" in manifest else {}),
             "cases": cases,
             "gateway_modes": modes,
             "boundary": "再次运行创建新记录，保留可取得的原条件，不保证模型逐字相同；"
@@ -211,6 +235,13 @@ class WorkflowService:
             _, manifest, _, _ = RunService(self.engine, self.settings).prepare_configuration(
                 session, owner, plan.configuration, "preview"
             )
+            if hosted and source and plan.action == "rerun" and (
+                manifest.get("credential_generation") != source.get("credential_generation")
+            ):
+                raise AgentError(
+                    "rerun_conditions_changed",
+                    "个人模型凭据已经变更。请使用复制并修改，按当前连接重新预检。", 409,
+                )
             if self.mode == "real_provider" and not (
                 is_external(manifest.get("adapter_type")) or hosted
             ):
@@ -304,7 +335,14 @@ class WorkflowService:
         return report, list(dict.fromkeys(blocked))
 
     async def preview(self, owner, plan, *, trial=None):
+        if trial and plan.normal_request_id:
+            raise AgentError("run_pair_trial", "请在测试工作台核对并创建故障对照。", 409)
         source, delta, manifest = self.validate(owner, plan)
+        _, normal_delta, baseline = (
+            self.validate(owner, normal_plan(plan)) if plan.normal_request_id else (None, [], None)
+        )
+        if baseline and comparable_conditions(baseline) != comparable_conditions(manifest):
+            raise AgentError("run_configuration_changed", "两组运行条件发生变化，请重新检查。", 409)
         report, blockers = await self.observe(plan, manifest, owner=owner)
         identifier = secrets.token_hex(32)
         now = datetime.now(UTC)
@@ -330,6 +368,10 @@ class WorkflowService:
             "created_at": now.isoformat(),
             "expires_at": (now + timedelta(seconds=60)).isoformat(),
             "configuration_hash": canonical_hash(manifest),
+            **({
+                "normal_configuration_hash": canonical_hash(baseline),
+                "normal_differences": normal_delta,
+            } if baseline else {}),
         }
         if not blockers:
             with self.client() as client:
@@ -337,6 +379,7 @@ class WorkflowService:
         return {
             "plan_id": identifier if not blockers else None,
             "request_id": str(plan.configuration.request_id),
+            **({"normal_request_id": str(plan.normal_request_id)} if baseline else {}),
             "expires_at": record["expires_at"],
             "queue_deadline": context["queue_deadline"],
             "ready": not blockers,
@@ -374,7 +417,18 @@ class WorkflowService:
                 self.check_approval(existing.manifest_json["workflow"], trial_approved)
                 if authorize:
                     authorize()
-                return {"run_id": existing.run_uuid, "receipt_reused": True}
+                result = {"run_id": existing.run_uuid, "receipt_reused": True}
+                pair = existing.manifest_json["workflow"].get("fault_pair")
+                if pair and pair.get("role") == "fault":
+                    peer = RunService.owned_run(session, owner, pair["peer_run_id"])
+                    if (peer.manifest_json.get("workflow") or {}).get("fault_pair") != {
+                        "role": "normal", "peer_run_id": existing.run_uuid,
+                    }:
+                        raise AgentError("run_pair_incomplete", "无法核对故障对照的正常组。", 409)
+                    result["normal_run_id"] = peer.run_uuid
+                elif pair:
+                    raise AgentError("run_plan_mismatch", "请通过原故障对照请求查证。", 409)
+                return result
         with self.client() as client:
             raw = client.get(self.key(owner, body.plan_id))
         if not raw:
@@ -410,7 +464,23 @@ class WorkflowService:
             if authorize:
                 authorize()
 
-        identifier = RunService(self.engine, self.settings).create(
+        runs = RunService(self.engine, self.settings)
+        if plan.normal_request_id:
+            baseline = normal_plan(plan)
+            normal_hash = record["normal_configuration_hash"]
+            if canonical_hash(self.validate(owner, baseline)[2]) != normal_hash:
+                raise AgentError(
+                    "run_configuration_changed", "正常组运行条件已变化，请重新检查。", 409,
+                )
+            pair = runs.create_fault_pair(
+                owner, baseline.configuration, plan.configuration, workflow=workflow,
+                normal_differences=record["normal_differences"],
+                configuration_hashes={
+                    "normal": normal_hash, "fault": record["configuration_hash"],
+                },
+            )
+            return {**pair, "receipt_reused": False}
+        identifier = runs.create(
             owner, plan.configuration, workflow=workflow,
             expected_configuration_hash=record["configuration_hash"],
             approval=verify_approval if trial_approved else None,

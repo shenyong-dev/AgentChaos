@@ -181,9 +181,14 @@ async function logout() {
   font-size: 15px; font-weight: 670; transition: transform 145ms var(--ac-ease);
 }
 .sign-in-submit:not(:disabled), .sign-in-submit[data-pending]:disabled {
-  color: #fff; border-color: var(--ac-accent);
-  background: linear-gradient(157deg, color-mix(in srgb, var(--ac-accent) 78%, #4b8fff), var(--ac-accent));
-  box-shadow: inset 0 1px #ffffff58, 0 6px 16px #2564df32;
+  color: #fff; border-color: #172338;
+  background: linear-gradient(180deg, #2d3e5c 0%, #1c283e 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 22%), 0 6px 18px rgb(22 36 66 / 20%);
+}
+:global(html.dark) .sign-in-submit:not(:disabled), :global(html.dark) .sign-in-submit[data-pending]:disabled {
+  color: #111d33; border-color: rgb(255 255 255 / 45%);
+  background: linear-gradient(180deg, #eef4ff 0%, #d8e5ff 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 88%), 0 6px 20px rgb(148 184 255 / 18%);
 }
 .sign-in-submit[data-pending]:disabled { cursor: progress; }
 .sign-in-submit[data-pending]::after {

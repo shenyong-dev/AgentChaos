@@ -91,17 +91,21 @@ def check(candidate, reference, allowed_profiles):
             for k in ("start_at", "end_at")
         ) or any(goal[k] != expected[k] for k in ("attendees", "room_code")):
             issues.append("task_goal_contradicts_template")
+    text_fp = text_fingerprint(value["turns"], reference)
     return {
         "issues": sorted(set(issues)),
         "warnings": ["自然语言与预期的完整含义仍需人工审核；规则检查不等于语义已确认。"],
         "expected_fixture": template,
-        "text_fingerprint": text_fingerprint(value["turns"], reference),
+        "text_fingerprint": text_fp,
         "semantic_fingerprint": canonical_hash(
             {
                 "profile": candidate.profile,
                 "initial": template["initial"],
                 "final": intent,
                 "count": count,
+                "turn_count": len(value["turns"]),
+                "assertions": value["assertions"],
+                "intent_digest": text_fp,
                 "reference_day": datetime.fromisoformat(reference)
                 .astimezone(ZONE)
                 .date()

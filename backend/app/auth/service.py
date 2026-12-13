@@ -223,6 +223,7 @@ def browser_identity(request, *, operator=False):
     record = get_session_service().resolve(
         request, touch=request.headers.get("x-ac-activity") == "1"
     )
+    request.state.browser_role = record["role"]
     if record["role"] == "user":
         if not basic_route(request):
             raise AgentError("session_role_forbidden", "普通账号无权使用此功能。", 403)

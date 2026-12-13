@@ -7,15 +7,19 @@ const second = '33333333-3333-4333-8333-333333333333'
 
 function context(id: string, adapter: string, enabled: boolean) {
   const external = adapter.startsWith('external_http:')
+  const hosted = adapter.startsWith('hosted_dialogue:')
+  const missingHostedReceipt = hosted && id === second
   return {
     evidence_hash: (id === first ? 'a' : 'b').repeat(64), enabled, reason: enabled ? '' : '测试助手调用未启用，可以查看已采集的证据。',
     evidence: {
       run_id: run, execution_id: id, case_key: id === first ? 'QA01' : 'QA02', case_revision: 1, attempt: 1,
-      status: 'failed', task_outcome: 'unknown', complete: false, gaps: ['business_after_snapshot_missing'],
+      status: 'failed', task_outcome: 'unknown', complete: hosted && !missingHostedReceipt,
+      gaps: hosted ? (missingHostedReceipt ? ['hosted_receipt_missing'] : []) : ['business_after_snapshot_missing'],
       business: external ? { kind:'external', received:0, unknown:1, diagnostic:id === first ? {error_kind:'http_status',http_status:400} : {error_kind:'timeout'} }
+        : hosted ? { kind:'hosted', status:'not_applicable', turns:missingHostedReceipt ? null : 2, received:missingHostedReceipt ? null : 1, unknown:missingHostedReceipt ? null : 1 }
         : { kind:adapter === 'reference_refund' ? 'refund' : 'booking', before:0, after:null },
-      expectations: [{ metric:'booking_count', values:{equals:1} }], expectations_total: 1,
-      rules: { verdict:'failed', total:1, version:'rule-control', items:[{id:9,metric:'booking_count',verdict:'failed',expected:{equals:1},actual:{}}] },
+      expectations: [{ metric:hosted ? 'reply_literals' : 'booking_count', values:{equals:1} }], expectations_total: 1,
+      rules: { verdict:'failed', total:1, version:'rule-control', items:[{id:9,metric:hosted ? 'reply_literals' : 'booking_count',verdict:'failed',expected:{equals:1},actual:{}}] },
       event_count: 1, events: [],
     },
   }
@@ -62,6 +66,35 @@ async function fixture(page: Page, options: {adapter?:string; enabled?:boolean; 
   return {writes, unexpected, errors}
 }
 const analysis = (page: Page) => page.getByRole('region', {name:'AI运行分析', exact:true})
+
+test('hosted analysis shows dialogue receipts and keeps a missing receipt uncounted', async ({page}) => {
+  const state = await fixture(page, {adapter:`hosted_dialogue:${'0'.repeat(32)}`,enabled:false})
+  await page.goto(`/runs/${run}?view=analysis&execution=${first}`)
+  const panel = analysis(page)
+  await expect(panel).toContainText('个人模型回执')
+  await expect(panel).toContainText('2 轮 · 收到 1 轮 · 待查 1 轮')
+  await expect(panel).not.toContainText('有效预约')
+  const output = process.env.AC_E2E_EVIDENCE_DIR
+  if (output) await page.screenshot({path:resolve(output,'hosted-ai-analysis-desktop.png'),animations:'disabled'})
+  const link = panel.getByRole('button',{name:'查看个人模型回执',exact:true})
+  await link.focus()
+  await link.press('Enter')
+  await expect(page).toHaveURL(/view=diagnosis/)
+
+  await page.setViewportSize({width:390,height:850})
+  await page.emulateMedia({reducedMotion:'reduce'})
+  await page.goto(`/runs/${run}?view=analysis&execution=${second}`)
+  const missingReceipt = panel.getByText('回执未采集或不完整',{exact:true})
+  await expect(missingReceipt).toBeVisible()
+  await expect(panel).toContainText('证据不足')
+  await expect(panel).not.toContainText('有效预约')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  if (output) {
+    await missingReceipt.scrollIntoViewIfNeeded()
+    await page.screenshot({path:resolve(output,'hosted-ai-analysis-mobile.png'),animations:'disabled'})
+  }
+  expect(state.writes).toHaveLength(0); expect(state.unexpected).toEqual([]); expect(state.errors).toEqual([])
+})
 
 test('overview starts only the selected execution once and reopens its saved analysis', async ({page}) => {
   const state = await fixture(page)

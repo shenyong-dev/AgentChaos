@@ -24,7 +24,14 @@ async function controls(page:Page,eligible=true){
     if(path.endsWith('/defects'))return send({items:[defect()],has_more:false,next_cursor:null})
     if(path.includes('/reports/runs/'))return send(report(path.split('/').at(-1)!))
     if(path.endsWith('/workbench/versions'))return send({items:versions,has_more:false,next_cursor:null})
-    if(path.endsWith('/workbench/runs'))return send({items:[{run_id:after,status:'completed',target_version_id:2,created_at:'2026-11-06T02:00:00Z'},{run_id:before,status:'completed',target_version_id:1,created_at:'2026-11-06T01:00:00Z'}],has_more:false,next_cursor:null})
+    if(path.endsWith('/workbench/runs')){
+      const rows=[
+        {run_id:after,status:'completed',target_version_id:2,target_name:'离线控制对象',version_no:2,case_keys:['UI-明确离线控制'],case_count:1,created_at:'2026-11-06T02:00:00Z'},
+        {run_id:before,status:'completed',target_version_id:1,target_name:'离线控制对象',version_no:1,case_keys:['UI-明确离线控制'],case_count:1,created_at:'2026-11-06T01:00:00Z'},
+      ]
+      const version=url.searchParams.get('target_version_id')
+      return send({items:version ? rows.filter(row=>String(row.target_version_id)===version) : rows,has_more:false,next_cursor:null})
+    }
     return route.fallback()
   })
   await page.goto(`/reports?tab=defects&defect=${key}`)
@@ -43,7 +50,15 @@ test('defect deep link exposes original fix and immutable audit without writes',
   await expect(dialog.getByRole('button',{name:'核对复核内容',exact:true})).toBeDisabled()
 })
 test('matching evidence enables manual preview but never auto saves verification',async({page})=>{
-  const dialog=await controls(page);await selectExecution(page)
+  const dialog=await controls(page)
+  const query=page.waitForRequest(request=>{
+    const params=new URL(request.url()).searchParams
+    return request.url().includes('/workbench/runs?') && params.get('q')===after
+      && params.get('terminal')==='true' && params.get('target_version_id')==='2'
+  })
+  await selectExecution(page)
+  await query
+  await expect(dialog.getByRole('combobox',{name:'修复验证运行'})).toBeVisible()
   await expect(dialog.getByText('满足验证条件',{exact:true})).toBeVisible();await expect(dialog.getByText(/不代表真实模型修复效果/)).toBeVisible()
   await dialog.getByRole('textbox',{name:'缺陷复核依据',exact:true}).fill('明确离线机械UI验证，不是团队独立语义判断。')
   await dialog.getByText('我已人工查看原始判定与证据，确认以上复核决定。',{exact:true}).click();await expect(dialog.getByRole('checkbox',{name:'确认已人工查看证据',exact:true})).toBeChecked()

@@ -109,3 +109,350 @@ html.dark {
 @media (prefers-reduced-transparency: reduce) {
   :root, html.dark { --ac-glass-face: var(--ac-surface); }
 }
+
+/* Refined Gemini / iOS / Claude Primary Action Surface (replaces flat Element Plus blue) */
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
+  --el-button-bg-color: #21304a;
+  --el-button-border-color: #172338;
+  --el-button-text-color: #ffffff;
+  --el-button-hover-bg-color: #2d4061;
+  --el-button-hover-border-color: #22324e;
+  --el-button-hover-text-color: #ffffff;
+  --el-button-active-bg-color: #162135;
+  --el-button-active-border-color: #121b2b;
+  --el-button-active-text-color: #ffffff;
+  border-radius: 10px;
+  font-weight: 580;
+  letter-spacing: 0.01em;
+  color: #ffffff;
+  border: 1px solid #172338;
+  background: linear-gradient(180deg, #2d3e5c 0%, #1c283e 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 22%), 0 1px 2px rgb(15 24 42 / 14%), 0 4px 12px rgb(24 38 66 / 12%);
+  transition: transform 145ms var(--ac-ease);
+}
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary.el-button--small:not(.is-text):not(.is-link):not(.is-plain) {
+  border-radius: 9px;
+  padding-inline: 13px;
+}
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):hover:not(.is-disabled) {
+  color: #ffffff;
+  border-color: #22324e;
+  background: linear-gradient(180deg, #374b6e 0%, #243452 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 26%), 0 2px 6px rgb(15 24 42 / 16%), 0 8px 18px rgb(28 44 76 / 16%);
+}
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):active:not(.is-disabled) {
+  transform: scale(.985);
+  background: #162135;
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 26%);
+}
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled,
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled:hover {
+  background: var(--ac-surface-soft);
+  border-color: var(--ac-border);
+  color: var(--ac-muted);
+  box-shadow: none;
+}
+
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
+  --el-button-bg-color: #dce8ff;
+  --el-button-border-color: rgb(255 255 255 / 45%);
+  --el-button-text-color: #111d33;
+  --el-button-hover-bg-color: #ecf2ff;
+  --el-button-hover-border-color: rgb(255 255 255 / 65%);
+  --el-button-hover-text-color: #0b1526;
+  --el-button-active-bg-color: #cadbff;
+  --el-button-active-text-color: #0b1526;
+  color: #111d33;
+  border-color: rgb(255 255 255 / 45%);
+  background: linear-gradient(180deg, #eef4ff 0%, #d8e5ff 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 88%), 0 1px 2px rgb(0 0 0 / 32%), 0 6px 18px rgb(148 184 255 / 16%);
+}
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):hover:not(.is-disabled) {
+  color: #0b1526;
+  border-color: rgb(255 255 255 / 68%);
+  background: linear-gradient(180deg, #f7faff 0%, #e4eeff 100%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 3px 10px rgb(0 0 0 / 30%), 0 8px 22px rgb(156 190 255 / 24%);
+}
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):active:not(.is-disabled) {
+  transform: scale(.985);
+  background: #cadbff;
+}
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled,
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled:hover {
+  background: #1f2d42;
+  border-color: var(--ac-border);
+  color: var(--ac-muted);
+  box-shadow: none;
+}
+
+/* Unified Sleek Disclosure Pill-Card across the entire platform */
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+) {
+  padding: 0;
+  margin-top: 10px;
+  border: 1px solid var(--ac-border);
+  border-radius: 11px;
+  background: var(--ac-surface-soft);
+  box-shadow: none;
+  color: var(--ac-text);
+  overflow: hidden;
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+):hover {
+  border-color: var(--ac-glass-line);
+  box-shadow: none;
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+) > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 8px 13px;
+  min-height: 36px;
+  font-size: 12.5px;
+  font-weight: 560;
+  line-height: 1.45;
+  color: var(--ac-muted);
+  cursor: pointer;
+  user-select: none;
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+) > summary::-webkit-details-marker {
+  display: none;
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+) > summary::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  margin-inline-end: 2px;
+  opacity: .72;
+  transition: transform 160ms var(--ac-ease), opacity 160ms var(--ac-ease);
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+)[open] > summary::before {
+  transform: rotate(45deg);
+  opacity: 1;
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+) > summary:hover {
+  color: var(--ac-ink);
+  background: color-mix(in srgb, var(--ac-glass-hover) 52%, transparent);
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+)[open] > summary {
+  color: var(--ac-ink);
+  border-bottom: 1px solid var(--ac-border);
+  background: color-mix(in srgb, var(--ac-surface) 60%, var(--ac-surface-soft));
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+) > :not(summary) {
+  margin-inline: 13px;
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+)[open] > :nth-child(2) {
+  margin-top: 11px;
+}
+:is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+)[open] > :last-child {
+  margin-bottom: 12px;
+}
+:is(.main-shell, .ac-inspect-dialog) details.semantic-raw,
+:is(.main-shell, .ac-inspect-dialog) details.retro-caveats {
+  margin-top: 0;
+}
+html.dark :is(.main-shell, .ac-inspect-dialog) :is(
+  details.quality-disclosure,
+  details.evidence-facts,
+  details.evidence-facts > details,
+  details.event-identity,
+  details.event-raw,
+  details.semantic-raw,
+  details.retro-caveats,
+  details.evaluation-metadata,
+  details.case-guide-source,
+  details.interaction-session-details,
+  details.refund-raw,
+  details.offline-details,
+  details.version-disclosure
+) {
+  background: var(--ac-surface-soft);
+  border-color: var(--ac-border);
+}
+@media (max-width: 760px) {
+  :is(.main-shell, .ac-inspect-dialog) :is(
+    details.quality-disclosure,
+    details.evidence-facts,
+    details.evidence-facts > details,
+    details.event-identity,
+    details.event-raw,
+    details.semantic-raw,
+    details.retro-caveats,
+    details.evaluation-metadata,
+    details.case-guide-source,
+    details.interaction-session-details,
+    details.refund-raw,
+    details.offline-details,
+    details.version-disclosure
+  ) > summary {
+    min-height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary,
+  :is(.main-shell, .ac-inspect-dialog) details > summary::before {
+    transition: none;
+  }
+  :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:active {
+    transform: none;
+  }
+}

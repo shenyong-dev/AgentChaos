@@ -10,7 +10,7 @@ from pydantic import Field
 
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
-from app.external.registry import address, file_entries
+from app.external.registry import address, entry_configuration, file_entries
 from app.external.schema import PREFIX, PROTOCOL, Entry, Strict, unique_json
 
 
@@ -149,18 +149,32 @@ def configured_entries(settings):
     for identity, row in records(settings).items():
         if identity in allowed:
             entry = build(allowed[identity], row.connection, settings)
-            if canonical_hash(entry.model_dump()) == row.entry_hash:
+            if matches_entry_hash(entry, row.entry_hash):
                 result[PREFIX + identity] = entry
     return result
+
+
+def matches_entry_hash(entry, entry_hash):
+    return entry_hash in {
+        canonical_hash(entry_configuration(entry)),
+        canonical_hash(entry.model_dump()),
+    }
 
 
 def save_connection(settings, draft, entry_hash):
     """Caller holds the shared registration lock."""
     saved = records(settings)
     row = SavedConnection(connection=draft, entry_hash=entry_hash)
-    if saved.get(draft.profile_id) == row:
+    previous = saved.get(draft.profile_id)
+    if previous == row:
         return
-    if draft.profile_id in saved:
+    if previous is not None:
+        if previous.connection == draft:
+            entry = entry_for_draft(settings, draft)
+            if matches_entry_hash(entry, previous.entry_hash) and matches_entry_hash(
+                entry, entry_hash
+            ):
+                return
         raise AgentError(
             "external_web_connection_exists",
             "此服务已有配置。请复用原配置，或请维护者批准新的地址标识。",

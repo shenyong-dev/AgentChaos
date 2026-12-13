@@ -516,7 +516,10 @@ class JudgeService:
                 sample_id=sample_id,
             )
             try:
-                message, raw = gateway.invoke(messages, [], deadline=time.monotonic() + 45)
+                message, raw = gateway.invoke(
+                    messages, [], deadline=time.monotonic() + 45,
+                    **({} if self.gateway_factory else {"max_attempts": 1}),
+                )
                 record("provider", raw)
                 try:
                     result = interpret(parse_response(message.content), payload)

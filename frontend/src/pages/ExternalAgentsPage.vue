@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { canOperate, canReview } from '../roles'
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
+import { resumedView, useSectionView } from '../sectionMemory'
 import { useRoute } from 'vue-router'
 import { ElButton, ElCheckbox, ElDialog, ElOption, ElSelect } from 'element-plus'
 import { ArrowRight, Link, Plus, Refresh } from '@element-plus/icons-vue'
-import { CloudCog, ListChecks, Network, RadioTower } from '@lucide/vue'
+import { CloudCog, ListChecks, Network, RadioTower, Route } from '@lucide/vue'
 import { evidenceGet } from '../api/evidence'
-import { workspace, workspacePost, WorkspaceHttpError } from '../api/workspace'
+import { workspace, workspacePost, workspaceRequest, WorkspaceHttpError } from '../api/workspace'
 import ExternalAgentTemplates from '../components/ExternalAgentTemplates.vue'
 import ExternalCaseEditor from '../components/ExternalCaseEditor.vue'
 import ExternalConnectionDialog from '../components/ExternalConnectionDialog.vue'
@@ -33,6 +34,7 @@ const methods = [
 ] as const
 type ConnectionMethod = typeof methods[number]['id']
 const connectionProtocol = ref<ConnectionMethod>()
+useSectionView(() => ({ service: selected.value }))
 let openFromLink = useRoute().query.configure === '1'
 const checked = ref<Check>(), confirmed = ref(false), reviewed = ref(false), current = ref<Case>()
 const busy = ref(false), error = ref(''), notice = ref(''), enabled = ref(false)
@@ -47,10 +49,12 @@ const ownConnections = computed(() => canOperate(role.value) || role.value === '
 const selfAvailable = computed(() => enabled.value && selfService.value)
 const connectionStatus = computed(() => !enabled.value ? '外部接入未开启'
   : selfAvailable.value ? '自助接入可用' : '自助接入未开启')
-const linkMode = computed(() => definition.value?.protocol === 'dify' ? 'Dify' : definition.value?.protocol === 'http-json' ? '通用 HTTP' : 'AgentChaos v1')
-const mapped = computed(() => ['http-json', 'dify'].includes(definition.value?.protocol ?? ''))
+const protocolNames: Record<string, string> = { dify: 'Dify', 'dify-workflow': 'Dify Workflow', 'http-json': '通用 HTTP' }
+const linkMode = computed(() => protocolNames[definition.value?.protocol ?? ''] ?? 'AgentChaos v1')
+const mapped = computed(() => Object.hasOwn(protocolNames, definition.value?.protocol ?? ''))
 const tracing = ref<{ url: string; token: string }>()
 const traceOpen = ref(false), showTraceToken = ref(false)
+const traceAction = ref<InstanceType<typeof ElButton>>()
 const canWriteCase = computed(() => Boolean(definition.value?.enabled && registeredKinds.value.has(selectedKind.value)))
 let epoch = 0, alive = true
 const valid = (ticket: number, identity: string) => alive && ticket === epoch && identity === workspace.authorization.value
@@ -111,11 +115,34 @@ async function action(work: (identity: string) => Promise<string>) {
 async function check() {
   const id = selected.value, ticket = epoch
   await action(async identity => {
-    const result = await evidenceGet<Check>(`/external-agents/check?registered_id=${encodeURIComponent(id)}`, identity, AbortSignal.timeout(50000))
+    const result = await evidenceGet<Check>(`/external-agents/check?registered_id=${encodeURIComponent(id)}`, identity, AbortSignal.timeout(70000))
     if (valid(ticket, identity) && id === selected.value) checked.value = result
     return result.connected ? '连接与版本已核对' : '配置已核对，试跑时验证返回字段'
   })
 }
+const archiveOpen = ref(false)
+async function togglePersonalEnabled() {
+  if (!definition.value?.personal) return
+  const id = definition.value.registered_id
+  const next = !definition.value.enabled
+  await action(async identity => {
+    await workspaceRequest('PATCH', `/external-agents/self-service/${encodeURIComponent(id)}`, { enabled: next }, identity)
+    await load(id)
+    return next ? '已重新启用该外部 Agent' : '已停用该外部 Agent'
+  })
+}
+async function confirmArchivePersonal() {
+  if (!definition.value?.personal) return
+  const id = definition.value.registered_id
+  archiveOpen.value = false
+  await action(async identity => {
+    await workspaceRequest('DELETE', `/external-agents/self-service/${encodeURIComponent(id)}`, undefined, identity)
+    registeredKinds.value.delete('external_http:' + id)
+    await load()
+    return '已归档删除该外部 Agent，自助额度已释放'
+  })
+}
+
 async function openTrace() {
   const id = selected.value, ticket = epoch
   await action(async identity => {
@@ -248,7 +275,7 @@ watch(() => workspace.authorization.value, () => {
   traceOpen.value = false
   editorOpen.value = false
   wizardOpen.value = false
-  void load()
+  void load(resumedView('/external-agents')?.service)
 }, { immediate: true })
 onBeforeUnmount(() => { alive = false; epoch++ })
 </script>
@@ -290,7 +317,7 @@ onBeforeUnmount(() => { alive = false; epoch++ })
             <div>
               <label for="external-target">已配置服务</label>
               <ElSelect id="external-target" v-model="selected" aria-label="外部服务" placeholder="选择外部服务" :disabled="busy">
-                <ElOption v-for="item in definitions" :key="item.registered_id" :value="item.registered_id" :label="item.name" :disabled="!item.enabled" />
+                <ElOption v-for="item in definitions" :key="item.registered_id" :value="item.registered_id" :label="item.enabled ? item.name : `${item.name}（已停用）`" :disabled="!item.enabled && !item.personal" />
               </ElSelect>
             </div>
             <ElButton :icon="Link" :disabled="busy || !selected || !enabled" @click="check">{{ definition?.protocol === 'http-json' ? '核对配置' : '检查连接' }}</ElButton>
@@ -302,14 +329,20 @@ onBeforeUnmount(() => { alive = false; epoch++ })
           </div>
           <p v-else-if="!enabled" class="workspace-note" role="status">外部调用开关未开启。</p>
           <div v-if="definition" class="external-definition">
-            <strong>{{ definition.name }}</strong>
-            <div class="service-meta">
-              <code>{{ definition.revision }}</code>
-              <span v-if="definition.protocol">{{ linkMode }}</span>
-              <span>{{ definition.billing === 'free' ? '声明免费' : '使用外部账户计费' }}</span>
-              <span v-if="definition.author_relation === 'project_example'">项目协议示例</span>
+            <div class="service-details">
+              <strong>{{ definition.name }}</strong>
+              <div class="service-meta">
+                <code>{{ definition.revision }}</code>
+                <span v-if="definition.protocol">{{ linkMode }}</span>
+                <span>{{ definition.billing === 'free' ? '声明免费' : '使用外部账户计费' }}</span>
+                <span v-if="definition.author_relation === 'project_example'">项目协议示例</span>
+              </div>
             </div>
-            <ElButton v-if="mapped && selfService && registeredKinds.has(selectedKind)" text type="primary" :disabled="busy" @click="openTrace">轨迹设置</ElButton>
+            <div class="service-item-actions">
+              <ElButton v-if="mapped && selfService && registeredKinds.has(selectedKind)" ref="traceAction" :icon="Route" :disabled="busy" @click="openTrace">轨迹设置</ElButton>
+              <ElButton v-if="definition.personal" :disabled="busy" @click="togglePersonalEnabled">{{ definition.enabled ? '停用' : '启用' }}</ElButton>
+              <ElButton v-if="definition.personal" type="danger" plain :disabled="busy" @click="archiveOpen = true">归档删除</ElButton>
+            </div>
           </div>
           <div v-if="checked && (!definition?.personal || !registeredKinds.has(selectedKind))" class="external-register">
             <p v-if="notice === '连接与版本已核对'" role="status">{{ notice }}</p>
@@ -317,7 +350,9 @@ onBeforeUnmount(() => { alive = false; epoch++ })
             <ElButton type="primary" :disabled="busy || !confirmed" @click="register">登记对象版本</ElButton>
           </div>
         </div>
-        <footer v-if="canOperate(role)" class="external-card-footer"><details><summary>AgentChaos v1 模板</summary><ExternalAgentTemplates /></details></footer>
+        <footer v-if="canOperate(role)" class="external-card-footer">
+          <details class="quality-disclosure"><summary>AgentChaos v1 模板</summary><ExternalAgentTemplates /></details>
+        </footer>
       </section>
       <section v-if="role" class="external-card cases-card ac-material-card">
         <header class="external-card-header">
@@ -364,7 +399,10 @@ onBeforeUnmount(() => { alive = false; epoch++ })
           </article>
         </div>
         <footer v-if="canOperate(role)" class="external-card-footer">
-          <details><summary>导入 JSON</summary><label class="external-file">导入 JSON 草稿<input type="file" accept="application/json,.json" aria-label="导入外部对话用例" :disabled="busy" @change="importFile" /></label></details>
+          <details class="quality-disclosure">
+            <summary>导入 JSON</summary>
+            <label class="external-file">导入 JSON 草稿<input type="file" accept="application/json,.json" aria-label="导入外部对话用例" :disabled="busy" @change="importFile" /></label>
+          </details>
         </footer>
       </section>
     </div>
@@ -374,13 +412,21 @@ onBeforeUnmount(() => { alive = false; epoch++ })
       <template #feedback><p v-if="error" role="alert" class="evidence-error">{{ error }}</p></template>
     </ExternalCaseEditor>
     <RunWizard v-if="wizardOpen" v-model="wizardOpen" :initial-case="initialCase" />
-    <ElDialog v-model="traceOpen" title="配置 OpenTelemetry" width="min(610px, calc(100vw - 32px))" append-to-body>
+    <ElDialog v-model="traceOpen" title="配置 OpenTelemetry" class="ac-inspect-dialog" modal-class="ac-inspect-overlay" width="min(610px, calc(100vw - 32px))" append-to-body
+      @closed="traceAction?.ref?.focus({ preventScroll: true })">
       <div v-if="tracing" class="trace-form">
         <label>OTLP/HTTP JSON 地址<input :value="tracing.url" readonly @focus="($event.target as HTMLInputElement).select()" /></label>
         <label>轨迹接收令牌<input :value="tracing.token" :type="showTraceToken ? 'text' : 'password'" readonly @focus="($event.target as HTMLInputElement).select()" /></label>
         <ElCheckbox v-model="showTraceToken">显示令牌</ElCheckbox>
         <p>向此地址发送未压缩的 OTLP/HTTP JSON，使用 Bearer 令牌。Agent 需沿用请求的 <code>traceparent</code>。</p>
       </div>
+    </ElDialog>
+    <ElDialog v-model="archiveOpen" title="归档并删除此自助外部 Agent？" width="min(460px, calc(100vw - 32px))" append-to-body>
+      <p>归档后会移除服务并释放一个接入名额。已保存的运行和证据仍可查看。再次接入时请使用新的服务版本号。</p>
+      <template #footer>
+        <ElButton :disabled="busy" @click="archiveOpen = false">取消</ElButton>
+        <ElButton type="danger" :loading="busy" @click="confirmArchivePersonal">确认归档删除</ElButton>
+      </template>
     </ElDialog>
   </section>
 </template>
@@ -391,7 +437,8 @@ onBeforeUnmount(() => { alive = false; epoch++ })
   padding: clamp(14px, 1.8cqi, 22px);
   margin-bottom: 16px; border: 1px solid var(--ac-glass-line); border-radius: 17px;
 }
-.trace-form, .trace-form label { display: grid; gap: 8px; min-width: 0; }
+.trace-form, .trace-form > label:not(.el-checkbox) { display: grid; gap: 8px; min-width: 0; }
+.trace-form { padding-top: 14px; }
 .trace-form input { min-width: 0; box-sizing: border-box; padding: 10px; border: 1px solid var(--ac-border); border-radius: 8px; background: var(--ac-surface); color: var(--ac-ink); }
 .trace-form p { margin: 0; color: var(--el-text-color-secondary); }
 .external-feedback { margin: 0 0 16px; }
@@ -447,9 +494,7 @@ onBeforeUnmount(() => { alive = false; epoch++ })
 .external-stage-icon svg { width: 19px; height: 19px; }
 .external-card-body { padding-block: 18px; }
 .external-card-footer { padding-block: 11px; border-top: 1px solid var(--ac-border); }
-.external-card-footer summary { width: fit-content; color: var(--ac-muted); cursor: pointer; font-size: 13px; }
-.external-card-footer summary:hover { color: var(--ac-link); }
-.external-card-footer :deep(.templates) { margin-top: 10px; }
+.external-card-footer > .quality-disclosure { margin-top: 0; }
 .external-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .external-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .service-picker { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; }
@@ -459,12 +504,13 @@ onBeforeUnmount(() => { alive = false; epoch++ })
 .service-picker :deep(.el-select__wrapper:is(.is-focused, :focus-within)) { box-shadow: inset 0 0 0 2px var(--ac-link); }
 .service-picker :deep(.el-select__input:focus-visible) { outline: none; }
 .external-definition {
-  margin-top: 14px; padding: 14px; border: 1px solid var(--ac-border); border-radius: 9px;
-  background: var(--ac-surface-raised); overflow-wrap: anywhere;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
+  margin-top: 14px; padding: 14px; border: 1px solid var(--ac-border); border-radius: 10px;
+  background: var(--ac-surface-soft);
 }
-.external-definition > strong { display: block; color: var(--ac-ink); font-size: 15px; }
+.service-details { flex: 1 1 165px; min-width: 0; overflow-wrap: anywhere; }
+.service-details > strong { display: block; color: var(--ac-ink); font-size: 15px; }
 .service-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 5px; color: var(--ac-muted); font-size: 13px; }
-.external-definition .workspace-note { margin: 8px 0 0; }
 .external-register {
   display: grid; justify-items: start; gap: 8px; margin-top: 14px; padding: 12px 14px;
   border-inline-start: 3px solid var(--ac-link); border-radius: 5px; background: var(--ac-accent-soft);
@@ -478,9 +524,8 @@ onBeforeUnmount(() => { alive = false; epoch++ })
 }
 .external-empty strong { color: var(--ac-ink); font-size: 15px; font-weight: 620; }
 .external-empty p { margin: 0; max-width: 33em; color: var(--ac-muted); font-size: 13px; line-height: 1.65; }
-.external-card-footer summary { display: list-item; padding-block: 4px; min-height: 28px; }
 .external-card-footer details[open] > :not(summary) { animation: ac-disclosure-enter 180ms var(--ac-ease); }
-.external-file { display: block; padding-top: 8px; font-size: 13px; }
+.external-file { display: block; font-size: 13px; }
 .external-file input { display: block; max-width: 100%; margin-top: 8px; }
 .external-file input:focus-visible { outline-offset: -2px; }
 .external-cases { display: grid; gap: 16px; }
@@ -522,8 +567,8 @@ onBeforeUnmount(() => { alive = false; epoch++ })
   .connection-method:hover:not(:disabled) .method-action svg { transform: translateX(2px); }
 }
 @media (max-width: 760px) {
-  .external-feedback :deep(.el-button), .external-card-footer summary, .external-card :deep(.el-button), .external-cases nav button { min-height: 44px; }
-  .external-card-footer summary { line-height: 36px; }
+  .external-feedback :deep(.el-button), .external-card :deep(.el-button), .external-cases nav button, .trace-form input, .trace-form :deep(.el-checkbox) { min-height: 44px; }
+  .trace-form input { font-size: 16px; }
   .service-picker :deep(.el-select__wrapper) { min-height: 44px; }
   .service-picker :deep(.el-select__selected-item) { font-size: 16px; }
 }

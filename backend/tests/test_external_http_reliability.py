@@ -31,6 +31,7 @@ from app.models import TestExecution, TraceEvent, User
 from app.reports.service import ReportService
 from app.schemas.reports import ExportReport
 from app.schemas.runs import CreateRun
+from app.workbench.workflow import WorkflowService
 from examples.external_http.server import POLICY, Helpdesk, handler
 
 pytestmark = pytest.mark.skipif(
@@ -257,6 +258,46 @@ def test_http_evidence_fault_pairs_and_readback_without_resending(mapped):
     pair = reports.fault_comparison(1, outcomes[None], outcomes["response_timeout"])
     assert pair["conditions_match"] and pair["pairs"][0]["fault"]["transport"] == "receipt_timeout"
     assert len(reports.export(1, outcomes[None], ExportReport(request_id=uuid4()))["items"]) == 3
+
+
+@pytest.mark.parametrize(("fault", "sent"), [("http_429", 0), ("http_503", 0),
+                                             ("truncated_response", 1), ("latency_spike", 2)])
+def test_external_fault_worker_keeps_requested_round_and_actual_usage(mapped, fault, sent):
+    engine, redis, settings, _, _, _ = mapped
+    service = ExternalService(engine, settings)
+    checked = service.inspect(1, "mapped-test")
+    item = service.register(1, "mapped-test", checked["config_hash"])
+    draft = service.import_case(1, case_for("mapped-test"))
+    service.review(2, draft["id"], draft["content_hash"], "approved")
+    runs = RunService(engine, settings)
+    values = CreateRun(
+        request_id=uuid4(), target_version_id=item["version_id"], case_revision_ids=[draft["id"]],
+        external_fault=fault, external_fault_turn=1,
+    )
+    with pytest.raises(AgentError) as out_of_range:
+        runs.create(1, values.model_copy(update={"external_fault_turn": 3}))
+    assert out_of_range.value.code == "external_fault_turn_out_of_range"
+    run = runs.create(1, values)
+    execution = runs.read(1, run)["executions"][0]["execution_id"]
+    assert run_execution(engine, redis, settings, execution)["status"] in {
+        "passed", "failed", "inconclusive",
+    }
+    reports = ReportService(engine, settings)
+    report = reports.read(1, run)
+    saved = report["executions"][0]
+    assert saved["observed_external_fault_turn"] == 1
+    assert saved["usage"]["external"]["calls_started"] == sent
+    summary = report["run"]["summary"]["external"]
+    assert summary["held_upper"] == 0
+    assert summary["charged_upper"] == sent * report["run"]["manifest"]["target"]["external"][
+        "cost_upper_microusd"
+    ]
+    reproduction = WorkflowService(engine, settings).source(1, run)
+    assert reproduction["configuration"]["external_fault_turn"] == 1
+    if not sent:
+        transport = saved["output"]["external_evidence"]["transport"]
+        assert transport["status"] == "simulated_no_request"
+        assert reconcile(engine, settings, 1, run, execution)["items"] == []
 
 
 @pytest.mark.parametrize("mapped", [2], indirect=True)

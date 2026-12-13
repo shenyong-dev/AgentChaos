@@ -186,6 +186,9 @@ class AgentRuntime:
         metadata, state, snapshot = self.snapshot(
             user_id, session_id, read_previous_version=read_previous_version
         )
+        return self.view_from_snapshot(metadata, state, snapshot)
+
+    def view_from_snapshot(self, metadata, state, snapshot):
         result = state.get("business_result")
         if result and result.get("request_key"):
             try:
@@ -208,7 +211,7 @@ class AgentRuntime:
             "",
         )
         return {
-            "session_id": str(session_id),
+            "session_id": metadata["session_id"],
             "revision": metadata["revision"],
             "version_id": metadata["version_id"],
             "config_hash": metadata["config_hash"],
@@ -251,7 +254,7 @@ class AgentRuntime:
             "next_cursor": cursor + limit if cursor + limit < len(messages) else None,
         }
 
-    def act(self, user_id, session_id, body: dict, *, kind="message"):
+    def act(self, user_id, session_id, body: dict, *, kind="message", bound_model_route=None):
         request_id = str(body["request_id"])
         key = self._key(session_id)
         self._metadata(user_id, session_id)
@@ -364,6 +367,9 @@ class AgentRuntime:
                         if declined or (prior_confirmation == "rejected" and not reopens_booking)
                         else "idle",
                     }
+            if bound_model_route is not None:
+                metadata["model_route"] = bound_model_route
+                metadata["tool_chain_route"] = bound_model_route
             try:
                 self.graph.invoke(invoke_input, self._config(session_id, with_deadline=True))
                 if not lock.owned():
@@ -373,6 +379,8 @@ class AgentRuntime:
                 response["revision"] = metadata["revision"]
                 response["last_error"] = None
                 response["status"] = "waiting_confirmation" if response["next_nodes"] else "ready"
+                if bound_model_route is not None and not response["next_nodes"]:
+                    metadata["tool_chain_route"] = None
                 with self.control.transaction() if self.control else nullcontext():
                     with self.redis.pipeline() as pipeline:
                         pipeline.set(key, json.dumps(metadata, ensure_ascii=False))

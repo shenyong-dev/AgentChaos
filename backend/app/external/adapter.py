@@ -4,11 +4,13 @@ import hashlib
 
 from app.agents.versions import canonical_hash
 from app.core.config import PROJECT_ROOT
-from app.external.registry import entry_for
+from app.external.registry import entry_configuration, entry_for
 from app.external.schema import HttpEntry
 
 
 class ExternalAdapter:
+    domain = "external"
+
     def __init__(self, engine, settings, kind, *, entry=None, owner=None):
         self.engine, self.settings, self.kind = engine, settings, kind
         self.entry = entry if entry is not None else entry_for(settings, kind, owner=owner)
@@ -58,7 +60,23 @@ class ExternalAdapter:
                 "id": self.entry.id,
                 "protocol": self.entry.card.protocol,
                 "card": card,
-                "entry_hash": canonical_hash(self.entry.model_dump()),
+                "entry_hash": canonical_hash(entry_configuration(self.entry)),
+                "contract_hash": canonical_hash(
+                    {
+                        "endpoint": self.entry.endpoint,
+                        "pinned_ip": self.entry.pinned_ip,
+                        "credential_ref": self.entry.credential_env,
+                        "timeout_seconds": self.entry.timeout_seconds,
+                        "mapping": self.entry.http.model_dump(mode="json") if mapped else None,
+                        **(
+                            {
+                                "auth_type": self.entry.auth_type,
+                                "auth_header": self.entry.auth_header,
+                            }
+                            if self.entry.auth_type != "bearer" else {}
+                        ),
+                    }
+                ),
                 "billing": card["billing"],
                 "cost_upper_microusd": self.entry.cost_upper_microusd,
                 "token_upper": self.entry.token_upper,
@@ -75,13 +93,26 @@ class ExternalAdapter:
         value["config_hash"] = canonical_hash(value)
         return value
 
-    def prepare(self, scope, owner):
+    def prepare(self, scope, owner, *, session=None):
+        _ = (scope, owner, session)
         # Remote preparation belongs in the leased runner, never in a DB claim transaction.
         return None
 
-    def snapshot(self, scope, owner):
+    def snapshot(self, scope, owner, *, session=None):
+        _ = (scope, owner, session)
         return {
             "status": "not_applicable",
             "origin": "platform_observed",
             "reason": "external_dialogue_has_no_business_fact_adapter",
         }
+
+    def evaluator_manifest(self):
+        from app.external.rules import evaluator_manifest
+
+        return evaluator_manifest()
+
+    def evaluate(self, definitions, bundle, *, goal=None, owner=None):
+        _ = owner
+        from app.external.rules import evaluate
+
+        return evaluate(definitions, bundle, goal=goal)

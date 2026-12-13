@@ -4,8 +4,7 @@ import { pathToFileURL } from 'node:url'
 
 test('replays both sides through five steps and opens the exported report fully offline', async ({ page, context }, testInfo) => {
   await page.route('**/api/v1/**', route => route.abort())
-  await page.goto('/')
-  await page.getByRole('link', { name: '运行离线演示' }).click()
+  await page.goto('/offline-demo')
   await expect(page).toHaveURL(/\/offline-demo$/)
   await expect(page.getByRole('heading', { name: '追查丢失的预约回执' })).toBeVisible()
   await context.setOffline(true)

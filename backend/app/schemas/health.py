@@ -21,7 +21,8 @@ class HealthReport(BaseModel):
 
 
 class ModelRoleConfig(BaseModel):
-    role: Literal["agent", "case_generator", "judge"]
+    role: Literal["agent", "case_generator", "judge", "copilot"]
+    tier: Literal["fast", "reasoning"] = "fast"
     model: str
     thinking: Literal["enabled", "disabled"]
     max_output_tokens: int
@@ -54,3 +55,5 @@ class PublicConfig(BaseModel):
     judge_paid_calls_enabled: bool = False
     judge_budget_unlimited: bool = False
     casegen_budget_unlimited: bool = False
+    dev_open_model_access: bool = False
+    model_max_retries: int = 1

@@ -81,12 +81,13 @@ class CaseFile(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target_kind: str = Field(pattern=r"^external_http:[a-z][a-z0-9_-]{1,40}$")
     case: ExternalCase | ReliabilityCase
+    title: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 def personal_case(row, owner):
     kind = row.fixture_json.get("adapter_type")
     return (
-        row.review_status == "draft"
+        row.review_status in ("draft", "approved")
         and row.dataset_split == "dev"
         and row.fixture_json.get("fixture") == "external-dialogue-v1"
         and is_self(kind)
@@ -99,7 +100,7 @@ def personal_case_query(row, owner):
     source = ("external_import:" + SELF_PREFIX).replace("_", "!_") + "_" * 32
     return (
         row.source.like(source + f":owner:{owner}", escape="!")
-        & (row.review_status == "draft")
+        & row.review_status.in_(("draft", "approved"))
         & (row.dataset_split == "dev")
     )
 
@@ -146,7 +147,7 @@ def guide(snapshot):
     content = snapshot["content"]
     enhanced = content["expected"]["schema_version"] == "external-reliability-1"
     return {
-        "title": content["case_key"],
+        "title": content["fixture"].get("title", content["case_key"]),
         "risk": "根据用例核对回复、工具调用、检索或业务证据。"
         if enhanced else "核对外部回答中的指定文本。",
         "status": "available",

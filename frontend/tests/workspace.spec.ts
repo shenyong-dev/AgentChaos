@@ -56,7 +56,11 @@ test('owned workspace, development pagination, detail, version and mobile layout
   await page.getByRole('button', { name: '查看用例', exact: true }).first().click()
   await expect(page.getByRole('dialog')).toContainText('booking_count')
   await page.getByRole('dialog').getByRole('button', { name: 'Close this dialog' }).click()
-  await page.getByRole('link', { name: '对象与版本', exact: true }).click()
+  // U05: 对象与版本已并入侧栏「Agent 管理」，从用例库经快速跳转进入同一页面。
+  await page.keyboard.press('Control+k')
+  await page.getByRole('dialog', { name: '快速跳转', exact: true }).getByRole('textbox', { name: '搜索页面' }).fill('对象与版本')
+  await page.getByRole('dialog', { name: '快速跳转', exact: true }).getByRole('textbox', { name: '搜索页面' }).press('Enter')
+  await expect(page).toHaveURL(/\/targets$/)
   await expect(page.getByText('当前源码可执行', { exact: true })).toBeVisible()
   await expect(page.getByText('历史冻结版本', { exact: true }).first()).toBeVisible()
   await page.screenshot({ path: resolve(output, 'workspace-versions.png'), fullPage: true })

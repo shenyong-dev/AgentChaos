@@ -146,7 +146,11 @@ def test_unknown_vector_attempt_pauses_new_identifiers(tmp_path):
     assert len(calls) == 1
 
 
-def test_later_tool_evidence_displaces_optional_knowledge(lab):
+def test_later_tool_evidence_displaces_optional_knowledge(lab, monkeypatch):
+    # Keep testing context pressure even though the production limit is now 64 KiB.
+    context_limit = 40_000
+    monkeypatch.setattr("app.copilot.service.COPILOT_CONTEXT_BYTES", context_limit)
+
     class EvidenceTools(SourceTools):
         count = 0
 
@@ -168,15 +172,19 @@ def test_later_tool_evidence_displaces_optional_knowledge(lab):
 
     class TwoRoundGateway:
         calls = 0
+        observed = []
 
         def invoke(self, messages, tools, **kwargs):
             self.calls += 1
             envelope = {
                 "messages": messages_to_dict(messages),
                 "tools": tools,
-                "response_format": {"type": "json_object"},
             }
-            assert len(json.dumps(envelope, ensure_ascii=False).encode()) <= 32768
+            if not tools:
+                envelope["response_format"] = {"type": "json_object"}
+            size = len(json.dumps(envelope, ensure_ascii=False).encode())
+            self.observed.append((size, bool(tools)))
+            assert size <= context_limit
             call = {"call_id": str(uuid4()), "status": "completed"}
             if self.calls == 1:
                 return AIMessage(
@@ -211,6 +219,6 @@ def test_later_tool_evidence_displaces_optional_knowledge(lab):
     )
     created = create(lab, context("environment"), service=service)
     result = ask(service, created, "机械后续工具预算控制")
-    assert result["status"] == "completed", result
+    assert result["status"] == "completed", (result.get("error"), gateway.observed)
     assert gateway.calls == 2 and result["knowledge_context_truncated"] is True
     assert all(s["content_hash"] == canonical_hash(s["content"]) for s in result["sources"])

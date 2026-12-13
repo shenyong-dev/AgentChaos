@@ -54,6 +54,40 @@
           ],
           "default": null,
           "title": "Fault Profile Id"
+        },
+        "external_fault": {
+          "anyOf": [
+            {
+              "enum": [
+                "response_timeout",
+                "tool_error",
+                "latency_spike",
+                "http_429",
+                "http_503",
+                "truncated_response"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "External Fault"
+        },
+        "external_fault_turn": {
+          "anyOf": [
+            {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "External Fault Turn"
         }
       },
       "required": [
@@ -169,6 +203,19 @@
       ],
       "title": "Dispatch",
       "type": "string"
+    },
+    "normal_request_id": {
+      "anyOf": [
+        {
+          "format": "uuid",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Normal Request Id"
     }
   },
   "required": [

@@ -83,17 +83,20 @@ def check(candidate, reference, allowed_profiles):
         ).casefold()
         if c.isalnum()
     )
+    text_fp = canonical_hash({"fixture": "refund-reference-v1", "text": normalized})
     return {
         "issues": sorted(set(issues)),
         "warnings": ["输入是否完整表达所选场景仍需人工审核；机器校验不等于语义已确认。"],
         "expected_fixture": template,
         "fixture": "refund-reference-v1",
-        "text_fingerprint": canonical_hash({"fixture": "refund-reference-v1", "text": normalized}),
+        "text_fingerprint": text_fp,
         "semantic_fingerprint": canonical_hash(
             {
                 "fixture": "refund-reference-v1",
                 "profile": candidate.profile,
                 "expected": expected,
+                "turn_count": len(value["turns"]),
+                "intent_digest": text_fp,
             }
         ),
     }

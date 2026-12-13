@@ -19,19 +19,25 @@ def database_now(session):
 
 
 @contextmanager
-def advisory(engine, name):
-    key = "ac:t05:" + hashlib.sha256(f"{engine.url.database}:{name}".encode()).hexdigest()[:48]
+def advisory(engine, name, *other_names):
+    keys = [
+        "ac:t05:" + hashlib.sha256(f"{engine.url.database}:{value}".encode()).hexdigest()[:48]
+        for value in sorted({name, *other_names})
+    ]
     with engine.connect() as connection:
-        acquired = connection.scalar(text("SELECT GET_LOCK(:key, 3)"), {"key": key}) == 1
-        connection.commit()
-        if not acquired:
-            raise AgentError("executor_busy", "执行协调锁繁忙，请稍后重试。", 503)
+        acquired = []
         try:
+            for key in keys:
+                if connection.scalar(text("SELECT GET_LOCK(:key, 3)"), {"key": key}) != 1:
+                    raise AgentError("executor_busy", "执行协调锁繁忙，请稍后重试。", 503)
+                acquired.append(key)
+            connection.commit()
             yield connection
         finally:
             if connection.in_transaction():
                 connection.rollback()
-            connection.execute(text("SELECT RELEASE_LOCK(:key)"), {"key": key})
+            for key in reversed(acquired):
+                connection.execute(text("SELECT RELEASE_LOCK(:key)"), {"key": key})
             connection.commit()
 
 

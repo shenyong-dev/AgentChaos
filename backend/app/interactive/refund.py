@@ -17,13 +17,14 @@ from app.core.config import PROJECT_ROOT
 from app.core.deployment import source_fingerprint
 from app.core.member_targets import accessible_target_filter
 from app.core.model_access import denied_call, guard_model_call
-from app.interactive.budget import (
-    CALL_LIMIT,
-    InteractionBudget,
-    authorized,
-    limits,
-    local_unlimited,
+from app.core.model_sources import (
+    model_options,
+    normalize_saved_route,
+    resolve_model_route,
+    route_request_from_saved,
+    verify_continuation_route,
 )
+from app.interactive.budget import InteractionBudget, limits
 from app.interactive.refund_control import RefundControl, RefundObserver
 from app.models import Target, TargetVersion, User
 from reference_agents.refund.agent import RefundAgent
@@ -94,38 +95,33 @@ class RefundInteractionService:
             with Session(self.engine) as db:
                 denied = denied_call(db, owner)
         budget = self.budget("access")
-        raw = self.redis.hgetall(budget.key) if not denied and authorized(self.settings) else {}
-        value = {k.decode(): int(v) for k, v in raw.items()}
-        available = bool(
-            authorized(self.settings)
-            and value
-            and not value.get("protocol_overrun")
-            and self.settings.deepseek_api_key.get_secret_value()
-            and all(
-                value.get(k, 0) >= 0 for k in ("charged_estimate", "held_upper", "calls_started")
-            )
-            and (
-                value.get("limit") == -1
-                if local_unlimited(self.settings)
-                else value.get("limit", 0)
-                > value.get("charged_estimate", 0) + value.get("held_upper", 0)
-                and value.get("calls_started", 0) < CALL_LIMIT
-            )
+        available = not denied and budget.available()
+        reason = (
+            denied[1]
+            if denied
+            else "退款源码尚未登记，请由维护者登记当前版本。"
+            if not version
+            else "交互模型调用未就绪，请检查工程环境与原日常额度。"
+            if not available and not self.gateway_factory
+            else ""
         )
+        platform_available = bool(version and (available or self.gateway_factory))
         return {
             "version_id": version,
             "config_hash": manifest["config_hash"],
             "environment_id": self.binding[:12],
             "limits": limits(self.settings),
             "mode": "offline_control" if self.gateway_factory else "real_provider",
-            "model_actions_available": bool(version and (available or self.gateway_factory)),
-            "reason": denied[1]
-            if denied
-            else "退款源码尚未登记，请由维护者登记当前版本。"
-            if not version
-            else "交互模型调用未就绪，请检查工程环境与原日常额度。"
-            if not available and not self.gateway_factory
-            else "",
+            "model_actions_available": platform_available,
+            "reason": reason,
+            "model_options": model_options(
+                self.engine,
+                self.settings,
+                owner,
+                role="agent",
+                platform_available=platform_available,
+                platform_reason="" if platform_available else reason,
+            ),
         }
 
     def lock_name(self, sid):
@@ -151,7 +147,15 @@ class RefundInteractionService:
         sid = str(uuid5(NAMESPACE_URL, f"refund:{self.binding}:{owner}:{body['request_id']}"))
         with self.locked(sid):
             raw = self.redis.get(self.key(sid))
-            digest = canonical_hash(body)
+            digest_body = {
+                k: v
+                for k, v in body.items()
+                if not (
+                    k == "model_route"
+                    and (v is None or (isinstance(v, dict) and v.get("source") == "platform"))
+                )
+            }
+            digest = canonical_hash(digest_body)
             if raw:
                 meta = self.owned(owner, sid)
                 if meta["creation_hash"] != digest:
@@ -160,6 +164,9 @@ class RefundInteractionService:
             manifest, version = self.current(owner)
             if version != body["version_id"]:
                 raise AgentError("refund_version_mismatch", "退款版本已变化，请重新读取。", 409)
+            resolved_route = resolve_model_route(
+                self.engine, self.settings, owner, body.get("model_route"), role="agent"
+            )
             scope = "test:refund:interactive:" + UUID(sid).hex
             store = self.adapter.store(scope, owner)
             if store.path.exists():
@@ -178,6 +185,8 @@ class RefundInteractionService:
                 "creation_hash": digest,
                 "created_at": now(),
                 "status": "creating",
+                "model_route": resolved_route.continuation_record(),
+                "pending_route": None,
                 "history": [],
                 "inflight": None,
                 "state": None,
@@ -198,6 +207,9 @@ class RefundInteractionService:
                 is not None
             )
 
+    def capture_clock(self, owner, sid):
+        return self.owned(owner, sid)["created_at"]
+
     def view(self, owner, sid, *, owned_lock=False):
         meta = self.owned(owner, sid)
         current, version = self.current(owner)
@@ -217,6 +229,7 @@ class RefundInteractionService:
             or meta["version_id"] != version
         )
         history = meta["history"]
+        trace = [json.loads(v) for v in self.redis.lrange(self.key(sid) + ":events", -50, -1)]
         return {
             "session_id": sid,
             "revision": meta["revision"],
@@ -226,6 +239,20 @@ class RefundInteractionService:
             "created_at": meta["created_at"],
             "observed_at": now(),
             "mode": "offline_control" if self.gateway_factory else "real_provider",
+            "model_route": normalize_saved_route(
+                meta.get("model_route"), self.settings, "agent"
+            ),
+            "pending_route": (
+                normalize_saved_route(meta["pending_route"], self.settings, "agent")
+                if meta.get("pending_route")
+                else None
+            ),
+            "personal_calls": sum(
+                1
+                for item in trace
+                if item.get("type") == "model.completed"
+                and (item.get("payload") or {}).get("model_source") == "personal"
+            ),
             "status": meta["status"],
             "processing": processing,
             "uncertain": uncertain,
@@ -241,7 +268,7 @@ class RefundInteractionService:
             "orders": orders,
             "ledger": ledger,
             "usage": self.budget(sid).snapshot(),
-            "trace": [json.loads(v) for v in self.redis.lrange(self.key(sid) + ":events", -50, -1)],
+            "trace": trace,
         }
 
     def receipt(self, owner, sid, request_id):
@@ -253,12 +280,23 @@ class RefundInteractionService:
             value = {"status": "unknown", "request_id": str(request_id)}
         if value["status"] == "processing" and not self.active(sid):
             value = {**value, "status": "unknown"}
+        value["model_route"] = normalize_saved_route(
+            value.get("model_route"), self.settings, "agent"
+        )
         return {"receipt": value, "view": self.view(owner, sid)}
 
     def act(self, owner, sid, body, kind):
         with self.locked(sid) as (connection, lock_name):
             meta = self.owned(owner, sid)
-            digest = canonical_hash({"kind": kind, **body})
+            digest_body = {
+                k: v
+                for k, v in body.items()
+                if not (
+                    k == "model_route"
+                    and (v is None or (isinstance(v, dict) and v.get("source") == "platform"))
+                )
+            }
+            digest = canonical_hash({"kind": kind, **digest_body})
             receipt_key = self.key(sid) + ":receipt:" + body["request_id"]
             prior = self.redis.get(receipt_key)
             if prior:
@@ -282,13 +320,15 @@ class RefundInteractionService:
                 raise AgentError("refund_revision_conflict", "会话已更新，请重新核对草稿。", 409)
             if len(json.dumps(meta, ensure_ascii=False).encode()) > 1_000_000:
                 raise AgentError("refund_context_limit", "本会话较长，请保留记录并新建会话。", 409)
-            draft = (meta.get("state") or {}).get("pending_draft")
+            state = meta.get("state") or {}
+            draft = state.get("pending_draft")
+            pending_confirmation = draft and state.get("confirmation_state") in (
+                "pending", "authorized",
+            )
             if kind == "decision":
                 if (
-                    not draft
+                    not pending_confirmation
                     or any(body[k] != draft[k] for k in ("draft_id", "draft_hash"))
-                    or (meta.get("state") or {}).get("confirmation_state")
-                    not in ("pending", "authorized")
                 ):
                     raise AgentError(
                         "refund_draft_mismatch", "草稿已变化，请重新核对完整草稿。", 409
@@ -303,22 +343,59 @@ class RefundInteractionService:
                     raise AgentError(
                         "refund_confirmation_required", "请核对完整草稿后使用确认按钮。", 409
                     )
+            requested_route = body.get("model_route")
+            if pending_confirmation:
+                expected_req, expected_gen, expected_base = verify_continuation_route(
+                    meta.get("pending_route") or meta.get("model_route"),
+                    requested_route,
+                )
+                resolved_route = resolve_model_route(
+                    self.engine,
+                    self.settings,
+                    owner,
+                    expected_req,
+                    role="agent",
+                    expected_generation=expected_gen,
+                    expected_base_url=expected_base,
+                )
+            elif requested_route is None:
+                inherited_req, _, _ = route_request_from_saved(meta.get("model_route"))
+                resolved_route = resolve_model_route(
+                    self.engine, self.settings, owner, inherited_req, role="agent"
+                )
+            else:
+                resolved_route = resolve_model_route(
+                    self.engine, self.settings, owner, requested_route, role="agent"
+                )
             if self.gateway_factory is None:
                 guard_model_call(self.engine, owner)
-            if not self.access(owner)["model_actions_available"]:
+            if resolved_route.source == "platform" and not self.access(owner)[
+                "model_actions_available"
+            ]:
                 raise AgentError(
                     "refund_model_unavailable", "交互调用未就绪，未发起模型请求。", 403
                 )
             token = str(uuid4())
             meta["inflight"] = {"request_id": body["request_id"], "token": token, "digest": digest}
+            meta["model_route"] = resolved_route.continuation_record()
             self.redis.set(self.key(sid), json.dumps(meta, ensure_ascii=False))
-            receipt = {"request_id": body["request_id"], "digest": digest, "status": "processing"}
+            receipt = {
+                "request_id": body["request_id"],
+                "digest": digest,
+                "model_route": resolved_route.public_summary(),
+                "status": "processing",
+            }
             self.redis.set(receipt_key, json.dumps(receipt))
             control = RefundControl(
                 connection, lock_name, self.redis, self.key(sid), token, meta["source"]
             )
             observer = RefundObserver(
-                self.redis, self.key(sid) + ":events", control, manifest, body["request_id"]
+                self.redis,
+                self.key(sid) + ":events",
+                control,
+                manifest,
+                body["request_id"],
+                route=resolved_route,
             )
             gateway = (
                 self.gateway_factory(sid)
@@ -328,7 +405,12 @@ class RefundInteractionService:
                     self.budget(sid),
                     control=control,
                     audit_directory=PROJECT_ROOT / ".local/refund-interactive/model-calls" / sid,
-                    authorize_call=lambda: guard_model_call(self.engine, owner),
+                    authorize_call=(
+                        (lambda: guard_model_call(self.engine, owner))
+                        if resolved_route.source == "platform"
+                        else None
+                    ),
+                    route=resolved_route,
                 )
             )
             agent = RefundAgent(
@@ -358,14 +440,30 @@ class RefundInteractionService:
                 receipt.update(status="completed")
             except Exception as exc:
                 meta["status"] = "blocked"
-                meta["error"] = {
-                    "code": exc.code if isinstance(exc, AgentError) else "refund_round_failed",
-                    "message": "本轮未完整结束；请核对原回执与模拟账本，不会自动重放。",
+                personal_error_codes = {
+                    "hosted_key_missing",
+                    "hosted_key_changed",
+                    "hosted_provider_credential",
+                    "hosted_provider_funds",
+                    "hosted_provider_rate",
+                    "hosted_provider_rejected",
                 }
+                error_code = exc.code if isinstance(exc, AgentError) else "refund_round_failed"
+                error_message = (
+                    exc.message
+                    if isinstance(exc, AgentError) and exc.code in personal_error_codes
+                    else "本轮未完整结束；请核对原回执与模拟账本，不会自动重放。"
+                )
+                meta["error"] = {"code": error_code, "message": error_message}
                 receipt.update(status="failed", error=meta["error"])
+            has_pending_draft = bool(
+                agent.state.get("pending_draft")
+                and agent.state.get("confirmation_state") in ("pending", "authorized")
+            )
             meta.update(
                 state=agent.state,
                 messages=messages_to_dict(agent.messages),
+                pending_route=resolved_route.continuation_record() if has_pending_draft else None,
                 revision=meta["revision"] + 1,
                 inflight=None,
             )

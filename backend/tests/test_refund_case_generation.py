@@ -200,8 +200,7 @@ def test_unavailable_target_and_cross_domain_receipt_conflict(lab):
     assert unavailable.value.code == "casegen_target_unavailable" and not gateway.calls
     # Historical booking request hashes excluded the newly added default target field.
     req = GenerateCandidates(request_id=uuid4(), profiles=["normal"])
-    body = req.model_dump(mode="json")
-    body.pop("target")
+    body = {"request_id": str(req.request_id), "profiles": ["normal"]}
     frozen = manifest(lab[2], REFERENCE.isoformat(), ["normal"])
     frozen.pop("target")
     svc._append(

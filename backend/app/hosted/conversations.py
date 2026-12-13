@@ -1,6 +1,9 @@
 """Durable send-once turns shared by interactive chat and the Workbench."""
 
 import json
+import re
+import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import uuid5
 
@@ -10,10 +13,11 @@ from sqlalchemy.orm import Session
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
 from app.hosted import provider
-from app.hosted.schemas import MAX_TOKENS, MAX_TURNS
+from app.hosted.schemas import MAX_TOKENS, MAX_TOOL_ROUNDS, MAX_TURNS
 from app.hosted.service import (
     actor,
     checked_connection,
+    clean_fields,
     clean_text,
     connection,
     owned_version,
@@ -22,6 +26,48 @@ from app.hosted.service import (
 from app.models import HostedConversation, User
 
 RECEIPT_WINDOW = 60
+
+
+def provider_requests(turn):
+    return turn.get("provider_requests", int(not turn.get("not_sent")))
+
+
+def _text_terms(text):
+    lowered = text.lower()
+    terms = set(re.findall(r"[a-z0-9]{2,}", lowered))
+    cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", lowered))
+    for i in range(len(cjk) - 1):
+        terms.add(cjk[i : i + 2])
+    if len(cjk) == 1:
+        terms.add(cjk)
+    return terms
+
+
+def retrieve_snippets(snippets, query, *, limit=3):
+    if not snippets or not query:
+        return []
+    q_terms = _text_terms(query)
+    if not q_terms:
+        return []
+    scored = []
+    for index, item in enumerate(snippets):
+        doc_terms = _text_terms(f"{item.get('title', '')} {item.get('content', '')}")
+        overlap = len(q_terms & doc_terms)
+        if overlap > 0:
+            scored.append((overlap, -index, item))
+    scored.sort(reverse=True)
+    return [item for _, _, item in scored[:limit]]
+
+
+def _merge_usage(left, right):
+    if left is None:
+        return right
+    if right is None:
+        return left
+    return {
+        "input_tokens": left["input_tokens"] + right["input_tokens"],
+        "output_tokens": left["output_tokens"] + right["output_tokens"],
+    }
 
 
 def owned_conversation(db, owner, identifier, *, batch=False, lock=False):
@@ -94,11 +140,16 @@ class HostedConversations:
         batch=False,
         generation=None,
         max_turns=MAX_TURNS,
+        max_calls=MAX_TURNS * (MAX_TOOL_ROUNDS + 1),
         max_tokens=MAX_TOKENS,
         timeout=provider.TIMEOUT,
         before_send=None,
+        record_dispatch=None,
+        fault=None,
+        on_tool_event=None,
     ):
         session_id, request_id = str(body.session_id), str(body.request_id)
+        deadline = time.monotonic() + min(timeout, provider.TIMEOUT)
         admission = str(uuid5(body.session_id, request_id))
         digest = canonical_hash([body.version_id, body.expected_turns, body.text])
         with Session(self.engine) as db, db.begin():
@@ -125,6 +176,11 @@ class HostedConversations:
                 raise AgentError("hosted_turn_limit", "当前对话达到调用或时间上限。", 429)
             version, target = owned_version(db, owner, body.version_id)
             manifest, prompt = validate_version(version, target)
+            kb = version.kb_manifest_json or {}
+            snippets = kb.get("knowledge_snippets") or []
+            mock_tools = kb.get("mock_tools") or []
+            ver_provider = manifest.get("provider", "deepseek")
+            expected_base = (manifest.get("hosted") or {}).get("base_url")
             current, key = checked_connection(
                 db,
                 self.settings,
@@ -132,17 +188,30 @@ class HostedConversations:
                 manifest["model_requested"],
                 generation=saved.generation if saved else generation,
                 lock=True,
-                provider_id=manifest.get("provider", "deepseek"),
+                provider_id=ver_provider,
+                base_url=expected_base,
             )
             now = datetime.now(UTC)
-            if current.active_until and current.active_until > now:
+            if not batch and current.active_until and current.active_until > now:
                 raise AgentError(
                     "hosted_connection_busy", "个人模型连接正在处理原请求，请稍后检查回执。", 409
                 )
             # A new key may match text saved before it existed.
             clean_text(self.settings, prompt, key, reject=True)
+            if clean_fields(self.settings, [snippets, mock_tools], key) != [snippets, mock_tools]:
+                raise AgentError(
+                    "hosted_sensitive_text", "冻结配置包含当前模型凭据，请发布新版本。", 409,
+                )
             user_text = clean_text(self.settings, body.text, key, reject=True)
-            messages = [{"role": "system", "content": prompt}]
+            matched = retrieve_snippets(snippets, user_text)
+            retrieved_ids = [item["id"] for item in matched]
+            system_content = prompt
+            if matched:
+                knowledge_block = "\n\n".join(
+                    f"[{item['id']}] {item['title']}\n{item['content']}" for item in matched
+                )
+                system_content = f"{prompt}\n\n[参考知识片段]\n{knowledge_block}"
+            messages = [{"role": "system", "content": system_content}]
             for turn in turns:
                 if turn["status"] == "received":
                     messages.extend(
@@ -158,10 +227,6 @@ class HostedConversations:
                         )
                     )
             messages.append({"role": "user", "content": user_text})
-            reserve = len(json.dumps(messages, ensure_ascii=False).encode()) + 256
-            reserve += manifest["hosted"]["max_output_tokens"]
-            if sum(t["accounted_tokens"] for t in turns) + reserve > min(max_tokens, MAX_TOKENS):
-                raise AgentError("hosted_token_limit", "此对话达到平台用量保护上限。", 429)
             if not saved:
                 if db.get(HostedConversation, session_id) is not None:
                     raise AgentError("hosted_chat_not_found", "当前账号下找不到这段对话。", 404)
@@ -175,8 +240,10 @@ class HostedConversations:
                 )
                 db.add(saved)
             expires = now + timedelta(seconds=RECEIPT_WINDOW)
-            current.active_receipt, current.active_until = admission, expires
+            if not batch:
+                current.active_receipt, current.active_until = admission, expires
             admitted_generation = current.generation
+            admitted_base_url = current.base_url
             saved.turns_json = [
                 *turns,
                 {
@@ -186,57 +253,226 @@ class HostedConversations:
                     "status": "pending",
                     "created_at": now.isoformat(),
                     "pending_until": expires.isoformat(),
-                    "reserved": reserve,
-                    "accounted_tokens": reserve,
+                    "accounted_tokens": 0,
+                    "provider_requests": 0,
+                    "unreported_calls": 0,
                     "usage": None,
+                    **({"retrieved_ids": retrieved_ids} if retrieved_ids else {}),
                 },
             ]
-        try:
+        tool_records = []
+        if fault in {"http_429", "http_503", "response_timeout"}:
+            sim_map = {
+                "http_429": ("failed", "hosted_simulated_429"),
+                "http_503": ("failed", "hosted_simulated_503"),
+                "response_timeout": ("failed", "hosted_simulated_timeout"),
+            }
+            st, code = sim_map[fault]
+            result = {
+                "status": st,
+                "code": code,
+                "usage": None,
+                "not_sent": True,
+                "simulated_fault": fault,
+            }
+            return self._finish(
+                owner, session_id, request_id, admission, batch, result, ver_provider
+            )
+
+        def invoke(conversation):
+            if time.monotonic() >= deadline:
+                raise AgentError("hosted_request_deadline", "原请求已超过时限。", 409)
             if before_send:
                 before_send()
-            with Session(self.engine) as db:
+            reserve = len(json.dumps([conversation, mock_tools], ensure_ascii=False).encode())
+            reserve += 256 + manifest["hosted"]["max_output_tokens"]
+            with self._pending_turn(owner, session_id, request_id, batch) as (db, rows, pending):
                 actor(db, owner)
-                checked_connection(
-                    db,
-                    self.settings,
-                    owner,
-                    manifest["model_requested"],
-                    generation=admitted_generation,
-                    provider_id=manifest.get("provider", "deepseek"),
+                owned_version(db, owner, body.version_id)
+                current, sending_key = checked_connection(
+                    db, self.settings, owner, manifest["model_requested"],
+                    generation=admitted_generation, provider_id=ver_provider,
+                    base_url=expected_base, lock=True,
                 )
-        except AgentError as exc:
-            result = {"status": "failed", "code": exc.code, "usage": None, "not_sent": True}
-        else:
+                if not batch and current.active_receipt != admission:
+                    raise AgentError("hosted_connection_busy", "原请求已失去发送资格。", 409)
+                if sum(provider_requests(row) for row in rows) >= max_calls:
+                    raise AgentError("hosted_call_limit", "此对话达到模型请求次数上限。", 429)
+                if (
+                    sum(row["accounted_tokens"] for row in rows) + reserve
+                    > min(max_tokens, MAX_TOKENS)
+                ):
+                    raise AgentError("hosted_token_limit", "此对话达到平台用量保护上限。", 429)
+                pending["provider_requests"] += 1
+                pending["unreported_calls"] += 1
+                pending["accounted_tokens"] += reserve
             try:
-                result = provider.complete(key, manifest, messages, min(timeout, provider.TIMEOUT))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AgentError("hosted_request_deadline", "原请求已超过时限。", 409)
+                if record_dispatch:
+                    record_dispatch()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AgentError("hosted_request_deadline", "原请求已超过时限。", 409)
+                observed = provider.complete(
+                    sending_key, manifest, conversation, remaining, base_url=admitted_base_url,
+                    settings=self.settings, tools=mock_tools or None,
+                )
             except AgentError as exc:
-                result = {
-                    "status": "unknown" if exc.code == "hosted_receipt_unknown" else "failed",
-                    "code": exc.code,
-                    "usage": None,
-                }
-            if "reply" in result:
-                result["reply"] = clean_text(self.settings, result["reply"], key)
-        return self._finish(owner, session_id, request_id, admission, batch, result)
+                if exc.code in {
+                    "hosted_request_deadline", "hosted_base_url_invalid",
+                    "hosted_provider_unavailable", "lease_lost", "execution_cancelled",
+                }:
+                    with self._pending_turn(
+                        owner, session_id, request_id, batch
+                    ) as (_, _, pending):
+                        pending["provider_requests"] -= 1
+                        pending["unreported_calls"] -= 1
+                        pending["accounted_tokens"] -= reserve
+                raise
+            usage = observed.pop("usage", None)
+            if usage is not None:
+                with self._pending_turn(owner, session_id, request_id, batch) as (_, _, pending):
+                    pending["usage"] = _merge_usage(pending["usage"], usage)
+                    pending["accounted_tokens"] += (
+                        usage["input_tokens"] + usage["output_tokens"] - reserve
+                    )
+                    pending["unreported_calls"] -= 1
+            return observed
 
-    def _finish(self, owner, session_id, request_id, admission, batch, result):
+        delay_ms = None
+        try:
+            if fault == "latency_spike":
+                delay = min(2.0, max(0.0, deadline - time.monotonic() - 0.25))
+                if delay > 0:
+                    time.sleep(delay)
+                    delay_ms = max(1, int(delay * 1000))
+            result = self._execute_with_tools(
+                invoke, manifest, messages, key=key, mock_tools=mock_tools, fault=fault,
+                tool_records=tool_records, on_tool_event=on_tool_event,
+            )
+        except AgentError as exc:
+            result = {
+                "status": "unknown" if exc.code == "hosted_receipt_unknown" else "failed",
+                "code": exc.code,
+            }
+        if "reply" in result:
+            result["reply"] = clean_text(self.settings, result["reply"], key)
+        if delay_ms is not None:
+            result.update(simulated_fault="latency_spike", delay_ms=delay_ms)
+        if tool_records:
+            result["tool_calls"] = tool_records
+            if any(record.get("fault_injected") for record in tool_records):
+                result["simulated_fault"] = "tool_error"
+        return self._finish(owner, session_id, request_id, admission, batch, result, ver_provider)
+
+    @contextmanager
+    def _pending_turn(self, owner, session_id, request_id, batch):
+        with Session(self.engine) as db, db.begin():
+            db.get(User, owner, with_for_update=True)
+            row = owned_conversation(db, owner, session_id, batch=batch, lock=True)
+            turns = list(row.turns_json)
+            pending = dict(turns[-1])
+            if pending["status"] != "pending" or pending["request_id"] != request_id:
+                raise AgentError("hosted_receipt_conflict", "原请求已结束。", 409)
+            turns[-1] = pending
+            yield db, turns, pending
+            row.turns_json = turns
+
+    def _execute_with_tools(
+        self,
+        invoke,
+        manifest,
+        messages,
+        *,
+        key,
+        mock_tools,
+        fault,
+        tool_records,
+        on_tool_event,
+    ):
+        tool_map = {t["name"]: t for t in mock_tools}
+        anthropic = manifest.get("provider") == "anthropic"
+        convo = list(messages)
+        for round_index in range(MAX_TOOL_ROUNDS + 1):
+            res = invoke(convo)
+            if fault == "truncated_response" and res["status"] in {"received", "tool_calls"}:
+                partial = clean_text(self.settings, res.get("reply", ""), key)
+                return {
+                    "status": "failed", "finish": "length", "code": "hosted_simulated_truncated",
+                    "simulated_fault": fault,
+                    **({"reply": partial[:len(partial) // 2]} if len(partial) >= 2 else {}),
+                }
+            if res.get("status") != "tool_calls":
+                return res
+            if round_index == MAX_TOOL_ROUNDS:
+                break
+            calls = res["tool_calls"]
+            if anthropic:
+                convo.append({"role": "assistant", "content": res["content_blocks"]})
+                tool_results = []
+            else:
+                convo.append(res["assistant_message"])
+                tool_results = None
+            for call in calls:
+                name = call["name"]
+                args = call.get("arguments") or {}
+                spec = tool_map.get(name)
+                if fault == "tool_error" and spec is not None:
+                    mock_out = {"error": "simulated_tool_error", "tool": name}
+                    faulted = True
+                elif spec is None:
+                    mock_out = {"error": "unknown_mock_tool", "tool": name}
+                    faulted = False
+                else:
+                    mock_out = spec.get("mock_response", {"ok": True})
+                    faulted = False
+                record = {
+                    "id": str(len(tool_records) + 1),
+                    "name": clean_text(self.settings, name, key),
+                    "arguments": clean_fields(self.settings, args, key),
+                    "mock_response": clean_fields(self.settings, mock_out, key),
+                    **({"fault_injected": True} if faulted else {}),
+                    **({"unknown_tool": True} if spec is None else {}),
+                }
+                tool_records.append(record)
+                if on_tool_event:
+                    on_tool_event(record)
+                serialized = json.dumps(mock_out, ensure_ascii=False)
+                if anthropic:
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": call["id"],
+                            "content": serialized,
+                            **({"is_error": True} if faulted else {}),
+                        }
+                    )
+                else:
+                    convo.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": serialized,
+                        }
+                    )
+            if anthropic:
+                convo.append({"role": "user", "content": tool_results})
+        return {"status": "failed", "code": "hosted_turn_limit"}
+
+    def _finish(self, owner, session_id, request_id, admission, batch, result, ver_provider):
         with Session(self.engine) as db, db.begin():
             db.get(User, owner, with_for_update=True)
             row = owned_conversation(db, owner, session_id, batch=batch, lock=True)
             turn = row.turns_json[-1]
             if turn["status"] == "pending" and turn["request_id"] == request_id:
-                usage = result["usage"]
-                if usage is not None:
-                    accounted = usage["input_tokens"] + usage["output_tokens"]
-                elif result.get("not_sent"):
-                    accounted = 0
-                else:
-                    accounted = turn["reserved"]
                 row.turns_json = [
                     *row.turns_json[:-1],
-                    {**turn, **result, "accounted_tokens": accounted},
+                    {**turn, **result, "not_sent": not provider_requests(turn)},
                 ]
-            current = connection(db, owner, lock=True)
-            if current.active_receipt == admission:
-                current.active_receipt, current.active_until = None, None
+            if not batch:
+                current = connection(db, owner, provider_id=ver_provider, lock=True)
+                if current and current.active_receipt == admission:
+                    current.active_receipt, current.active_until = None, None
             return conversation_view(row)

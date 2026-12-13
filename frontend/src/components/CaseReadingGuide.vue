@@ -126,11 +126,11 @@ function turnNote(user: string, number: number) {
       <RouterLink class="ac-action" to="/environment">查看工程环境 <Right aria-hidden="true" /></RouterLink>
     </section>
     <details class="case-guide-source">
-      <summary><ArrowDown aria-hidden="true" />高级信息：原始 DSL、修订与说明来源</summary>
+      <summary><ArrowDown aria-hidden="true" />技术与审计详情（原始 DSL、修订与指纹）</summary>
       <p>{{ guide.provenance }}</p>
       <dl>
-        <div><dt>用例 content_hash</dt><dd>{{ guide.content_hash }}</dd></div>
-        <div><dt>说明 guide_hash</dt><dd>{{ guide.guide_hash }}</dd></div>
+        <div><dt>用例指纹（content_hash）</dt><dd>{{ guide.content_hash }}</dd></div>
+        <div><dt>说明指纹（guide_hash）</dt><dd>{{ guide.guide_hash }}</dd></div>
         <div><dt>解释策略</dt><dd>{{ guide.policy }} · {{ guide.policy_hash }}</dd></div>
       </dl>
       <pre class="workspace-json" tabindex="0">{{ JSON.stringify(detail.dsl, null, 2) }}</pre>

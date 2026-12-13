@@ -231,8 +231,18 @@ def test_label_seal_is_required_before_judge_and_no_human_or_rule_labels_cross_b
             ).status_code
             == 403
         )
-    with pytest.raises(RuntimeError):
-        migrate(lab[0], "downgrade", "20261028_0004")
+
+
+def test_downgrade_preserves_judge_evidence_in_disposable_database(lab):
+    _, redis, settings = lab
+    with disposable_database("T12") as engine:
+        migrate(engine)
+        seed_database(engine, TEST_PASSWORD)
+        JudgeService(engine, redis, settings, gateway_factory=lambda *_: OfflineGateway()).create(
+            1, RequestID(request_id=uuid4())
+        )
+        with pytest.raises(RuntimeError, match="Archive judge evidence before downgrade"):
+            migrate(engine, "downgrade", "20261028_0004")
 
 
 @pytest.mark.parametrize(

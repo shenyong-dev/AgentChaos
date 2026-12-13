@@ -3,15 +3,22 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
+from redis import Redis
 from sqlalchemy.orm import Session
 
 from app.api.booking import get_booking_engine
 from app.api.cases import case_identity, get_case_service
 from app.cases.service import CaseService
 from app.core.config import get_settings
+from app.reports.retrospective.service import RunRetrospectiveService
 from app.reports.service import ReportService
 from app.schemas.common import Envelope, ErrorEnvelope
-from app.schemas.reports import DefectReview, ExportReport
+from app.schemas.reports import (
+    CompareRetrospectiveRequest,
+    DefectReview,
+    ExportReport,
+    RunRetrospectiveRequest,
+)
 
 router = APIRouter(
     prefix="/api/v1",
@@ -27,7 +34,18 @@ def get_report_service():
     return ReportService(get_booking_engine(), get_settings())
 
 
+@lru_cache
+def get_retrospective_service():
+    settings = get_settings()
+    return RunRetrospectiveService(
+        get_booking_engine(),
+        Redis.from_url(settings.redis_url, socket_timeout=15),
+        settings,
+    )
+
+
 Service = Annotated[ReportService, Depends(get_report_service)]
+RetrospectiveService = Annotated[RunRetrospectiveService, Depends(get_retrospective_service)]
 
 
 def report_identity(
@@ -43,12 +61,27 @@ def report_identity(
     return identifier
 
 
+def operator_report_identity(
+    identifier: Annotated[int, Depends(case_identity)],
+    service: Annotated[CaseService, Depends(get_case_service)],
+):
+    with Session(service.engine) as session:
+        CaseService.role(session, identifier, "operator")
+    return identifier
+
+
 Identity = Annotated[int, Depends(report_identity)]
+OperatorIdentity = Annotated[int, Depends(operator_report_identity)]
 
 
 @router.get("/reports/runs/{identifier}")
 def report(identifier: UUID, request: Request, user: Identity, service: Service) -> Envelope[dict]:
     return Envelope(data=service.read(user, identifier), request_id=request.state.request_id)
+
+
+@router.get("/reports/runs/{identifier}/trends")
+def trends(identifier: UUID, request: Request, user: Identity, service: Service) -> Envelope[dict]:
+    return Envelope(data=service.trends(user, identifier), request_id=request.state.request_id)
 
 
 @router.get("/reports/compare")
@@ -137,3 +170,60 @@ def review(
     key: str, body: DefectReview, request: Request, user: Identity, service: Service
 ) -> Envelope[dict]:
     return Envelope(data=service.review(user, key, body), request_id=request.state.request_id)
+
+
+@router.get("/reports/runs/{identifier}/ai-retrospective")
+def read_run_retrospective(
+    identifier: UUID,
+    request: Request,
+    user: OperatorIdentity,
+    service: RetrospectiveService,
+    request_id: UUID | None = None,
+) -> Envelope[dict]:
+    return Envelope(
+        data=service.read_run(user, identifier, request_id=request_id),
+        request_id=request.state.request_id,
+    )
+
+
+@router.post("/reports/runs/{identifier}/ai-retrospective")
+def generate_run_retrospective(
+    identifier: UUID,
+    body: RunRetrospectiveRequest,
+    request: Request,
+    user: OperatorIdentity,
+    service: RetrospectiveService,
+) -> Envelope[dict]:
+    return Envelope(
+        data=service.generate_run(user, identifier, body.request_id),
+        request_id=request.state.request_id,
+    )
+
+
+@router.get("/reports/compare/ai-retrospective")
+def read_compare_retrospective(
+    request: Request,
+    user: OperatorIdentity,
+    service: RetrospectiveService,
+    left: UUID,
+    right: UUID,
+    mode: Literal["version", "fault"] = "version",
+    request_id: UUID | None = None,
+) -> Envelope[dict]:
+    return Envelope(
+        data=service.read_compare(user, left, right, mode, request_id=request_id),
+        request_id=request.state.request_id,
+    )
+
+
+@router.post("/reports/compare/ai-retrospective")
+def generate_compare_retrospective(
+    body: CompareRetrospectiveRequest,
+    request: Request,
+    user: OperatorIdentity,
+    service: RetrospectiveService,
+) -> Envelope[dict]:
+    return Envelope(
+        data=service.generate_compare(user, body.left, body.right, body.mode, body.request_id),
+        request_id=request.state.request_id,
+    )

@@ -1,15 +1,22 @@
-import { test, expect, type Cookie, type Page } from '@playwright/test'
-import { mkdirSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { test, expect, type Page } from '@playwright/test'
 
-const enabled=process.env.AC_T17M_UI==='1', origin=process.env.AC_E2E_BASE_URL??'http://127.0.0.1:5173'
-const output=resolve(import.meta.dirname,'../../.local/t17m/ui')
+const enabled=process.env.AC_T17M_UI==='1'
 const id='17a1b2c3-4444-4555-8666-777788889999', key='ACD-offline-reduction-control'
 const turns=[{user:'你好。'},{user:'2026-11-07 A101 14:00—15:00，8人。仅查看草稿。'},{user:'拒绝确认，不预约了。'},{user:'谢谢。'}]
 function plan(){return {plan_id:id,revision_hash:'a'.repeat(64),origin_run:id,origin_execution:id,origin_case:{turns},conditions:{gateway_mode:'offline_test_double',budget:{agent_microusd:100000}},variants:[[0,1,2,3],[1,2,3],[1,2]].map(keep=>({keep,turns:keep.map(i=>turns[i]),size:{turns:keep.length,utf8_bytes:100},review:null as null|{semantic_preserved:boolean},runs:[] as string[],verified:false,summary:{same_failure:0,valid:0,unproven:0,different_failure:0,not_reproduced:0},executions:[] as {run_id:string;status:string;read_error?:string}[]})),draft:null}}
-let cookies:Cookie[]=[]
-test.beforeAll(async({browser})=>{if(!enabled)return;mkdirSync(output,{recursive:true});const ctx=await browser.newContext();const response=await ctx.request.post(origin+'/api/v1/auth/login',{headers:{Origin:origin,'X-AC-Origin':origin},data:{username:'demo_operator',password:process.env.AC_UI_PASSWORD}});expect(response.status()).toBe(200);cookies=await ctx.cookies();await ctx.close()})
-test.beforeEach(async({page})=>{test.skip(!enabled);await page.context().addCookies(cookies)})
+test.beforeEach(async ({ page }) => {
+  test.skip(!enabled)
+  await page.route('**/api/v1/**', route => {
+    if (route.request().method() !== 'GET') return route.abort()
+    const path = new URL(route.request().url()).pathname
+    const data = path.endsWith('/auth/session') ? {
+      user_id: 1, username: 'test_operator', role: 'operator', csrf_token: 'fixture-csrf',
+      idle_seconds: 7200, idle_expires_at: Date.now() / 1000 + 7200,
+      absolute_expires_at: Date.now() / 1000 + 14400,
+    } : { enabled: false, items: [], actions: [], context: {} }
+    return route.fulfill({ json: { data, request_id: 'reduction-fixture' } })
+  })
+})
 async function setup(page:Page,value:ReturnType<typeof plan>|null=plan(),fail=false){
   const writes:{path:string;body:any}[]=[]
   await page.route('**/api/v1/**',async route=>{
@@ -25,7 +32,7 @@ async function setup(page:Page,value:ReturnType<typeof plan>|null=plan(),fail=fa
     if(path.endsWith('/defects/'+key))return send({defect_key:key,target_id:1,status:'open',category:'rule_violation',severity:'medium',revision_hash:'a'.repeat(64),occurrences:[],reviews:[]})
     if(path.endsWith('/defects'))return send({items:[],next_cursor:null,has_more:false})
     if(path.endsWith('/workbench/versions')||path.endsWith('/workbench/runs'))return send({items:[],next_cursor:null,has_more:false})
-    return route.continue()
+    return route.fallback()
   })
   await page.goto(`/reports?tab=defects&defect=${key}`)
   const panel=page.getByRole('region',{name:'失败对话提炼',exact:true});await expect(panel).toBeVisible()
@@ -76,14 +83,14 @@ test('partial journal exposes recovery while unknown evidence never becomes veri
   await expect(panel.getByRole('button',{name:'继续创建原验证运行',exact:true})).toBeDisabled()
   await expect(panel.getByRole('button',{name:'提交回归草稿审核',exact:true})).toHaveCount(0);expect(writes).toEqual([])
 })
-test('phone themes keep review actions reachable and contain long turns',async({page})=>{
+test('phone themes keep review actions reachable and contain long turns',async({page},testInfo)=>{
   await page.setViewportSize({width:390,height:844})
   for(const theme of ['light','dark']){
     await page.addInitScript(v=>localStorage.setItem('agentchaos.theme',v),theme)
     const {panel,writes}=await setup(page)
     const refresh=panel.getByRole('button',{name:'刷新提炼记录',exact:true});await refresh.focus();await expect(refresh).toBeFocused()
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)
-    await panel.screenshot({path:resolve(output,`${theme}-390.png`),animations:'disabled'})
+    await panel.screenshot({path:testInfo.outputPath(`${theme}-390.png`),animations:'disabled'})
     expect(writes).toEqual([])
   }
 })

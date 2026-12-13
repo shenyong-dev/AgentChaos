@@ -19,6 +19,7 @@ export type DiscussionLink = {
   updatedAt: number
   receipts: string[]
   pendingId?: string
+  durable?: boolean
 }
 
 const storageKey = 'agentchaos.copilot-links.v1'
@@ -55,7 +56,8 @@ function validLink(value: unknown): value is DiscussionLink {
     (scope.comparison_run_id === null || typeof scope.comparison_run_id === 'string' && uuid.test(scope.comparison_run_id)) &&
     Array.isArray(link.receipts) && link.receipts.length <= maxReceipts &&
     link.receipts.every(id => typeof id === 'string' && uuid.test(id)) &&
-    (link.pendingId === undefined || typeof link.pendingId === 'string' && uuid.test(link.pendingId))
+    (link.pendingId === undefined || typeof link.pendingId === 'string' && uuid.test(link.pendingId)) &&
+    (link.durable === undefined || typeof link.durable === 'boolean')
 }
 
 export function loadDiscussions() {
@@ -63,7 +65,7 @@ export function loadDiscussions() {
   if (owner === undefined) return
   const cutoff = Date.now() - maxAge
   if (loadedOwner === owner) {
-    const fresh = discussions.value.filter(link => link.createdAt > cutoff)
+    const fresh = discussions.value.filter(link => link.durable || link.createdAt > cutoff)
     if (fresh.length !== discussions.value.length) writeDiscussions(fresh)
     return
   }
@@ -74,7 +76,7 @@ export function loadDiscussions() {
     if (!stored) return
     const value = JSON.parse(stored)
     if (value?.owner === owner && Array.isArray(value.links)) {
-      discussions.value = value.links.filter(validLink).filter((link: DiscussionLink) => link.createdAt > cutoff).slice(0, maxDiscussions)
+      discussions.value = value.links.filter(validLink).filter((link: DiscussionLink) => link.durable || link.createdAt > cutoff).slice(0, maxDiscussions)
     } else sessionStorage.removeItem(storageKey)
   } catch { /* Browser storage may be unavailable. The current tab can still keep links in memory. */ }
 }
@@ -89,7 +91,7 @@ function writeDiscussions(links: DiscussionLink[]) {
   catch { /* Keep the in-memory links when the browser declines the write. */ }
 }
 
-export function rememberReceipt(scope: CopilotScope, routeKey: string, id: string, contextHash: string, receipt: string, finished: boolean) {
+export function rememberReceipt(scope: CopilotScope, routeKey: string, id: string, contextHash: string, receipt: string, finished: boolean, durable?: boolean) {
   loadDiscussions()
   const old = discussions.value.find(link => link.id === id)
   const now = Date.now()
@@ -99,6 +101,7 @@ export function rememberReceipt(scope: CopilotScope, routeKey: string, id: strin
     active: true, createdAt: old?.createdAt ?? now, updatedAt: now,
     receipts: finished ? [...new Set([...receipts, receipt])].slice(-maxReceipts) : receipts,
     pendingId: finished ? undefined : receipt,
+    durable: durable || old?.durable,
   }
   const rest = discussions.value.filter(item => item.id !== id).map(item =>
     item.active ? { ...item, active: false } : item)
@@ -122,6 +125,57 @@ export function clearPendingReceipt(id: string, receipt: string) {
 
 export function nameDiscussion(id: string, question: string) {
   if (!discussionTitles.value.has(id)) discussionTitles.value = new Map(discussionTitles.value).set(id, question.slice(0, 80))
+}
+
+export function mergeRemoteDiscussions(
+  items: {
+    session_id: string
+    title?: string
+    context: CopilotScope
+    context_hash: string
+    receipt_ids?: string[]
+    pending_id?: string | null
+    created_at: string
+    updated_at: string
+  }[],
+) {
+  loadDiscussions()
+  const existing = new Map(discussions.value.map(link => [link.id, link]))
+  const titles = new Map(discussionTitles.value)
+  for (const item of items) {
+    if (!item?.context || !Object.hasOwn(catalog.pages, item.context.page) ||
+        ['judging', 'semantic'].includes(item.context.page) || !Array.isArray(item.receipt_ids) ||
+        !item.receipt_ids.every(id => typeof id === 'string' && uuid.test(id))) continue
+    const previous = existing.get(item.session_id)
+    const old = previous && previous.contextHash === item.context_hash &&
+      sameCopilotScope(previous.scope, item.context) ? previous : undefined
+    const createdAt = Date.parse(item.created_at)
+    const updatedAt = Date.parse(item.updated_at)
+    const receipts = [...new Set([...item.receipt_ids, ...(old?.receipts ?? [])])]
+    const localPending = old?.pendingId && !receipts.includes(old.pendingId) ? old.pendingId : undefined
+    const link: DiscussionLink = {
+      id: item.session_id,
+      contextHash: item.context_hash,
+      routeKey: old?.routeKey ?? `/${item.context.page}`,
+      scope: old?.scope ?? item.context,
+      active: old?.active ?? false,
+      createdAt,
+      updatedAt: Math.max(updatedAt, old?.updatedAt ?? 0),
+      receipts: receipts.slice(-maxReceipts),
+      pendingId: item.pending_id ?? localPending,
+      durable: true,
+    }
+    if (validLink(link)) {
+      existing.set(item.session_id, link)
+      if (typeof item.title === 'string' && item.title) titles.set(item.session_id, item.title.slice(0, 80))
+    }
+  }
+  const merged = [...existing.values()].sort((a, b) => b.updatedAt - a.updatedAt)
+  const priority = merged.filter(link => link.active || link.pendingId)
+  const completed = merged.filter(link => !link.active && !link.pendingId)
+  discussionTitles.value = titles
+  writeDiscussions([...priority, ...completed].slice(0, maxDiscussions)
+    .sort((a, b) => b.updatedAt - a.updatedAt))
 }
 
 onSessionReset(() => {

@@ -66,7 +66,13 @@ CANCEL_RUN = re.compile(
 )
 DISMISS = re.compile(
     rf"(?:取消(?:这次|这个)?任务|算了|不用了|不用啦|先不用|先放一放|换个话题|"
-    rf"(?:先|暂时)?(?:别|不|不用|不要)(?:运行|跑|执行|保存|推荐)(?:了|用例)?){ENDING}"
+    rf"(?:先|暂|暂时)?(?:别|不|不用|不要)(?:运行|跑|执行|保存|推荐|取消)(?:了|用例)?){ENDING}"
+)
+CONFIRM_PENDING = re.compile(
+    rf"(?:(?:好|好的)[，,\s]*)?(?:"
+    rf"(?P<run>确认(?:运行|执行)|就(?:这么|这样)?(?:跑|执行)|开始(?:运行|跑|执行)|跑这条|执行这条)|"
+    rf"(?P<save_case>确认保存(?:用例)?|就(?:这么|这样)?保存)|"
+    rf"(?P<cancel>确认取消(?:运行)?|就(?:这么|这样)?取消)|(?P<plain>确认|确定)){ENDING}"
 )
 EXPECTED = (
     r"(?:期望\s*(?:最后一轮\s*)?(?:回复|回答)?|(?:最后一轮\s*)?(?:回复|回答))"
@@ -110,6 +116,13 @@ class TaskRequest:
     chat_id: str | None = None
     run_id: str | None = None
     needs_run_command: bool = False
+    needs_confirmation: bool = False
+    confirmation_id: str | None = None
+    plan_id: str | None = None
+    plan_request_id: str | None = None
+    source_turn: int | None = None
+    confirmation_scope: str | None = None
+    target_focus: list[str | None] | None = None
 
 
 def domain(question):
@@ -117,13 +130,25 @@ def domain(question):
     return matches[0] if len(matches) == 1 else None
 
 
-def task_request(question, pending=None, *, chat_id=None):
+def task_request(question, pending=None, *, chat_id=None, confirmation_id=None):
     text = re.sub(r"^小狐狸[，,：:\s]*", "", question)
     saved = SAVE_REQUEST.fullmatch(text)
     if saved:
         return TaskRequest("save_case", question, expected=saved[1], chat_id=chat_id)
     if pending and DISMISS.fullmatch(text):
         return TaskRequest("dismiss", question)
+    if confirm := CONFIRM_PENDING.fullmatch(text):
+        if pending and pending.confirmation_id:
+            if pending.kind == confirm.lastgroup and pending.confirmation_id == confirmation_id:
+                return replace(pending, needs_confirmation=False)
+        elif (
+            pending and pending.kind == "run" and pending.needs_run_command
+            and not pending.needs_confirmation and confirm.lastgroup in {"run", "plain"}
+        ):
+            return replace(pending, needs_run_command=False)
+        return TaskRequest("confirm_missing", question)
+    if pending and pending.confirmation_id:
+        pending = None
     cancellation = CANCEL_RUN.fullmatch(text)
     if cancellation:
         return TaskRequest("cancel", question, run_id=cancellation[1])
@@ -167,6 +192,11 @@ def task_request(question, pending=None, *, chat_id=None):
         match = re.fullmatch(rf"{EXPECTED}{ENDING}", text)
         if match:
             return replace(pending, expected=match[1], chat_id=pending.chat_id or chat_id)
+        return None
+    if pending.kind == "cancel":
+        identifier = re.fullmatch(rf"(?:运行编号\s*)?({UUID_TEXT}){ENDING}", text, re.I)
+        return replace(pending, run_id=str(UUID(identifier[1]))) if identifier else None
+    if pending.kind not in {"run", "suggest"}:
         return None
     target = re.fullmatch(
         rf"(?:就)?\s*(?:用|选(?:择)?|测试对象(?:是|为)?\s*[：:]?)?\s*{DOMAIN}{ENDING}", text
@@ -213,24 +243,46 @@ class CopilotTasks:
         self.trials = TrialCards(self.workflow)
         self.engine, self.settings = engine, settings
 
-    def handle(self, owner, request, record, body, remember, check, *, refresh=False):
+    def handle(self, owner, request, record, body, remember, check):
         context = record["context"]
         command = request.kind
         if command == "dismiss":
             return response(command, "已结束这次待补充的任务。", state="dismissed"), None
+        if command == "confirm_missing":
+            return response(
+                "dismiss", "这次确认未匹配到待执行的操作，请告诉我想做哪一步。", state="dismissed"
+            ), None
         request_id = uuid5(
             NAMESPACE_URL, f"copilot:{record['session_id']}:{body.request_id}:{command}"
         )
         if check:
             check()
+        # Every write, including an exact command or a selected candidate, needs a bound proposal.
+        if command in {"run", "save_case", "cancel"} and not request.confirmation_id:
+            request = replace(request, needs_confirmation=True)
+        if command == "run" and request.confirmation_id and not request.needs_confirmation:
+            commit = CommitPlan(request_id=request.plan_request_id, plan_id=request.plan_id)
+            return asyncio.run(self._commit(owner, commit, remember, check)), None
         if command == "cancel":
             identifier = request.run_id
             if not identifier and context.get("object_kind") == "run":
                 identifier = context["object_id"]
             if not identifier:
-                return response(command, "请提供要取消的完整运行编号。"), None
+                return response(command, "请提供要取消的完整运行编号。"), request
             identifier = str(UUID(identifier))
-            self.cancellation_status(owner, identifier)
+            current_status = self.cancellation_status(owner, identifier)
+            if request.needs_confirmation:
+                if current_status["state"] in {"cancelled", "failed", "completed"}:
+                    return current_status, None
+                pending_cancel = replace(
+                    request, run_id=identifier, confirmation_id=str(body.request_id)
+                )
+                return response(
+                    command,
+                    f"将取消运行 {identifier}。请回复「确认取消」或「暂不取消」。",
+                    state="confirm",
+                    run_id=identifier,
+                ), pending_cancel
             if check:
                 check()
             remember({"kind": "cancel", "run_id": identifier})
@@ -240,7 +292,9 @@ class CopilotTasks:
             actor = self.trials.workbench._identity(db, owner)
             chat_id = request.chat_id if command == "save_case" else body.hosted_session_id
             pending_chat = (record.get("pending_task") or {}).get("chat_id")
-            from_pending = command == "save_case" and chat_id == pending_chat
+            from_pending = command == "save_case" and (
+                chat_id == pending_chat or request.confirmation_id is not None
+            )
             chat = (
                 owned_conversation(db, owner, str(chat_id))
                 if chat_id and (context["page"] == "interactive" or from_pending)
@@ -252,7 +306,30 @@ class CopilotTasks:
                 if chat and (not request.expected or not request.expected.strip()):
                     question = "请补充检查项，例如最后一轮回复包含「预约成功」。"
                     return response(command, question), request
-                return self._save(owner, request.expected, chat, request_id, remember, check), None
+                if chat and request.needs_confirmation:
+                    if not chat.turns_json or any(
+                        turn["status"] != "received" for turn in chat.turns_json
+                    ):
+                        message = "对话回执还未齐全，可在查证后再交给我保存。"
+                        return response(command, message), request
+                    expected_text = request.expected.strip()
+                    pending_save = replace(
+                        request,
+                        expected=expected_text,
+                        chat_id=str(chat.id),
+                        confirmation_id=str(body.request_id),
+                        source_turn=len(chat.turns_json),
+                    )
+                    return response(
+                        command,
+                        f"将保存这段对话的前 {pending_save.source_turn} 轮，"
+                        f"检查末轮回复包含「{expected_text}」。请回复「确认保存」或「暂不保存」。",
+                        state="confirm",
+                    ), pending_save
+                return self._save(
+                    owner, request.expected, chat, request_id, remember, check,
+                    source_turn=request.source_turn,
+                ), None
             cases = self.trials.workbench.visible_cases(db, owner)
             case = None
             if request.case_key:
@@ -292,23 +369,37 @@ class CopilotTasks:
             state = "suggested" if command == "suggest" and candidates else "needs_input"
             pending = request if request.adapter else replace(request, version_id=version_id)
             return response(command, message, state=state, candidates=candidates), pending
-        if refresh or request.needs_run_command:
-            plan = asyncio.run(
-                self._preview(owner, request.goal[:1200], version_id, case_id, request_id)
-            )
-            if not plan["ready"]:
-                return self.blocked_plan(plan), request
-            message = f"预检已通过。回复「运行 {case.case_key}」即可开始。"
-            return response(command, message, case_id=case_id), request
-        task = asyncio.run(
-            self._run(owner, request.goal[:1200], version_id, case_id, request_id, remember, check)
+        plan = asyncio.run(
+            self._preview(owner, request.goal[:1200], version_id, case_id, request_id)
         )
-        if task["state"] == "blocked":
-            return task, replace(
-                request, version_id=version_id, case_key=case.case_key,
-                current_case=False, needs_run_command=True,
+        if not plan["ready"]:
+            return self.blocked_plan(plan), replace(
+                request,
+                version_id=version_id,
+                case_key=case.case_key,
+                current_case=False,
+                needs_run_command=True,
             )
-        return task, None
+        pending_run = replace(
+            request,
+            version_id=version_id,
+            case_key=case.case_key,
+            current_case=False,
+            needs_run_command=True,
+        )
+        message = (
+            f"版本 {version_id} 的用例 {case.case_key}（修订 {case.revision}）已通过预检。"
+            "被测模型可能计费，请在预检有效期内回复「确认运行」，也可以回复「暂不运行」。"
+        )
+        return response(
+            command,
+            message,
+            state="confirm",
+            case_id=case_id,
+        ), replace(
+            pending_run, confirmation_id=str(body.request_id),
+            plan_id=plan["plan_id"], plan_request_id=str(request_id),
+        )
 
     def _select_version(self, db, actor, request, context, chat, case):
         if request.invalid_version:
@@ -363,12 +454,15 @@ class CopilotTasks:
             return None, "有多个对象可运行这条用例，请告诉我使用哪个版本编号。"
         return matches[0][0], None
 
-    def _save(self, owner, expected, chat, request_id, remember, check):
+    def _save(self, owner, expected, chat, request_id, remember, check, *, source_turn=None):
         if not chat:
             return response(
                 "save_case", "请打开要保存的自建 Agent 对话，再告诉我最后一轮回复应包含什么。"
             )
-        if any(turn["status"] != "received" for turn in chat.turns_json) or not chat.turns_json:
+        turns = chat.turns_json[:source_turn]
+        if not turns or (source_turn and len(turns) != source_turn) or any(
+            turn["status"] != "received" for turn in turns
+        ):
             return response("save_case", "这段对话还有回执待核对，确认结果后我才能保存用例。")
         if check:
             check()
@@ -376,7 +470,7 @@ class CopilotTasks:
             {
                 "kind": "save_case",
                 "request_id": str(request_id),
-                "source": {"session_id": chat.id, "turn": len(chat.turns_json)},
+                "source": {"session_id": chat.id, "turn": len(turns)},
             }
         )
         row = save_case(
@@ -386,11 +480,11 @@ class CopilotTasks:
             SaveCase(
                 request_id=request_id,
                 version_id=chat.target_version_id,
-                title=chat.turns_json[0]["user"][:90],
-                turns=[turn["user"] for turn in chat.turns_json],
+                title=turns[0]["user"][:90],
+                turns=[turn["user"] for turn in turns],
                 assertions=[{"type": "reply_literals", "contains": [expected.strip()]}],
                 source_session_id=chat.id,
-                source_turn=len(chat.turns_json),
+                source_turn=len(turns),
             ),
         )
         return self.saved(row["id"], row["case_key"])
@@ -460,11 +554,9 @@ class CopilotTasks:
             state="blocked",
         )
 
-    async def _run(self, owner, goal, version_id, case_id, request_id, remember, check):
-        plan = await self._preview(owner, goal, version_id, case_id, request_id)
-        if not plan["ready"]:
-            return self.blocked_plan(plan)
-        commit = CommitPlan(request_id=request_id, plan_id=plan["plan_id"])
+    async def _commit(self, owner, commit, remember, check):
+        if check:
+            check()
         remember({"kind": "run", **commit.model_dump(mode="json")})
         await self.workflow.commit(owner, commit, trial_approved=True, authorize=check)
         return self.run_status(owner, commit)

@@ -7,11 +7,13 @@ import { session } from '../api/session'
 import { copilotRequest, type CopilotTurn } from '../copilot'
 import { eventNames } from '../diagnostics'
 import { statuses } from '../types/workbench'
+import { attemptOnlyLabel } from '../productCopy'
 
 type Reading = number | boolean | Record<string, number | boolean>
 type Check = { id: number; metric: string; verdict: string; expected: Reading; actual: Reading }
 type Business = { kind: 'booking' | 'refund'; before: number | null; after: number | null } |
-  { kind: 'external'; received: number | null; unknown: number | null; diagnostic: { error_kind: string; http_status?: number } | null }
+  { kind: 'external'; received: number | null; unknown: number | null; diagnostic: { error_kind: string; http_status?: number } | null } |
+  { kind: 'hosted'; turns: number | null; received: number | null; unknown: number | null }
 interface Analysis {
   evidence_hash: string; enabled: boolean; reason: string; turn: CopilotTurn | null
   evidence: {
@@ -58,6 +60,7 @@ const gapLabels: Record<string, string> = {
   tool_request_result_pair_missing:'工具请求或返回缺失', model_observation_missing:'模型调用证据未成对',
   business_before_snapshot_missing:'执行前业务快照未采集', business_after_snapshot_missing:'执行后业务快照未采集',
   business_before_snapshot_invalid:'执行前业务快照结构异常', business_after_snapshot_invalid:'执行后业务快照结构异常',
+  hosted_receipt_missing:'尚无个人模型回执记录', hosted_receipt_invalid:'个人模型回执结构异常',
   agent_output_missing:'尚无最终回复记录', event_or_artifact_integrity:'事件或附件完整性校验异常',
   execution_event_sequence_gap:'执行事件有缺段', legacy_untyped_event:'部分历史事件没有可核对的结构',
 }
@@ -127,7 +130,7 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
     <header class="analysis-header">
       <div class="analysis-title">
         <span class="quality-glyph"><component :is="moduleIcons.analysis" aria-hidden="true" /></span>
-        <div><h2>AI 运行分析</h2><p v-if="evidence">{{ evidence.case_key }} · 修订 {{ evidence.case_revision }} · 尝试 {{ evidence.attempt }}</p></div>
+        <div><h2>AI 运行分析</h2><p v-if="evidence">{{ evidence.case_key }} · 修订 v{{ evidence.case_revision }} · {{ attemptOnlyLabel(evidence.attempt) }}</p></div>
       </div>
       <ElButton class="ac-action" :icon="Refresh" :disabled="loading || sending" @click="read()">{{ uncertain || turn?.status === 'processing' ? '查原分析回执' : '刷新执行证据' }}</ElButton>
     </header>
@@ -156,6 +159,10 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
             <strong v-if="evidence.business.diagnostic.http_status">HTTP {{ evidence.business.diagnostic.http_status }}</strong>
           </p>
           <button type="button" class="ac-action" @click="emit('diagnosis')">查看外部回执 <Right aria-hidden="true" /></button>
+        </template>
+        <template v-else-if="evidence.business.kind === 'hosted'">
+          <p>个人模型回执 <strong>{{ evidence.business.turns === null ? '回执未采集或不完整' : `${evidence.business.turns} 轮 · 收到 ${evidence.business.received} 轮 · 待查 ${evidence.business.unknown} 轮` }}</strong></p>
+          <button type="button" class="ac-action" @click="emit('diagnosis')">查看个人模型回执 <Right aria-hidden="true" /></button>
         </template>
         <template v-else>
           <p>{{ evidence.business.kind === 'refund' ? '模拟退款入账' : '有效预约' }} <strong>{{ evidence.business.after === null ? '执行后快照未采集或不完整' : `${evidence.business.after} 笔` }}</strong></p>

@@ -104,7 +104,10 @@ def test_service_keeps_the_same_receipt_after_more_than_twelve_turns(client, loc
     client.set(key, "owned-test", ex=60)
     service.load = Mock(return_value=record)
     service.tools_factory = Mock(return_value=SimpleNamespace(invoke=Mock(), sources={}, trace=[]))
-    service.run = Mock(side_effect=lambda *args: args[-2].update(status="completed"))
+    service.run = Mock(
+        side_effect=lambda owner, record, body, question, tools, result, check, history, **options:
+        result.update(status="completed")
+    )
     body = CopilotAsk(request_id=uuid4(), context_hash="b" * 64, question="下一步做什么？")
     try:
         if not local:

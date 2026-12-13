@@ -19,11 +19,13 @@ from app.core.passwords import hash_password
 from app.db.seeds import seed_database
 from app.executors.dispatch import dispatch_pending
 from app.executors.service import RunService
+from app.faults.service import FaultService
 from app.models import Target, TargetVersion, User
 from app.models import TestCase as Case
 from app.models import TestExecution as Execution
 from app.models import TestRun as Run
 from app.reports.service import ReportService
+from app.schemas.faults import FaultSpec
 from app.schemas.readiness import OperationReadiness, ReadinessReport
 from app.schemas.reports import ExportReport
 from app.schemas.runs import CreateRun
@@ -126,6 +128,66 @@ def commit(service, plan):
     return asyncio.run(
         service.commit(1, CommitPlan(request_id=plan["request_id"], plan_id=plan["plan_id"]))
     )
+
+
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_fault_pair_commits_atomically_and_recovers_original_ids(context, monkeypatch, fail_second):
+    engine, settings, workflow, config, _ = context
+    profile = FaultService(engine).create(FaultSpec(
+        profile_key="PAIR-" + uuid4().hex.upper(), fault_type="F01",
+        trigger_stage="PRE_DISPATCH", target_tool="confirm_booking",
+    ))
+    config.fault_profile_id = profile["id"]
+    normal = str(uuid4())
+    checked = preview(workflow, config, normal_request_id=normal, dispatch="queue_only")
+    assert checked["ready"] and checked["normal_request_id"] == normal
+
+    if fail_second:
+        from app.executors import service as executor
+
+        append = executor.append_event
+
+        def fail_fault(session, run, *args, **kwargs):
+            if run.run_uuid == str(config.request_id):
+                raise RuntimeError("transaction interrupted before paired commit")
+            return append(session, run, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(executor, "append_event", fail_fault)
+            with pytest.raises(RuntimeError, match="transaction interrupted"):
+                commit(workflow, checked)
+        with Session(engine) as db:
+            assert db.scalar(select(func.count()).select_from(Run)) == 0
+            assert db.scalar(select(func.count()).select_from(Execution)) == 0
+
+    fault = str(config.request_id)
+    receipt = commit(workflow, checked)
+    assert receipt == {"run_id": fault, "normal_run_id": normal, "receipt_reused": False}
+    with workflow.client() as redis:
+        redis.delete(workflow.key(1, checked["plan_id"]))
+    assert commit(workflow, checked) == {**receipt, "receipt_reused": True}
+
+    runs = RunService(engine, settings)
+    normal_run, fault_run = runs.read(1, normal), runs.read(1, fault)
+    for role, row, peer in (("normal", normal_run, fault), ("fault", fault_run, normal)):
+        assert row["manifest"]["workflow"]["fault_pair"] == {"role": role, "peer_run_id": peer}
+        assert row["status"] == "queued"
+    assert normal_run["manifest"]["fault_profile"] is None
+    assert fault_run["manifest"]["fault_profile"]["id"] == profile["id"]
+    assert normal_run["budget"] == fault_run["budget"]
+    a, b = normal_run["executions"][0], fault_run["executions"][0]
+    assert a["case_revision_id"] == b["case_revision_id"] == config.case_revision_ids[0]
+    assert a["scope_id"] != b["scope_id"] and a["session_id"] != b["session_id"]
+
+    if not fail_second:
+        copied = preview(
+            workflow, config.model_copy(update={"request_id": uuid4()}),
+            action="copy", source_run_id=fault, normal_request_id=uuid4(), dispatch="queue_only",
+        )
+        ids = commit(workflow, copied)
+        assert runs.read(1, ids["run_id"])["manifest"]["workflow"]["differences"] == []
+        changes = runs.read(1, ids["normal_run_id"])["manifest"]["workflow"]["differences"]
+        assert changes == [{"field": "fault_profile_id", "before": profile["id"], "after": None}]
 
 
 @pytest.mark.parametrize("role", ["user", "operator"])
@@ -302,7 +364,9 @@ def test_non_development_or_unapproved_case_cannot_be_selected(context):
 
 def test_daily_environment_cannot_enable_the_control_mode():
     with pytest.raises(AgentError, match="离线控制"):
-        WorkflowService(None, Settings(_env_file=None), mode="offline_test_double")
+        WorkflowService(
+            None, Settings(_env_file=None, mysql_database="agentchaos"), mode="offline_test_double"
+        )
 
 
 def test_incompatible_queued_history_is_neither_dispatched_nor_claimed_by_daily_worker(

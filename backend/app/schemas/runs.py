@@ -3,7 +3,7 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Limits(BaseModel):
@@ -22,6 +22,24 @@ class RoleBudgets(BaseModel):
     judge_microusd: Literal[0] = 0
 
 
+EXTERNAL_FAULTS = (
+    "response_timeout",
+    "tool_error",
+    "latency_spike",
+    "http_429",
+    "http_503",
+    "truncated_response",
+)
+ExternalFaultType = Literal[
+    "response_timeout",
+    "tool_error",
+    "latency_spike",
+    "http_429",
+    "http_503",
+    "truncated_response",
+]
+
+
 class CreateRun(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: UUID
@@ -32,7 +50,14 @@ class CreateRun(BaseModel):
     limits: Limits = Field(default_factory=Limits)
     budgets: RoleBudgets = Field(default_factory=RoleBudgets)
     fault_profile_id: int | None = Field(default=None, ge=1)
-    external_fault: Literal["response_timeout", "tool_error"] | None = None
+    external_fault: ExternalFaultType | None = None
+    external_fault_turn: int | None = Field(default=None, ge=1, le=50, strict=True)
+
+    @model_validator(mode="after")
+    def fault_turn_requires_fault(self):
+        if self.external_fault_turn is not None and self.external_fault is None:
+            raise ValueError("Select an external fault before setting its turn")
+        return self
 
     @field_validator("case_revision_ids")
     @classmethod

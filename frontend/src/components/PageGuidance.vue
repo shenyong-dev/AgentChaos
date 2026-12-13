@@ -234,7 +234,7 @@ async function navigate(id: string) {
                   <ArrowRight v-if="!action.reason" class="guide-action-arrow" aria-hidden="true" />
                 </ElButton>
               </div>
-              <p class="guide-safety">指引可打开相关页面和未提交的配置。执行测试、业务确认、保存审核和调整模型调用开关由你在对应页面发起。</p>
+              <p class="guide-safety">指引可打开相关页面和未提交的配置。执行测试、业务确认和保存审核由你在对应页面发起。</p>
             </template>
           </div>
         </ElTabPane>

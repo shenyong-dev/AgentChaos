@@ -7,6 +7,7 @@ from sqlalchemy.pool import NullPool
 
 from app.agents.versions import canonical_hash
 from app.core.config import PROJECT_ROOT
+from app.core.model_routing import dev_open_access, resolve_role_config
 
 
 def source_fingerprint():
@@ -54,10 +55,9 @@ def execution_fingerprint(settings):
     from app.hosted.vault import binding as hosted_vault_binding
 
     keys = (
-        "agent_model",
-        "agent_thinking",
-        "agent_max_output_tokens",
         "agent_tool_policy",
+        "model_timeout_seconds",
+        "dev_budget_usd",
         "executor_allow_paid_model_calls",
         "executor_budget_authorization_id",
         "executor_agent_budget_usd",
@@ -69,6 +69,8 @@ def execution_fingerprint(settings):
     return canonical_hash(
         {
             **{k: getattr(settings, k) for k in keys},
+            "agent": resolve_role_config(settings, "agent"),
+            "dev_open_model_access": dev_open_access(settings),
             "credential_present": bool(settings.deepseek_api_key.get_secret_value()),
             "external_registry": fingerprint(settings),
             "external_calls_enabled": settings.external_agent_calls_enabled,

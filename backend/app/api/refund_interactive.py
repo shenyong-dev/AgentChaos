@@ -9,7 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from redis import Redis
 
 from app.api.booking import booking_identity, get_booking_engine
+from app.api.cases import Identity as CaseIdentity
 from app.core.config import get_settings
+from app.core.model_sources import ModelRouteRequest
+from app.interactive.cases import SaveRefundInteractiveCase, save_interactive_case
 from app.interactive.refund import RefundInteractionService
 from app.schemas.agent import DemoMessage
 from app.schemas.common import Envelope
@@ -25,6 +28,7 @@ class RefundDecision(BaseModel):
     draft_id: UUID
     draft_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     decision: Literal["confirm", "reject"]
+    model_route: ModelRouteRequest | None = None
 
 
 @lru_cache
@@ -125,4 +129,17 @@ def events(
 ) -> Envelope[dict]:
     return Envelope(
         data=service.events(user, str(sid), cursor), request_id=request.state.request_id
+    )
+
+
+@router.post("/cases", status_code=201)
+def save_case(
+    body: SaveRefundInteractiveCase, request: Request, user: CaseIdentity, service: Service
+) -> Envelope[dict]:
+    return Envelope(
+        data=save_interactive_case(
+            service.engine, service.settings, user, "refund", body,
+            source_clock=service.capture_clock,
+        ),
+        request_id=request.state.request_id,
     )

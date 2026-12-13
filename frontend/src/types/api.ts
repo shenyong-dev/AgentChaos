@@ -20,6 +20,7 @@ export interface PublicConfig {
   app_version: string
   environment: string
   task: 'T17C'
+  model_provider?: string
   model_key_configured: boolean
   model_connectivity: 'not_probed' | 'historically_verified'
   paid_calls_enabled: boolean
@@ -37,12 +38,15 @@ export interface PublicConfig {
   judge_budget_unlimited: boolean
   casegen_budget_unlimited: boolean
   roles: {
-    role: 'agent' | 'case_generator' | 'judge'
+    role: 'agent' | 'case_generator' | 'judge' | 'copilot'
+    tier?: 'fast' | 'reasoning'
     model: string
     thinking: 'enabled' | 'disabled'
     max_output_tokens: number
     budget_usd: number
   }[]
+  dev_open_model_access?: boolean
+  model_max_retries?: number
 }
 
 export interface Envelope<T> {

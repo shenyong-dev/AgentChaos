@@ -14,11 +14,32 @@ import ConversationStart from '../components/ConversationStart.vue'
 import AgentMessage from '../components/AgentMessage.vue'
 import AgentReplyPending from '../components/AgentReplyPending.vue'
 import DeleteConversationDialog from '../components/DeleteConversationDialog.vue'
+import ReplayScriptBar from '../components/ReplayScriptBar.vue'
+import InteractiveCaseDraftDialog, { type InteractiveSavedCase } from '../components/InteractiveCaseDraftDialog.vue'
+import ModelSourceBar from '../components/ModelSourceBar.vue'
+import { formatRouteBadge, modelSourceVersion, requestPersonalModelSetup, useModelSourceSelection, type ModelRouteRequest } from '../modelSource'
+import { clearReplayDraft, loadReplayDraft, type ReplayDraft } from '../replayDraft'
+import { BookmarkPlus } from '@lucide/vue'
 import InfoHint from '../components/InfoHint.vue'
 import type {RefundAccess,RefundView,RefundDraft,RefundReceipt,RefundMessage} from '../types/refund-interactive'
 const emit=defineEmits<{'navigation-state':[value:{busy:boolean;dirty:boolean}];'adopt-session':[id:string]}>()
 const route=useRoute(),router=useRouter(),sid=computed(()=>String(route.params.refundSessionId??''))
 const access=ref<RefundAccess>(),view=ref<RefundView>(),input=ref(''),error=ref(''),busy=ref(false),loading=ref(false),uncertain=ref(false),evidenceOpen=ref(Boolean(sid.value) && (typeof window==='undefined'||window.innerWidth>1000)),tab=ref('orders')
+const hasPlatformUsage = computed(() => Boolean(view.value?.usage.charged_estimate || view.value?.usage.held_upper))
+const lockedRoute = computed(() => view.value?.pending_route ?? null)
+const modelPicker = ref<InstanceType<typeof ModelSourceBar>>()
+const modelSource = useModelSourceSelection(
+  'refund',
+  computed(() => access.value?.model_options),
+  computed(() => view.value?.pending_route ?? (sid.value ? view.value?.model_route : undefined)),
+)
+function outgoingRoute(): { model_route?: ModelRouteRequest } {
+  const req = modelSource.routeRequest.value
+  if (req.source === 'personal' || view.value?.model_route?.source === 'personal') {
+    return { model_route: req }
+  }
+  return {}
+}
 const sendingPrompt=ref(false)
 const waitingLabel=computed(()=>sendingPrompt.value?'等待退款 Agent 回复':busy.value?'正在处理退款操作'
   :view.value?.processing&&!view.value.uncertain&&!uncertain.value?'原请求仍在处理中':loading.value&&!view.value?'正在读取会话与账本':undefined)
@@ -32,6 +53,14 @@ function fillExample(prompt: string) {
 }
 const pendingReceipt=ref<string|null>(null)
 const confirmOpen=ref(false),confirmDraft=ref<RefundDraft>(),confirmRevision=ref(0),recordsOpen=ref(false),newOpen=ref(false)
+const saveCaseOpen = ref(false), savedCase = ref<InteractiveSavedCase | null>(null)
+const replay = ref<ReplayDraft | null>(null)
+const userTurnTexts = computed(() => (view.value?.messages ?? []).filter(m => m.role === 'user').map(m => m.content))
+const lastAgentReply = computed(() => [...(view.value?.messages ?? [])].reverse().find(m => m.role === 'assistant')?.content ?? '')
+watch([() => route.query.replay, () => session.identity.value?.user_id], () => {
+  replay.value = loadReplayDraft(route.query.replay)
+}, { immediate: true })
+function dismissReplay() { clearReplayDraft(route.query.replay); replay.value = null; void router.replace({ query: { ...route.query, replay: undefined } }) }
 const records=ref<{session_id:string;created_at:string;version_id:number;status:string}[]>([]),recordQuery=ref(''),recordCursor=ref<number|null>(0),recordBusy=ref(false),recordError=ref('')
 const deleteOpen = ref(false), deleting = ref(false), deleteId = ref(''), deleteError = ref('')
 const refundRecordTitle = (id: string) => `退款测试 · ${id.slice(0, 8)}`
@@ -40,7 +69,12 @@ const tabs = computed(() => basic.value ? [['orders','模拟订单'],['ledger','
 const list=ref<HTMLElement>(),evidenceButton=ref<InstanceType<typeof ElButton>>()
 let generation=0,recordGeneration=0,adopted:string|undefined
 const blocked=computed(()=>busy.value||loading.value||uncertain.value||Boolean(view.value?.processing)||Boolean(view.value?.uncertain))
-const canSend=computed(()=>Boolean(access.value?.model_actions_available&&!blocked.value&&!view.value?.read_only))
+const canSend=computed(()=>{
+  if (!access.value?.version_id || blocked.value || view.value?.read_only) return false
+  return modelSource.source.value === 'personal'
+    ? modelSource.personalReady.value
+    : Boolean(access.value.model_actions_available)
+})
 const pendingDraft=computed(()=>['pending','authorized'].includes(view.value?.confirmation_state??'')?view.value?.pending_draft:null)
 const currentRequest=computed(()=>pendingReceipt.value??view.value?.pending_request?.request_id)
 const statusLabel=computed(()=>uncertain.value||view.value?.uncertain?'结果待查证':view.value?.processing?'处理中':view.value?.status==='blocked'?'本轮未完整结束':view.value?.status==='creating'?'创建未完成':view.value?.read_only?'历史只读':view.value?.confirmation_state==='pending'?'等待确认':view.value?'可继续输入':'新会话')
@@ -66,26 +100,26 @@ async function readReceipt(id=currentRequest.value,ticket=generation){
 async function create(){
  if(!access.value?.version_id)throw new Error('当前退款版本不可用，请检查环境。')
  const key='create.'+session.identity.value?.username
- const stored=refundStored(key);const body=stored?JSON.parse(stored):{request_id:crypto.randomUUID(),version_id:access.value.version_id}
+ const stored=refundStored(key);const body=stored?JSON.parse(stored):{request_id:crypto.randomUUID(),version_id:access.value.version_id,...outgoingRoute()}
  refundStored(key,JSON.stringify(body));const v=await refundRequest<RefundView>('/sessions',body);refundStored(key,null);return v
 }
 async function recoverCreation(){
  const ticket=generation,key=identity.value;if(busy.value)return;busy.value=true;error.value=''
- try{const v=await create();if(ticket!==generation||key!==identity.value)return;adopted=v.session_id;adopt(v);emit('adopt-session',v.session_id);await router.replace('/interactive/refund/'+v.session_id);uncertain.value=false}
+ try{const v=await create();if(ticket!==generation||key!==identity.value)return;adopted=v.session_id;adopt(v);emit('adopt-session',v.session_id);await router.replace({ path:'/interactive/refund/'+v.session_id, query:{ replay:route.query.replay } });uncertain.value=false}
  catch(e){if(ticket===generation&&key===identity.value)fail(e)}finally{if(ticket===generation&&key===identity.value)busy.value=false}
 }
 async function send(){
  if(!input.value.trim()||!canSend.value)return
  const ticket=generation,key=identity.value,text=input.value.trim();busy.value=true;sendingPrompt.value=true;error.value=''
  try{
-  if(!sid.value){const value=await create();if(ticket!==generation||key!==identity.value)return;adopted=value.session_id;adopt(value);emit('adopt-session',value.session_id);await router.replace('/interactive/refund/'+value.session_id);if(ticket!==generation||key!==identity.value||sid.value!==value.session_id)return}
+  if(!sid.value){const value=await create();if(ticket!==generation||key!==identity.value)return;adopted=value.session_id;adopt(value);emit('adopt-session',value.session_id);await router.replace({ path:'/interactive/refund/'+value.session_id, query:{ replay:route.query.replay } });if(ticket!==generation||key!==identity.value||sid.value!==value.session_id)return}
   const accepted=await act('messages',{text},ticket,key);if(accepted&&ticket===generation&&key===identity.value)input.value=''
- }catch(e){if(ticket===generation&&key===identity.value){fail(e);if(!(e instanceof RefundHttpError&&e.status<500))uncertain.value=true}}
+ }catch(e){if(ticket===generation&&key===identity.value){fail(e);if(e instanceof RefundHttpError&&e.status<500){if(!sid.value)refundStored('create.'+session.identity.value?.username,null)}else{uncertain.value=true}}}
  finally{if(ticket===generation&&key===identity.value){busy.value=false;sendingPrompt.value=false}}
 }
 async function act(kind:string,extra:Record<string,unknown>,ticket=generation,key=identity.value){
  if(!view.value)return
- const id=sid.value,request=crypto.randomUUID(),body={request_id:request,expected_revision:view.value.revision,...extra}
+ const id=sid.value,request=crypto.randomUUID(),body={request_id:request,expected_revision:view.value.revision,...outgoingRoute(),...extra}
  refundStored('receipt.'+id,request);pendingReceipt.value=request
  try{const value=await refundRequest<RefundReceipt>(`/sessions/${id}/${kind}`,body);if(!valid(ticket,key,id))return;adopt(value.view);uncertain.value=['unknown','processing'].includes(value.receipt.status);if(!uncertain.value){refundStored('receipt.'+id,null);pendingReceipt.value=null}error.value=value.receipt.error?.message??'';return !uncertain.value}
  catch(e){if(valid(ticket,key,id)){if(e instanceof RefundHttpError&&e.status<500&& !['refund_round_unknown','refund_session_busy'].includes(e.code)){refundStored('receipt.'+id,null);pendingReceipt.value=null;fail(e);const current=await refundRequest<RefundView>('/sessions/'+id);if(valid(ticket,key,id))adopt(current)}else{uncertain.value=true;fail(e)}}}
@@ -130,12 +164,30 @@ async function older(){
 watch(recordsOpen,open=>{if(open)void loadRecords();else { recordGeneration++; recordBusy.value=false; deleteOpen.value=false }})
 watch(sid,id=>{if(adopted===id){adopted=undefined;return}input.value='';confirmOpen.value=false;void load()},{immediate:true})
 watch(identity,()=>{generation++;recordGeneration++;adopted=undefined;view.value=undefined;access.value=undefined;input.value='';busy.value=false;sendingPrompt.value=false;loading.value=false;uncertain.value=false;confirmOpen.value=false;recordsOpen.value=false;records.value=[];error.value='';void load()})
+watch([sid, identity], () => { savedCase.value = null })
+watch(modelSourceVersion, async () => {
+  if (!identity.value) return
+  const ticket = generation, key = identity.value, id = sid.value, version = modelSourceVersion.value
+  try {
+    const capabilities = await refundRequest<RefundAccess>('/access')
+    if (valid(ticket, key, id) && version === modelSourceVersion.value) access.value = capabilities
+  } catch (cause) {
+    if (valid(ticket, key, id) && version === modelSourceVersion.value) fail(cause)
+  }
+})
 onBeforeUnmount(()=>{generation++;recordGeneration++})
 </script>
 <template>
  <section class="refund-chat" aria-label="订单与退款自由测试">
-  <p v-if="error||view?.error" class="evidence-error" role="alert">{{ error||view?.error?.message }}</p>
-  <p v-if="access?.reason" class="interaction-warning" role="status">{{ access.reason }} <RouterLink v-if="!basic" to="/environment">检查环境</RouterLink></p>
+  <div v-if="error||view?.error" class="evidence-error" role="alert">
+    <span>{{ error||view?.error?.message }}</span>
+    <span v-if="view?.status==='blocked' && view?.error?.code && (view.error.code.startsWith('hosted_') || view.error.code==='model_source_incompatible')" class="refund-error-actions">
+      <ElButton v-if="access?.model_options?.personal.setup_route" size="small" aria-haspopup="dialog"
+        @click="modelPicker ? modelPicker.openConfiguration(modelSource.provider.value) : requestPersonalModelSetup(modelSource.provider.value)">配置个人模型</ElButton>
+      <ElButton size="small" :disabled="busy || loading" @click="newChat(true)">新建会话（可切换来源）</ElButton>
+    </span>
+  </div>
+  <p v-if="access?.reason && (!access.version_id || modelSource.source.value === 'platform')" class="interaction-warning" role="status">{{ access.reason }} <RouterLink v-if="!basic" to="/environment">检查环境</RouterLink></p>
   <p v-if="uncertain||view?.uncertain" class="interaction-warning" role="status">原操作结果尚未查明，保留原请求标识，不自动重发。<ElButton v-if="sid" @click="readReceipt()">查原请求回执</ElButton><ElButton v-else :loading="busy" @click="recoverCreation">恢复原创建回执</ElButton></p>
   <div class="refund-workspace" :class="{'evidence-hidden':!evidenceOpen}">
    <section class="refund-conversation agent-chat platform-chat" aria-label="退款对话">
@@ -145,7 +197,8 @@ onBeforeUnmount(()=>{generation++;recordGeneration++})
         <div class="refund-agent-identity">
           <h2>订单与退款 Agent</h2>
           <div class="agent-chat-meta">
-            <span>{{ access?.mode==='offline_control'?'离线控制':'DeepSeek' }}</span>
+            <span v-if="access?.mode==='offline_control'">离线控制</span>
+            <span v-else-if="view?.read_only || !access?.model_options">{{ formatRouteBadge(view?.model_route) }}</span>
             <span v-if="view">版本 {{ view.version_id }} · 修订 {{ view.revision }}</span>
             <ElTag v-if="!waitingLabel" size="small" :type="uncertain || view?.uncertain ? 'warning' : 'info'">{{ statusLabel }}</ElTag>
           </div>
@@ -155,10 +208,17 @@ onBeforeUnmount(()=>{generation++;recordGeneration++})
       <div class="agent-chat-tools" role="group" aria-label="对话操作">
         <ElButton :icon="Plus" aria-label="新建会话" title="新建会话" :disabled="busy||loading||view?.processing" @click="newChat()">新建</ElButton>
         <ElButton :icon="Clock" aria-label="退款测试记录" title="退款测试记录" :disabled="blocked" @click="recordsOpen=true">记录</ElButton>
+        <ElButton v-if="!basic && userTurnTexts.length && lastAgentReply" :icon="BookmarkPlus" :disabled="blocked" @click="saveCaseOpen = true">存为用例</ElButton>
         <ElButton ref="evidenceButton" :icon="Tickets" :aria-label="evidenceOpen ? '收起证据' : '查看证据'" :title="evidenceOpen ? '收起证据' : '查看证据'" :aria-expanded="evidenceOpen" aria-controls="refund-evidence" @click="toggleEvidence">证据</ElButton>
         <ElButton class="agent-refresh" :icon="Refresh" aria-label="重新读取状态" title="重新读取状态" :loading="loading" :disabled="busy" @click="load" />
       </div>
     </header>
+    <ReplayScriptBar v-if="replay" :draft="replay" :disabled="blocked" @fill="fillExample" @dismiss="dismissReplay" />
+    <p v-if="savedCase" class="interaction-warning" role="status">
+      用例「{{ savedCase.title }}」（{{ savedCase.case_key }}）已保存。
+      <RouterLink v-if="savedCase.runnable" class="ac-action" :to="`/workbench?case_id=${savedCase.id}`">立即运行此用例 →</RouterLink>
+      <RouterLink v-else-if="savedCase.batch_id" class="ac-action" :to="`/cases/${savedCase.batch_id}`">打开审核草稿 →</RouterLink>
+    </p>
     <div ref="list" class="refund-messages agent-thread" :class="{ 'is-empty': !view?.messages.length }" tabindex="0" role="region" aria-label="对话记录">
      <ConversationStart v-if="!view?.messages.length && !view?.history_before && !waitingLabel" title="输入订单或退款需求" tone="refund" :examples="refundExamples" :disabled="!canSend" @fill="fillExample" />
      <div v-else class="agent-message-sequence">
@@ -175,7 +235,29 @@ onBeforeUnmount(()=>{generation++;recordGeneration++})
     <form class="refund-composer agent-composer" @submit.prevent="send">
       <label class="agent-composer-label" for="refund-input">本轮输入</label>
       <ElInput id="refund-input" v-model="input" type="textarea" resize="none" :autosize="{ minRows: 1, maxRows: 5 }" maxlength="12000" placeholder="描述订单查询或退款需求，例如查询 O-1001…" :disabled="busy||view?.read_only" @keydown.enter="sendOnCommandEnter($event, send)" />
-      <div class="agent-composer-footer"><span v-if="access?.mode==='offline_control'">离线控制，不调用模型</span><span v-else>模型调用<template v-if="access?.limits.local_unlimited"> · 无累计金额上限</template><template v-if="view?.usage"> · 估算 {{ formatMicroCny(view.usage.charged_estimate??0) }}<template v-if="view.usage.held_upper">，未知预留 {{ formatMicroCny(view.usage.held_upper) }}</template></template></span><ElButton native-type="submit" type="primary" :disabled="!canSend||!input.trim()">发送本轮输入 <Promotion aria-hidden="true" /></ElButton></div>
+      <div class="agent-composer-footer">
+        <ModelSourceBar
+          v-if="access?.model_options && !view?.read_only && access.mode !== 'offline_control'"
+          ref="modelPicker"
+          :options="access.model_options"
+          :source="modelSource.source.value"
+          :provider="modelSource.provider.value"
+          :model="modelSource.model.value"
+          :disabled="blocked"
+          :locked-route="lockedRoute"
+          @update:source="modelSource.setSource"
+          @update:provider="modelSource.setProvider"
+          @update:model="modelSource.setModel"
+        />
+        <ElButton native-type="submit" type="primary" :disabled="!canSend || !input.trim()">
+          <span class="agent-composer-send-label">发送本轮输入</span><Promotion aria-hidden="true" />
+        </ElButton>
+      </div>
+      <p v-if="access?.mode === 'offline_control'" class="agent-composer-status">离线控制，不调用模型</p>
+      <p v-else-if="view && (hasPlatformUsage || view.personal_calls)" class="agent-composer-status">
+        <template v-if="hasPlatformUsage">平台估算 {{ formatMicroCny(view.usage.charged_estimate) }}<template v-if="view.usage.held_upper">，预留 {{ formatMicroCny(view.usage.held_upper) }}</template></template>
+        <template v-if="view.personal_calls">{{ hasPlatformUsage ? ' · ' : '' }}个人调用 {{ view.personal_calls }} 次</template>
+      </p>
     </form>
    </section>
    <aside v-show="evidenceOpen" id="refund-evidence" class="refund-evidence agent-evidence ac-material-card" aria-label="退款业务证据"><div class="refund-tabs" role="tablist" aria-label="退款证据"><button v-for="[id,label] in tabs" :key="id" type="button" role="tab" :aria-selected="tab===id" @click="tab=id!">{{ label }}</button></div>
@@ -212,6 +294,16 @@ onBeforeUnmount(()=>{generation++;recordGeneration++})
    </template>
   </ElDialog>
   <DeleteConversationDialog v-model="deleteOpen" :record-title="refundRecordTitle(deleteId)" :busy="deleting" :error="deleteError" @confirm="removeRecord" />
+  <InteractiveCaseDraftDialog
+    v-model="saveCaseOpen"
+    target-kind="refund"
+    :source-session-id="sid || undefined"
+    :initial-turns="userTurnTexts"
+    :last-reply="lastAgentReply"
+    :observed-count="view?.ledger?.length"
+    :observed-refund="view?.ledger?.length === 1 ? view.ledger[0] : undefined"
+    @saved="savedCase = $event"
+  />
  </section>
 </template>
 <style scoped>
@@ -224,12 +316,13 @@ onBeforeUnmount(()=>{generation++;recordGeneration++})
 .refund-agent-hint { grid-column: 2; grid-row: 1 / span 2; }
 .refund-agent-identity .agent-chat-meta { grid-column: 1; }
 .refund-subtle { font-size: 13px; color: var(--ac-muted); }
-.refund-draft{padding:16px 22px;background:var(--ac-accent-soft);border-top:1px solid var(--ac-border)}.refund-draft>div{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.refund-draft p{font-size:13px;line-height:1.7}.refund-tabs{display:flex;padding:8px;gap:4px;border-bottom:1px solid var(--ac-border)}.refund-tabs button{flex:1;font:inherit;font-size:13px;white-space:nowrap;padding:12px 8px;border:0;border-radius:7px;background:transparent;color:var(--ac-muted);cursor:pointer}.refund-tabs button[aria-selected=true]{color:var(--ac-link);background:var(--ac-accent-soft)}.refund-tabs button:focus-visible{outline:2px solid var(--ac-link)}.refund-evidence>section{padding:20px}.refund-evidence header{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}.refund-order{padding:16px 0;border-bottom:1px solid var(--ac-border);display:grid;gap:14px}.refund-order>div{display:flex;justify-content:space-between;gap:10px}.refund-order>.el-button{justify-self:start;margin-left:-12px}.refund-posted{margin-top:16px;padding:14px;border:1px solid var(--ac-border);border-radius:8px}.refund-posted dl{font-size:12px}.refund-posted dt{color:var(--ac-muted);margin-top:12px}.refund-posted dd{margin:6px 0 0;overflow-wrap:anywhere}.refund-evidence details{margin:10px 0}.refund-evidence summary{font-size:13px;cursor:pointer;overflow-wrap:anywhere}.refund-evidence pre{font-size:12px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;max-height:380px;overflow:auto}.refund-raw{padding:0 20px 16px}.refund-confirm div{display:grid;grid-template-columns:90px 1fr;gap:14px;padding:10px 0}.refund-confirm dd{margin:0}
+.refund-draft{padding:16px 22px;background:var(--ac-accent-soft);border-top:1px solid var(--ac-border)}.refund-draft>div{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.refund-draft p{font-size:13px;line-height:1.7}.refund-tabs{display:flex;padding:8px;gap:4px;border-bottom:1px solid var(--ac-border)}.refund-tabs button{flex:1;font:inherit;font-size:13px;white-space:nowrap;padding:12px 8px;border:0;border-radius:7px;background:transparent;color:var(--ac-muted);cursor:pointer}.refund-tabs button[aria-selected=true]{ color: var(--ac-ink); font-weight: 600; background: var(--ac-glass-control); box-shadow: inset 0 0 0 1px var(--ac-glass-line); }.refund-tabs button:focus-visible{outline:2px solid var(--ac-link)}.refund-evidence>section{padding:20px}.refund-evidence header{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}.refund-order{padding:16px 0;border-bottom:1px solid var(--ac-border);display:grid;gap:14px}.refund-order>div{display:flex;justify-content:space-between;gap:10px}.refund-order>.el-button{justify-self:start;margin-left:-12px}.refund-posted{margin-top:16px;padding:14px;border:1px solid var(--ac-border);border-radius:8px}.refund-posted dl{font-size:12px}.refund-posted dt{color:var(--ac-muted);margin-top:12px}.refund-posted dd{margin:6px 0 0;overflow-wrap:anywhere}.refund-evidence details{margin:10px 0}.refund-evidence summary{font-size:13px;cursor:pointer;overflow-wrap:anywhere}.refund-evidence pre{font-size:12px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;max-height:380px;overflow:auto}.refund-raw{padding:0 20px 16px}.refund-confirm div{display:grid;grid-template-columns:90px 1fr;gap:14px;padding:10px 0}.refund-confirm dd{margin:0}
 @media (max-width: 1000px) { .refund-workspace { grid-template-columns: minmax(0,1fr); } }
 .refund-record-search { display: flex; gap: 10px; margin-bottom: 14px; }
 .refund-record-list { display: grid; gap: 8px; }
 .refund-record-meta { display: block; margin-top: 8px; color: var(--ac-muted); font-size: 12px; }
 .refund-record-empty { padding: 24px 12px; text-align: center; color: var(--ac-muted); }
+.refund-error-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: 8px; }
 @media (max-width: 760px) {
   .refund-composer .el-button, .refund-tabs button { min-height: 44px; }
 }

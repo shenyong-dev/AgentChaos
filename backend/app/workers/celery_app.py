@@ -66,3 +66,19 @@ def execute(execution_uuid):
     finally:
         redis.close()
         engine.dispose()
+
+
+@celery_app.task(name="agentchaos.judge_run_assistant", soft_time_limit=920, time_limit=940)
+def judge_run_assistant(owner_id, run_uuid, job_id):
+    from app.db.engine import create_database_engine
+    from app.executors.runner import redis_connection
+    from app.judging.assistant.executions import AssistantExecutionService
+
+    engine = create_database_engine(settings)
+    redis = redis_connection(settings)
+    try:
+        service = AssistantExecutionService(engine, redis, settings)
+        return service.run_async_batch_job(owner_id, run_uuid, job_id)
+    finally:
+        redis.close()
+        engine.dispose()

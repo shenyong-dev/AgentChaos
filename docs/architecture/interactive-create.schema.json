@@ -1,4 +1,49 @@
 {
+  "$defs": {
+    "ModelRouteRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "default": "platform",
+          "enum": [
+            "platform",
+            "personal"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_-]{1,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        }
+      },
+      "title": "ModelRouteRequest",
+      "type": "object"
+    }
+  },
   "additionalProperties": false,
   "properties": {
     "request_id": {
@@ -10,6 +55,17 @@
       "minimum": 1,
       "title": "Version Id",
       "type": "integer"
+    },
+    "model_route": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ModelRouteRequest"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "required": [

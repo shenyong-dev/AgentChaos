@@ -72,12 +72,12 @@ async function fixture(page: Page, role = 'operator') {
       route:{ path:'/environment', query:{}, hash:'' },
     })
     if (method !== 'GET') return fail(405, 'fixture_read_only', '浏览器替身拒绝业务写入。')
-    if (path.endsWith('/admin/summary')) return ok({ accounts:4, roles:{ user:2 }, targets:3, runs:18, model_calls_enabled:false, interactive_configured:true, batch_configured:false })
+    if (path.endsWith('/admin/summary')) return ok({ accounts:4, roles:{ user:2 }, targets:3, runs:18, interactive_configured:true, batch_configured:false })
     if (path.endsWith('/admin/accounts')) return ok({ next_cursor:null, items:[
-      { id:900, username:'admin_fixture', role:'admin', enabled:true, model_calls_enabled:false },
-      { id:905, username:'operator_fixture', role:'operator', enabled:true, model_calls_enabled:true },
-      { id:906, username:'reviewer_fixture', role:'reviewer', enabled:false, model_calls_enabled:false },
-      { id:907, username:'new_tester_fixture', role:'user', enabled:true, model_calls_enabled:false },
+      { id:900, username:'admin_fixture', role:'admin', enabled:true },
+      { id:905, username:'operator_fixture', role:'operator', enabled:true },
+      { id:906, username:'reviewer_fixture', role:'reviewer', enabled:false },
+      { id:907, username:'new_tester_fixture', role:'user', enabled:true },
     ].filter(row => row.username.includes(url.searchParams.get('query') ?? '')) })
     if (path.endsWith('/admin/login-events')) return ok({ next_cursor:null, items:[
       { id:'event-fixture', created_at:stamp, username:'operator_fixture', role:'operator', outcome:'success', reason:null,
@@ -115,7 +115,10 @@ test('admin tools present accounts, audit, sessions and run controls at 1440 and
   await page.goto('/admin')
   await expect(page.getByRole('heading', { name:'平台管理', exact:true })).toBeVisible()
   await expect(page.getByRole('table', { name:'账号列表' })).toContainText('admin_fixture')
-  await expect(page.getByRole('switch', { name:'全局真实模型调用' })).toHaveAttribute('aria-checked','false')
+  const modelConfig = page.getByRole('region', { name:'平台模型配置' })
+  await expect(modelConfig.getByText('Agent 对话已配置')).toBeVisible()
+  await expect(modelConfig.getByText('批量测试待配置')).toBeVisible()
+  await expect(page.getByRole('switch', { name:/真实模型调用/ })).toHaveCount(0)
   await shot(page,'admin-accounts-desktop')
   const input = page.getByRole('textbox', { name:'搜索账号' })
   await input.fill('operator')
@@ -139,6 +142,10 @@ test('admin tools present accounts, audit, sessions and run controls at 1440 and
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
   }
   await page.setViewportSize({ width:390, height:844 })
+  await page.getByRole('tab', { name:'用户管理' }).click()
+  await expect(modelConfig.getByText('Agent 对话已配置')).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+  await shot(page,'admin-accounts-mobile')
   await page.getByRole('tab', { name:'登录会话' }).click()
   await expect(page.getByRole('table', { name:'在线会话' })).toContainText('当前会话')
   await page.getByRole('button', { name:'撤销登录' }).click()

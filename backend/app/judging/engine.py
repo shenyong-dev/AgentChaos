@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 
 from app.agents.versions import canonical_hash
+from app.core.model_routing import resolve_role_model
 from app.judging.protocol import VERSION
 from app.schemas.judging import Judgment, JudgmentV2
 
@@ -16,7 +17,8 @@ def manifest(settings):
     return {
         "version": VERSION,
         "role": "judge",
-        "model": settings.judge_model,
+        "model": resolve_role_model(settings, "judge"),
+        "base_url": settings.deepseek_base_url,
         "thinking": settings.judge_thinking,
         "max_output_tokens": settings.judge_max_output_tokens,
         "threshold": THRESHOLD,

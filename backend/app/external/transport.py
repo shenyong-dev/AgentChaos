@@ -1,8 +1,10 @@
 """One fixed endpoint/IP, TLS verifies original hostname; no DNS, proxy, redirect or retry."""
 
+import base64
 import json
 import ssl
 import time
+import zlib
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import httpcore
@@ -37,8 +39,17 @@ RECEIPT_HINTS = {
     "answer_mapping": "回复字段缺失或格式不符。请核对回复路径及字段类型。",
     "session_mapping": "返回的会话标识缺失或发生变化。请核对会话字段映射。",
     "simulated_timeout": "故障组已模拟回执超时。",
+    "simulated_429": "故障组已模拟 HTTP 429 限流。",
+    "simulated_503": "故障组已模拟 HTTP 503 服务异常。",
+    "simulated_truncated": "故障组已模拟响应截断。",
+    "simulated_latency": "故障组已注入网络高延迟。",
     "unknown": "外部调用未取得可信回执，保留原请求标识，请先查证。",
 }
+SIMULATED_KINDS = {
+    "simulated_timeout",
+    "simulated_truncated",
+}
+SIMULATED_STATUS = {"simulated_429": 429, "simulated_503": 503}
 LOCAL_CALL_HINTS = {
     "external_address_invalid": "外部对象地址未满足服务端登记策略。",
     "external_calls_disabled": "外部对象调用开关尚未开启。",
@@ -51,7 +62,10 @@ MAPPING_CODES = {
 }
 DIAGNOSTIC_TYPES = {item.decode("ascii") for item in DIAGNOSTIC_MEDIA_TYPES}
 LEGACY_KINDS = {code: kind for kind, code in MAPPING_CODES.items()}
-LEGACY_HINTS = {hint: kind for kind, hint in RECEIPT_HINTS.items() if kind != "simulated_timeout"}
+LEGACY_HINTS = {
+    hint: kind for kind, hint in RECEIPT_HINTS.items()
+    if kind not in SIMULATED_KINDS and kind not in SIMULATED_STATUS
+}
 
 
 def receipt_diagnostic(request_id, kind, *, http_status=None, content_type=None):
@@ -65,13 +79,21 @@ def receipt_diagnostic(request_id, kind, *, http_status=None, content_type=None)
         reason = LOCAL_CALL_HINTS[kind]
     else:
         reason = RECEIPT_HINTS[kind]
+    if kind in SIMULATED_STATUS:
+        return {
+            "request_id": request_id,
+            "status": "simulated_no_request",
+            "error_kind": kind,
+            "reason": reason,
+            "simulated_http_status": SIMULATED_STATUS[kind],
+        }
     diagnostic = {
         "request_id": request_id,
-        "status": "receipt_timeout" if kind == "simulated_timeout" else "unknown",
+        "status": "receipt_timeout" if kind in SIMULATED_KINDS else "unknown",
         "error_kind": kind,
         "reason": reason,
     }
-    if kind != "simulated_timeout":
+    if kind not in SIMULATED_KINDS:
         diagnostic["code"] = (
             kind if kind in LOCAL_CALL_HINTS else MAPPING_CODES.get(kind, "external_result_unknown")
         )
@@ -109,8 +131,13 @@ def saved_diagnostic(value, request_id):
     if not isinstance(value, dict) or value.get("request_id") != request_id:
         return None
     status = value.get("status")
-    if status == "receipt_timeout":
-        return receipt_diagnostic(request_id, "simulated_timeout")
+    if status in ("receipt_timeout", "simulated_no_request"):
+        sim_kind = value.get("error_kind")
+        if isinstance(sim_kind, str) and sim_kind in SIMULATED_STATUS:
+            return receipt_diagnostic(request_id, sim_kind)
+        if not isinstance(sim_kind, str) or sim_kind not in SIMULATED_KINDS:
+            sim_kind = "simulated_timeout"
+        return receipt_diagnostic(request_id, sim_kind, http_status=value.get("http_status"))
     if status != "unknown":
         return None
     kind = value.get("error_kind")
@@ -120,7 +147,7 @@ def saved_diagnostic(value, request_id):
     elif (
         not isinstance(kind, str)
         or (kind not in RECEIPT_HINTS and kind not in LOCAL_CALL_HINTS)
-        or kind == "simulated_timeout"
+        or kind in SIMULATED_KINDS or kind in SIMULATED_STATUS
     ):
         code, reason = value.get("code"), value.get("reason")
         kind = LEGACY_HINTS.get(reason, "unknown") if isinstance(reason, str) else "unknown"
@@ -227,11 +254,23 @@ class Client:
         deadline = min(deadline or float("inf"), time.monotonic() + self.entry.timeout_seconds)
         timeout = max(0.01, deadline - time.monotonic())
         token = self._access_token or credential(self.entry, self.settings, owner=self.owner)
+        auth_type = self.entry.auth_type
+        secrets = (token,)
+        if auth_type == "x-api-key":
+            auth_headers = {self.entry.auth_header or "X-API-Key": token}
+        elif auth_type == "basic":
+            encoded = (
+                base64.b64encode(token.encode("utf-8")).decode("ascii") if ":" in token else token
+            )
+            auth_headers = {"Authorization": "Basic " + encoded}
+            secrets += (auth_headers["Authorization"], encoded)
+        else:
+            auth_headers = {"Authorization": "Bearer " + token}
         headers = {
-            "Authorization": "Bearer " + token,
+            **auth_headers,
             "Content-Type": "application/json",
             "Accept": "text/event-stream, application/json" if event_reader else "application/json",
-            "Accept-Encoding": "identity",
+            "Accept-Encoding": "gzip, identity",
             "Connection": "close",
             **(extra_headers or {}),
         }
@@ -273,15 +312,22 @@ class Client:
                         http_status=http_status,
                         content_type=content_type,
                     )
-                if response_headers.get(b"content-encoding", b"identity").lower() != b"identity":
+                encoding = response_headers.get(b"content-encoding", b"identity").strip().lower()
+                if encoding not in (b"identity", b"", b"gzip"):
                     raise HttpReceiptError(
                         "encoding",
                         http_status=http_status,
                         content_type=content_type,
                     )
-                chunks = bounded_chunks(response, deadline, response_limit)
+                chunks = bounded_chunks(
+                    response.iter_stream(), deadline, response_limit, gzipped=(encoding == b"gzip")
+                )
                 if media_type == b"text/event-stream" and event_reader:
                     decoded = event_reader(chunks)
+                    if encoding == b"gzip":
+                        # The terminal event may arrive before the gzip trailer.
+                        for _ in chunks:
+                            pass
                 elif media_type == b"application/json":
                     decoded = decode_json(b"".join(chunks))
                 else:
@@ -290,11 +336,17 @@ class Client:
                         http_status=http_status,
                         content_type=content_type,
                     )
-            result = without_credentials(decoded, (token,))
+            result = without_credentials(decoded, sorted(set(secrets), key=len, reverse=True))
             return (result, content_type) if include_media_type else result
         except httpcore.TimeoutException:
             raise HttpReceiptError(
                 "timeout",
+                http_status=http_status,
+                content_type=content_type,
+            ) from None
+        except zlib.error:
+            raise HttpReceiptError(
+                "encoding",
                 http_status=http_status,
                 content_type=content_type,
             ) from None
@@ -313,15 +365,32 @@ class Client:
             ) from None
 
 
-def bounded_chunks(response, deadline, limit):
+def bounded_chunks(chunks, deadline, limit, *, gzipped=False):
     remaining = limit
-    for chunk in response.iter_stream():
-        remaining -= len(chunk)
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if gzipped else None
+    raw_remaining = limit
+    for chunk in chunks:
         if time.monotonic() >= deadline:
             raise httpcore.ReadTimeout("External request deadline reached")
-        if remaining < 0:
-            raise ValueError("Response exceeds size limit")
-        yield chunk
+        if decompressor is not None:
+            raw_remaining -= len(chunk)
+            if raw_remaining < 0:
+                raise ValueError("Compressed response exceeds size limit")
+            out = decompressor.decompress(chunk, remaining + 1)
+            if len(out) > remaining or decompressor.unconsumed_tail:
+                raise ValueError("Decompressed response exceeds size limit")
+            if decompressor.unused_data:
+                raise zlib.error("Unexpected data after gzip member")
+            remaining -= len(out)
+            if out:
+                yield out
+        else:
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ValueError("Response exceeds size limit")
+            yield chunk
+    if decompressor is not None and not decompressor.eof:
+        raise zlib.error("Incomplete gzip response")
 
 
 def decode_json(raw):

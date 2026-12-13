@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import zipfile
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -13,7 +14,8 @@ from sqlalchemy.orm import Session
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
 from app.core.config import PROJECT_ROOT
-from app.evaluation.service import input_hash, load_evidence
+from app.db.engine import read_session
+from app.evaluation.service import evidence_from_events, input_hash, load_evidence
 from app.evidence.reader import item as event_item
 from app.evidence.recorder import EVIDENCE_ROOT, redact
 from app.executors.control import advisory
@@ -33,11 +35,13 @@ from app.models import (
 from app.reports.analysis import (
     candidate_fingerprint,
     compare,
+    eligible_rule_evidence,
     encoded,
     latest_rows,
     markdown,
     reporter_manifest,
     statistics,
+    verdict,
 )
 from app.reports.verification import assess
 
@@ -121,8 +125,11 @@ class ReportService:
         RunService.owned_run(session, owner, session.get(TestRun, execution.run_id).run_uuid)
         return row, execution
 
-    def _snapshot(self, session, owner, identifier, *, lock_events=True):
-        run = RunService.owned_run(session, owner, identifier)
+    def _snapshot(
+        self, session, owner, identifier, *, lock_events=True, validate_rule_inputs=False
+    ):
+        # Mutations lock the run before reading its event count. Readers use one MVCC snapshot.
+        run = RunService.owned_run(session, owner, identifier, lock=lock_events)
         if run.status not in {"completed", "failed", "cancelled"}:
             raise AgentError("report_not_terminal", "运行尚未结束，不能冻结报告或提前下结论。", 409)
         if canonical_hash(run.manifest_json) != run.manifest_hash:
@@ -163,10 +170,53 @@ class ReportService:
                 .order_by(AssertionResult.id)
             )
         )
+        mapping = {execution.id: execution.execution_uuid for execution in executions}
+        # Fetch the ordered trace once for both rule evidence and the exported event stream.
+        query = (
+            select(TraceEvent)
+            .where(TraceEvent.run_id == run.id)
+            .order_by(TraceEvent.run_seq_no)
+        )
+        event_rows = list(session.scalars(query.with_for_update() if lock_events else query))
+        if [row.run_seq_no for row in event_rows] != list(range(1, run.event_seq + 1)):
+            raise AgentError("report_event_gap", "运行事件序列不完整，不能生成完整证据包。", 503)
+        grouped_events = defaultdict(list)
+        for row in event_rows:
+            if row.execution_id is None:
+                continue
+            if row.execution_id not in mapping:
+                raise AgentError("report_event_scope", "事件与运行的执行记录不匹配。", 503)
+            grouped_events[row.execution_id].append(row)
+        grouped_assertions = defaultdict(list)
+        for row in rows:
+            grouped_assertions[row.execution_id].append(assertion_view(row))
         entries = []
         for execution in executions:
-            evidence = load_evidence(session, run, execution, lock_events=lock_events)
+            evidence = evidence_from_events(session, run, execution, grouped_events[execution.id])
             content = execution.input_snapshot_json.get("content", {})
+            assertions = grouped_assertions[execution.id]
+            integrity = {
+                "complete": evidence.complete,
+                "issues": evidence.issues,
+                "errors": evidence.integrity_errors,
+            }
+            if validate_rule_inputs and evidence.complete:
+                dsl = execution.input_snapshot_json["dsl"]
+                digest = input_hash(evidence, dsl["assertions"], dsl.get("task_goal"))
+                rule_rows = latest_rows(assertions)
+                if not rule_rows or any(
+                    row["actual"].get("input_hash") != digest for row in rule_rows
+                ):
+                    integrity["complete"] = False
+                    integrity["issues"] = [*evidence.issues, "saved_evaluation_input_changed"]
+            observed_fault_turn = next((
+                event["payload"]["turn"] for event in evidence.events
+                if event["type"] in {
+                    "fault.injected", "external.fault.injected", "hosted.fault.injected",
+                }
+                and type(event["payload"].get("turn")) is int
+                and event["payload"].get("fault_type") == run.manifest_json.get("external_fault")
+            ), None)
             entries.append(
                 {
                     **RunService.execution_view(execution),
@@ -175,32 +225,18 @@ class ReportService:
                     "case": execution.input_snapshot_json,
                     "database_execution_id": execution.id,
                     "gateway_mode": (execution.timing_json or {}).get("gateway_mode"),
-                    "assertions": [
-                        assertion_view(row) for row in rows if row.execution_id == execution.id
-                    ],
+                    "assertions": assertions,
+                    **({"observed_external_fault_turn": observed_fault_turn}
+                       if observed_fault_turn is not None else {}),
                     "external_user_inputs": [
                         event["payload"].get("text")
                         for event in evidence.events
                         if event["type"] == "input.received"
                         and event["payload"].get("source") == "input"
                     ],
-                    "evidence_integrity": {
-                        "complete": evidence.complete,
-                        "issues": evidence.issues,
-                        "errors": evidence.integrity_errors,
-                    },
+                    "evidence_integrity": integrity,
                 }
             )
-        event_rows = list(
-            session.scalars(
-                select(TraceEvent)
-                .where(TraceEvent.run_id == run.id)
-                .order_by(TraceEvent.run_seq_no)
-            )
-        )
-        if [event.run_seq_no for event in event_rows] != list(range(1, run.event_seq + 1)):
-            raise AgentError("report_event_gap", "运行事件序列不完整，不能生成完整证据包。", 503)
-        mapping = {execution.id: execution.execution_uuid for execution in executions}
         events = [event_item(event, run, mapping.get(event.execution_id)) for event in event_rows]
         assertion_refs = {"assertion:" + str(row.id) for row in rows}
         defects = []
@@ -239,18 +275,33 @@ class ReportService:
                 }
             )
         knowledge = []
-        for frozen in run.manifest_json.get("target", {}).get("retrieval", {}).get("documents", []):
-            document = session.get(KnowledgeDocument, frozen.get("id"))
-            matches = (
-                document
-                and document.content_hash == frozen.get("content_hash")
-                and hashlib.sha256(document.content.encode()).hexdigest() == document.content_hash
-            )
+        retrieval = version.model_config_json.get("retrieval", {})
+        inline = retrieval.get("mode") == "hosted_inline_snippets"
+        saved_snippets = {
+            row["id"]: row for row in version.kb_manifest_json.get("knowledge_snippets", [])
+        } if inline else {}
+        for frozen in retrieval.get("documents", []):
+            if inline:
+                snippet = saved_snippets.get(frozen["id"])
+                matches = (
+                    snippet and snippet["title"] == frozen["title"]
+                    and canonical_hash(snippet["content"]) == frozen["sha256"]
+                )
+                content = snippet["content"] if matches else None
+            else:
+                document = session.get(KnowledgeDocument, frozen.get("id"))
+                matches = (
+                    document
+                    and document.content_hash == frozen.get("content_hash")
+                    and hashlib.sha256(document.content.encode()).hexdigest()
+                    == document.content_hash
+                )
+                content = document.content if matches else None
             knowledge.append(
                 {
                     "frozen": frozen,
                     "available": bool(matches),
-                    "content": document.content if matches else None,
+                    "content": content,
                 }
             )
         report = {
@@ -268,7 +319,11 @@ class ReportService:
             },
             "target": {
                 "target_id": target.id,
-                "name": target.name,
+                "name": (
+                    version.model_config_json.get("external", {}).get("card", {}).get("name")
+                    or version.model_config_json.get("hosted", {}).get("name")
+                    or target.name
+                ),
                 "version_id": version.id,
                 "version_no": version.version_no,
                 "config_hash": version.config_hash,
@@ -290,50 +345,106 @@ class ReportService:
         }
         return run, redact(report, self.settings), events
 
-    def read(self, owner, identifier):
-        with Session(self.engine) as session:
-            _, report, _ = self._snapshot(session, owner, identifier)
+    def read(self, owner, identifier, *, validate_rule_inputs=False):
+        with read_session(self.engine) as session:
+            _, report, _ = self._snapshot(
+                session, owner, identifier, lock_events=False,
+                validate_rule_inputs=validate_rule_inputs,
+            )
             return report
 
+    def trends(self, owner, identifier):
+        # Use the same frozen evidence and verification as the individual report.
+        # Do not count configured faults or retries as additional affected executions.
+        with read_session(self.engine) as session:
+            anchor = RunService.owned_run(session, owner, identifier)
+            if anchor.status not in {"completed", "failed", "cancelled"}:
+                raise AgentError("report_not_terminal", "运行尚未结束，暂不能查看趋势。", 409)
+            target_id = session.get(TargetVersion, anchor.target_version_id).target_id
+            ids = session.scalars(
+                select(TestRun.run_uuid)
+                .join(TargetVersion, TestRun.target_version_id == TargetVersion.id)
+                .where(
+                    TestRun.created_by == owner,
+                    TargetVersion.target_id == target_id,
+                    TestRun.id <= anchor.id,
+                    TestRun.status.in_(("completed", "failed", "cancelled")),
+                )
+                .order_by(TestRun.id.desc()).limit(8)
+            ).all()
+            points = []
+            for run_id in reversed(ids):
+                run, report, events = self._snapshot(session, owner, run_id, lock_events=False)
+                faults = {}
+                for entry in events:
+                    event = entry["event"]
+                    if event["type"] in {
+                        "fault.injected", "hosted.fault.injected", "external.fault.injected",
+                    }:
+                        kind = event["payload"].get("fault_type")
+                        if not isinstance(kind, str) or not kind or not event["execution_id"]:
+                            raise AgentError(
+                                "report_fault_invalid", "故障记录缺少类型或执行。", 503
+                            )
+                        faults.setdefault(event["execution_id"], {}).setdefault(
+                            kind, event["event_id"]
+                        )
+                rows = []
+                for item in report["executions"]:
+                    key = item["execution_id"]
+                    rules = latest_rows(item["assertions"])
+                    rows.append({
+                        "execution_id": key, "case_key": item["case_key"],
+                        "repeat_no": item["repeat_no"],
+                        "rule": verdict(rules) if eligible_rule_evidence(item) else "excluded",
+                        "faults": faults.get(key, {}),
+                    })
+                points.append({
+                    "run_id": run_id, "created_at": run.created_at,
+                    "version_no": report["target"]["version_no"],
+                    "reliability": report["statistics"]["reliability"],
+                    "task_fulfilment": report["statistics"]["task_fulfilment"],
+                    "executions": rows,
+                })
+            return {"target_id": target_id, "points": points}
+
     def comparison(self, owner, left, right):
-        with Session(self.engine) as session:
+        with read_session(self.engine) as session:
             _, before, _ = self._snapshot(session, owner, left, lock_events=False)
             _, after, _ = self._snapshot(session, owner, right, lock_events=False)
-            return compare(before, after)
+            return {
+                **compare(before, after),
+                "versions": [
+                    {k: report["target"][k] for k in ("target_id", "version_id", "version_no")}
+                    for report in (before, after)
+                ],
+            }
 
     def fault_comparison(self, owner, normal, fault):
         from app.reports.analysis import compare_external_faults
-        from app.reports.fault_pairs import compare_faults
+        from app.reports.fault_pairs import compare_faults, fault_pair_domain
 
-        with Session(self.engine) as session:
+        with read_session(self.engine) as session:
             runs = [self._snapshot(session, owner, identifier, lock_events=False)
                     for identifier in (normal, fault)]
-            if all("external_fault" in run.manifest_json for run, _, _ in runs):
-                if any(len(report["executions"]) > 120 for _, report, _ in runs):
-                    raise AgentError("fault_comparison_limit", "每侧最多比较 120 条执行。", 413)
+            domain = fault_pair_domain([run.manifest_json for run, _, _ in runs])
+            if domain is None:
+                raise AgentError(
+                    "fault_comparison_domain", "请选择同类对象的正常运行和故障运行。", 409,
+                )
+            if any(len(report["executions"]) > 120 for _, report, _ in runs):
+                raise AgentError("fault_comparison_limit", "每侧最多比较 120 条执行。", 413)
+            if domain == "external":
                 return compare_external_faults(*(report for _, report, _ in runs))
             reports = []
             for run, report, _ in runs:
-                if (
-                    run.manifest_json.get("adapter_type", "langgraph_booking")
-                    != "langgraph_booking"
-                ):
-                    raise AgentError(
-                        "fault_comparison_domain",
-                        "请选择同一对象的正常运行和故障运行，支持预约及通用 HTTP 对象。",
-                        409,
-                    )
-                if len(report["executions"]) > 120:
-                    raise AgentError(
-                        "fault_comparison_limit", "每侧最多120条执行，请缩小比较范围。", 413
-                    )
                 for value in report["executions"]:
                     execution = session.get(TestExecution, value["database_execution_id"])
                     value["observed_events"] = load_evidence(
                         session, run, execution, lock_events=False
                     ).events
                 reports.append(report)
-            return compare_faults(*reports)
+            return compare_faults(*reports, refund=domain == "reference_refund")
 
     def _verification(self, session, owner, row, first, execution_id, fixed_version_id):
         execution = session.scalar(
@@ -384,7 +495,7 @@ class ReportService:
         return assess(defect_view(row), original, repaired, str(execution_id), fixed_version_id)
 
     def verification(self, owner, key, execution_id, fixed_version_id):
-        with Session(self.engine) as session:
+        with read_session(self.engine) as session:
             row, first = self._owned_defect(session, owner, key)
             return redact(
                 self._verification(session, owner, row, first, execution_id, fixed_version_id),
@@ -748,7 +859,15 @@ class ReportService:
                     and run.manifest_json["target"].get("capabilities", {}).get("retrieval")
                     is False
                 )
-                external_retrieval = "external_fault" in run.manifest_json
+                from app.hosted import is_hosted as _is_hosted
+
+                hosted_retrieval = _is_hosted(
+                    run.manifest_json.get("adapter_type")
+                ) and run.manifest_json["target"].get("retrieval", {}).get("mode") in {
+                    "not_applicable",
+                    "hosted_inline_snippets",
+                }
+                external_retrieval = "external_fault" in run.manifest_json or hosted_retrieval
                 if (not report["knowledge"] and not (retrieval_na or external_retrieval)) or any(
                     not item["available"] for item in report["knowledge"]
                 ):

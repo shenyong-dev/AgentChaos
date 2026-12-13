@@ -46,11 +46,15 @@ class RefundControl:
 
 
 class RefundObserver:
-    def __init__(self, redis, key, control, manifest, request_id):
+    def __init__(self, redis, key, control, manifest, request_id, *, route=None):
         self.redis, self.key, self.control, self.request_id = redis, key, control, request_id
         self.visits = {}
         self.model_metadata = {
-            "requested_model": manifest["model_requested"],
+            "requested_model": route.model if route is not None else manifest["model_requested"],
+            "model_source": route.source if route is not None else "platform",
+            "provider": route.provider if route is not None else "deepseek",
+            "provider_label": route.provider_label if route is not None else "DeepSeek",
+            "billing": route.billing if route is not None else "platform",
             "config_hash": manifest["config_hash"],
             "prompt_hash": manifest["prompt_hash"],
         }
@@ -84,6 +88,11 @@ class RefundObserver:
             parent=started,
             visit=visit,
             call_id=record.get("call_id"),
+            model_source=record.get("model_source", self.model_metadata["model_source"]),
+            provider=record.get("provider", self.model_metadata["provider"]),
+            provider_label=record.get("provider_label", self.model_metadata["provider_label"]),
+            billing=record.get("billing", self.model_metadata["billing"]),
+            model_requested=record.get("model_requested", self.model_metadata["requested_model"]),
             usage=record.get("usage"),
             response_model=record.get("response", {}).get("model_returned"),
             model_requests=record.get("model_requests", 0),

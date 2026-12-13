@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
+from unicodedata import normalize
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from xml.etree import ElementTree
@@ -42,6 +43,16 @@ PERSONAL = re.compile(
     r"确诊|患[了有过]?|病历|住院|问诊|访问记录|客户资料|个人行程|真实姓名"
 )
 QUESTION_WORDS = re.compile(r"什么|哪些|多少|怎么|如何|多久|哪里|是否|能否")
+CAPABILITY_INTRO = re.compile(
+    r"(?:你(?:都)?(?:可以|能)(?:帮我)?(?:干什么|做什么|帮什么|做哪些(?:事|事情)?|干嘛|用来干什么)|"
+    r"你是谁|介绍一下你自己|自我介绍|你有什么功能|怎么用你|what can you do|who are you)"
+    r"[啊呀吗呢嘛？?！!。\s]*",
+    re.I,
+)
+# Common search modifiers may be dropped when the current question didn't supply them.
+PUBLIC_TOPIC_MODIFIERS = frozenset({
+    "中国", "时间", "发生时间", "什么时候", "日期", "资料", "简介", "介绍", "概况", "城市概况",
+})
 SEARCH_TOOL = {
     "type": "function",
     "function": {
@@ -100,7 +111,7 @@ def scope(question, history):
         CURRENT.search(question) or weather_topic(question)
     ):
         return "web", question
-    if PLATFORM.search(question):
+    if CAPABILITY_INTRO.fullmatch(question.strip()) or PLATFORM.search(question):
         return "platform", None
     if CONTEXTUAL.search(question) and (not history or history[-1].get("scope") != "general"):
         return "platform", None
@@ -108,11 +119,12 @@ def scope(question, history):
 
 
 def validate_query(query):
+    query = normalize("NFKC", query)
     if (
         not 2 <= len(query) <= 120
         or PRIVATE.search(query)
         or ADDRESS.search(query)
-        or not re.fullmatch(r"[\w \-（）()·'’&?？、，。!！+]+", query)
+        or not re.fullmatch(r"[\w \-()·'’&?、,。!+]+", query)
         or not re.search(r"[^\W\d_]", query)
     ):
         raise AgentError(
@@ -124,6 +136,7 @@ def validate_query(query):
 
 
 def candidate(question, *, platform=False):
+    question = normalize("NFKC", question)
     if platform and not PUBLIC_TECH.search(question):
         return None
     text = re.sub(r"^小狐狸[，,：:\s]*", "", question)
@@ -170,17 +183,39 @@ def weather_topic(question):
     return " ".join(term for term in (place, when, match["condition"]) if term)
 
 
+def has_private_signal(text):
+    text = normalize("NFKC", text)
+    return bool(
+        PRIVATE.search(text)
+        or ADDRESS.search(text)
+        or PLATFORM_RECORDS.search(text)
+        or PERSONAL.search(text)
+    )
+
+
 def tool_topic(arguments, approved):
     topic = arguments.get("topic") if isinstance(arguments, dict) and len(arguments) == 1 else None
-    if isinstance(topic, str) and approved and 2 <= len(topic) <= 72:
-        words = topic.split()
-        if (
-            1 <= len(words) <= 4
-            and all(word.casefold() in approved.casefold() for word in words)
-            and not QUESTION_WORDS.search(topic)
-            and candidate(topic) is not None
-        ):
-            return " ".join(words)
+    if (
+        isinstance(topic, str)
+        and approved
+        and 2 <= len(topic) <= 72
+        and all(char == " " or not char.isspace() for char in topic)
+        and not has_private_signal(topic)
+        and not has_private_signal(approved)
+    ):
+        words = normalize("NFKC", topic).split()
+        approved = normalize("NFKC", approved)
+        grounded = []
+        for word in words:
+            original = re.search(re.escape(word), approved, re.IGNORECASE)
+            if original and not QUESTION_WORDS.search(word):
+                grounded.append(original[0])
+            elif word not in PUBLIC_TOPIC_MODIFIERS:
+                break
+        else:
+            projected = " ".join(dict.fromkeys(grounded))
+            if len(words) <= 4 and candidate(projected) is not None:
+                return projected
     raise AgentError("copilot_tool_forbidden", "只允许查询本轮问题中的公开关键词。", 403)
 
 

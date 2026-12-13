@@ -14,9 +14,9 @@ from redis import Redis
 from sqlalchemy import func, inspect, select, text
 
 from app.agents.budget import AgentBudget
-from app.cases.budget import AUTHORIZATION as CASEGEN_AUTHORIZATION
-from app.cases.budget import GenerationBudget
-from app.copilot.budget import CopilotBudget
+from app.cases.budget import casegen_policy
+from app.copilot.budget import CALL_LIMIT as COPILOT_CALL_LIMIT
+from app.copilot.budget import CopilotBudget, dev_open_copilot
 from app.copilot.budget import authorized as copilot_authorized
 from app.copilot.budget import unlimited_calls as copilot_unlimited_calls
 from app.core.config import PROJECT_ROOT
@@ -26,18 +26,23 @@ from app.core.deployment import (
     probe_engine,
     source_fingerprint,
 )
+from app.core.model_routing import (
+    dev_budget_microusd,
+    resolve_role_model,
+    valid_model_name,
+)
 from app.executors.budget import (
     FIELD_SOURCE_AUTHORIZATION,
     PLATFORM_AUTHORIZATION,
-    authorization_limit,
+    executor_policy,
 )
 from app.executors.service import RunService
 from app.interactive.budget import AUTHORIZATION as INTERACTIVE_AUTHORIZATION
-from app.interactive.budget import InteractionBudget
+from app.interactive.budget import InteractionBudget, dev_open_interactive
 from app.interactive.budget import authorized as interactive_authorized
 from app.interactive.budget import local_unlimited as interactive_local_unlimited
 from app.judging.budget import AUTHORIZATION as LEGACY_JUDGE_AUTHORIZATION
-from app.judging.budget import PROTOCOL_AUTHORIZATION, JudgeBudget
+from app.judging.budget import PROTOCOL_AUTHORIZATION, JudgeBudget, dev_open_judge
 from app.models import Base, Target, TargetVersion, TestExecution
 from app.schemas.readiness import OperationReadiness, ReadinessCheck, ReadinessReport
 from app.services.health import collect_health
@@ -361,7 +366,6 @@ def manager_check(settings):
 
 def budget_checks(settings):
     from app.core.cloud import authorized as cloud_authorized
-    from app.core.cloud import root_key
 
     client = Redis.from_url(settings.redis_url, socket_connect_timeout=2, socket_timeout=2)
     s = settings
@@ -370,72 +374,84 @@ def budget_checks(settings):
         and not s.judge_budget_unlimited
         and 0 < s.judge_budget_usd <= 0.5
     )
+    interactive_dev = dev_open_interactive(s)
+    exec_policy = executor_policy(s)
+    cg_policy = casegen_policy(s)
+    judge_dev = dev_open_judge(s)
+    copilot_dev = dev_open_copilot(s)
+    agent_model = resolve_role_model(s, "agent")
+    casegen_model = resolve_role_model(s, "case_generator")
+    judge_model = resolve_role_model(s, "judge")
+    copilot_model = resolve_role_model(s, "copilot")
     policies = [
         (
             "interactive_budget",
             "交互Agent预算",
-            s.allow_paid_model_calls,
+            s.allow_paid_model_calls or interactive_dev,
             interactive_authorized(s)
-            if s.model_budget_authorization_id == INTERACTIVE_AUTHORIZATION
+            if interactive_dev
+            or s.model_budget_authorization_id == INTERACTIVE_AUTHORIZATION
             or interactive_local_unlimited(s)
             else s.model_budget_authorization_id == "T04-20261025-agent-1"
             and 0 < s.agent_budget_usd <= 1,
             InteractionBudget(client, s, "readiness").key
-            if s.model_budget_authorization_id == INTERACTIVE_AUTHORIZATION
+            if interactive_dev
+            or s.model_budget_authorization_id == INTERACTIVE_AUTHORIZATION
             or interactive_local_unlimited(s)
             else AgentBudget(client, s).key,
-            s.agent_model,
-            s.agent_thinking,
+            agent_model,
             s.agent_max_output_tokens,
-            -1 if interactive_local_unlimited(s) else int(s.agent_budget_usd * 1_000_000),
-            None
+            dev_budget_microusd(s)
+            if interactive_dev
+            else -1
             if interactive_local_unlimited(s)
+            else int(s.agent_budget_usd * 1_000_000),
+            None
+            if (interactive_local_unlimited(s) and not interactive_dev)
             else 120
-            if s.model_budget_authorization_id == INTERACTIVE_AUTHORIZATION
+            if (interactive_dev or s.model_budget_authorization_id == INTERACTIVE_AUTHORIZATION)
             else 400,
             4096,
+            interactive_dev,
         ),
         (
             "executor_budget",
             "批量Agent预算",
-            s.executor_allow_paid_model_calls,
-            authorization_limit(s) != 0,
-            root_key(s, "agent") or f"ac:t05:budget:{s.executor_budget_authorization_id}:agent",
-            s.agent_model,
-            s.agent_thinking,
+            exec_policy["enabled"],
+            exec_policy["limit_microusd"] != 0,
+            exec_policy["redis_key"],
+            agent_model,
             s.agent_max_output_tokens,
-            authorization_limit(s),
+            exec_policy["limit_microusd"],
             80
-            if s.executor_budget_authorization_id == FIELD_SOURCE_AUTHORIZATION
+            if exec_policy["authorization_id"] == FIELD_SOURCE_AUTHORIZATION
             else 60
-            if s.executor_budget_authorization_id == PLATFORM_AUTHORIZATION
+            if exec_policy["authorization_id"] == PLATFORM_AUTHORIZATION
             else 400
-            if authorization_limit(s) > 0
+            if exec_policy["limit_microusd"] > 0
             else None,
             4096,
+            exec_policy["dev_open"],
         ),
         (
             "casegen_budget",
             "用例生成预算",
-            s.casegen_allow_paid_model_calls,
-            s.casegen_budget_unlimited
-            and (
-                s.casegen_budget_authorization_id == CASEGEN_AUTHORIZATION
-                or cloud_authorized(s, "case_generator")
-            ),
-            GenerationBudget(client, s, "readiness", None).key,
-            s.casegen_model,
-            s.casegen_thinking,
+            cg_policy["enabled"],
+            cg_policy["authorized"],
+            cg_policy["redis_key"],
+            casegen_model,
             s.casegen_max_output_tokens,
-            -1,
-            None,
+            cg_policy["limit_microusd"],
+            400 if cg_policy["limit_microusd"] > 0 else None,
             4096,
+            cg_policy["dev_open"],
         ),
         (
             "judge_budget",
             "辅助裁判预算",
-            s.judge_allow_paid_model_calls,
-            judge_finite
+            s.judge_allow_paid_model_calls or judge_dev,
+            judge_dev
+            or judge_finite
             or (
                 s.judge_budget_unlimited
                 and (
@@ -444,25 +460,33 @@ def budget_checks(settings):
                 )
             ),
             JudgeBudget(client, s, "readiness", None).key,
-            s.judge_model,
-            s.judge_thinking,
+            judge_model,
             s.judge_max_output_tokens,
-            int(s.judge_budget_usd * 1_000_000) if judge_finite else -1,
-            12 if judge_finite else None,
-            1536 if judge_finite else 2048,
+            dev_budget_microusd(s)
+            if judge_dev
+            else int(s.judge_budget_usd * 1_000_000)
+            if judge_finite
+            else -1,
+            400 if judge_dev else 12 if judge_finite else None,
+            1536 if judge_finite else 4096,
+            judge_dev,
         ),
         (
             "copilot",
             "平台助手服务",
-            s.copilot_allow_paid_model_calls,
+            s.copilot_allow_paid_model_calls or copilot_dev,
             copilot_authorized(s),
             CopilotBudget(client, s, "readiness").key,
-            s.copilot_model,
-            s.copilot_thinking,
+            copilot_model,
             s.copilot_max_output_tokens,
-            -1 if cloud_authorized(s, "copilot") else int(s.copilot_budget_usd * 1_000_000),
-            None if copilot_unlimited_calls(s) else 60,
-            1536,
+            dev_budget_microusd(s)
+            if copilot_dev
+            else -1
+            if cloud_authorized(s, "copilot")
+            else int(s.copilot_budget_usd * 1_000_000),
+            None if copilot_unlimited_calls(s) else COPILOT_CALL_LIMIT,
+            4096,
+            copilot_dev,
         ),
     ]
     results = []
@@ -474,11 +498,11 @@ def budget_checks(settings):
             authorized,
             redis_key,
             model,
-            thinking,
             output,
             requested,
             cap,
             output_cap,
+            dev_open,
         ) in policies:
             facts = {
                 "paid_switch": enabled,
@@ -504,10 +528,8 @@ def budget_checks(settings):
                     )
                     step = "需要新调用时，先确认本项角色预算，再由维护者配置开关。"
                 elif (
-                    not authorized
-                    or model != "deepseek-flash"
-                    or thinking != "disabled"
-                    or not 1 <= output <= output_cap
+                    not authorized or requested == 0
+                    or not valid_model_name(model) or not 1 <= output <= output_cap
                 ):
                     status, code, message = (
                         "blocked",
@@ -515,6 +537,9 @@ def budget_checks(settings):
                         "角色授权或受控模型参数未匹配。",
                     )
                     step = "核对本项角色配置；配置凭据不等于已获得调用授权。"
+                elif not ledger and dev_open:
+                    facts.update(remaining_microusd=requested, calls_remaining=cap)
+                    message = "本地开发预算已启用（首次调用时自动初始化隔离账本，不覆盖历史记录）。"
                 elif not ledger or not ledger.get("limit"):
                     status, code, message = (
                         "blocked",
@@ -523,11 +548,11 @@ def budget_checks(settings):
                     )
                     step = "核对原账本与初始化记录；已丢失的账本应恢复，不能清零重建。"
                 elif (
-                    ledger.get("protocol_overrun")
+                    "protocol_overrun" in ledger
                     or (ledger["limit"] < 0) != (requested < 0)
                     or any(
                         ledger.get(k, 0) < 0
-                        for k in ("charged_estimate", "held_upper", "calls_started")
+                        for k in ("charged_estimate", "held_upper", "calls_started", "token_upper")
                     )
                 ):
                     status, code, message = (
@@ -539,9 +564,9 @@ def budget_checks(settings):
                     remaining = (
                         None
                         if requested < 0
-                        else min(ledger["limit"], requested)
-                        - ledger.get("charged_estimate", 0)
-                        - ledger.get("held_upper", 0)
+                        else max(0, min(ledger["limit"], requested)
+                                 - ledger.get("charged_estimate", 0)
+                                 - ledger.get("held_upper", 0))
                     )
                     calls = None if cap is None else max(0, cap - ledger.get("calls_started", 0))
                     facts.update(remaining_microusd=remaining, calls_remaining=calls)

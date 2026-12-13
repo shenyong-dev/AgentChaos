@@ -94,7 +94,7 @@ onBeforeUnmount(() => generation++)
       <div class="assertions-actions"><ElButton class="ac-action" :icon="Refresh" :disabled="busy" @click="load()">刷新结果</ElButton><ElButton :disabled="busy || !executions.some(e => e.execution_id === execution && ['passed','failed','inconclusive','error','cancelled','skipped'].includes(e.status))" @click="evaluate">重新核对</ElButton></div>
     </div>
     <p v-if="error" role="alert" class="evidence-error">{{ error }}</p>
-    <div v-if="busy && !rows.length" class="assertion-empty" role="status">正在读取持久化判定与证据…</div>
+    <div v-if="busy && !rows.length" class="assertion-empty" role="status">正在读取已保存的判定与证据…</div>
     <template v-else-if="summary">
       <div class="evaluation-overview" :data-verdict="summary.verdict">
         <div class="evaluation-title">

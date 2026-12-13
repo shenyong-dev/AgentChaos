@@ -17,7 +17,7 @@ from app.external.http_port import HttpPort
 from app.external.registry import is_external
 from app.external.runner import lookup
 from app.external.schema import Cancel, HttpEntry
-from app.external.transport import Client
+from app.external.transport import SIMULATED_STATUS, Client
 from app.models import TestExecution
 
 
@@ -31,6 +31,12 @@ def selected(engine, settings, owner, run_id, execution_id=None):
 
         if user.role != "user" or not is_self(run.manifest_json["adapter_type"]):
             CaseService.role(session, owner, "operator")
+        if is_self(run.manifest_json["adapter_type"]) and not RunService.active_external_version(
+            session, run.target_version_id, run.manifest_json["adapter_type"], owner,
+        ):
+            raise AgentError(
+                "external_target_unavailable", "原服务已归档。仍可查看已保存的证据。", 409,
+            )
         adapter = ExternalAdapter(engine, settings, run.manifest_json["adapter_type"], owner=owner)
         if adapter.manifest()["config_hash"] != run.manifest_json["target"]["config_hash"]:
             raise AgentError(
@@ -123,7 +129,9 @@ def readback_reconcile(engine, settings, owner, entry, rows):
                     raise AgentError("external_lookup_not_terminal", "请等待执行结束后查证。", 409)
                 pending = deepcopy(execution.timing_json.get("external_intents", {}))
             for key, intent in pending.items():
-                if intent["state"] == "received":
+                if intent["state"] in {"received", "simulated"} or (
+                    (intent.get("transport_error") or {}).get("error_kind") in SIMULATED_STATUS
+                ):
                     continue
                 binding = intent["request"]["binding"]
                 fact = port.readback(key, binding["session_id"], deadline=deadline)
@@ -145,6 +153,10 @@ def readback_reconcile(engine, settings, owner, entry, rows):
 
 
 def cancel_remote(engine, settings, owner, run_id):
+    with Session(engine) as session:
+        run = RunService.owned_run(session, owner, run_id)
+        if run.manifest_json["target"].get("external", {}).get("protocol") != "agentchaos-http-1":
+            return
     adapter, rows = selected(engine, settings, owner, run_id)
     if adapter is None or isinstance(adapter.entry, HttpEntry):
         return

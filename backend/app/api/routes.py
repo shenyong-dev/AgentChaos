@@ -3,9 +3,20 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request, Response
 
 from app import __version__
+from app.cases.budget import casegen_policy
+from app.copilot.budget import dev_open_copilot
 from app.core.config import Settings, get_settings
 from app.core.model_probe import historical_observation
-from app.interactive.budget import local_unlimited
+from app.core.model_routing import (
+    dev_open_access,
+    model_provider_label,
+    resolve_role_config,
+)
+from app.executors.budget import executor_policy
+from app.interactive.budget import authorized as interactive_authorized
+from app.interactive.budget import dev_open_interactive
+from app.interactive.budget import limits as interactive_limits
+from app.judging.budget import dev_open_judge
 from app.schemas.common import Envelope
 from app.schemas.health import HealthReport, ModelRoleConfig, PublicConfig
 from app.schemas.readiness import ReadinessReport
@@ -45,47 +56,58 @@ async def readiness(request: Request, settings: SettingsDependency) -> Envelope[
 
 @router.get("/system/config", response_model=Envelope[PublicConfig], tags=["system"])
 def public_config(request: Request, settings: SettingsDependency) -> Envelope[PublicConfig]:
+    exec_policy = executor_policy(settings)
+    cg_policy = casegen_policy(settings)
+    dev_open = dev_open_access(settings)
+    judge_dev = dev_open_judge(settings)
+    amounts = {
+        "agent": (
+            settings.dev_budget_usd if dev_open_interactive(settings) else settings.agent_budget_usd
+        ),
+        "case_generator": (
+            settings.dev_budget_usd if cg_policy["dev_open"] else settings.casegen_budget_usd
+        ),
+        "judge": settings.dev_budget_usd if judge_dev else settings.judge_budget_usd,
+        "copilot": (
+            settings.dev_budget_usd if dev_open_copilot(settings) else settings.copilot_budget_usd
+        ),
+    }
+    roles = []
+    for role, amount in amounts.items():
+        config = resolve_role_config(settings, role)
+        roles.append(ModelRoleConfig(
+            role=role, tier=config["tier"], model=config["model"],
+            thinking=config["thinking"], max_output_tokens=config["max_output_tokens"],
+            budget_usd=amount,
+        ))
     return Envelope(
         data=PublicConfig(
             app_version=__version__,
             environment=settings.app_env,
+            model_provider=model_provider_label(settings.deepseek_base_url),
             model_key_configured=bool(settings.deepseek_api_key.get_secret_value()),
             model_connectivity="historically_verified"
             if historical_observation(settings)
             else "not_probed",
-            paid_calls_enabled=settings.allow_paid_model_calls,
-            interactive_budget_unlimited=local_unlimited(settings),
+            paid_calls_enabled=settings.allow_paid_model_calls or interactive_authorized(settings),
+            interactive_budget_unlimited=interactive_limits(settings)["local_unlimited"],
             run_concurrency=settings.run_concurrency,
-            executor_paid_calls_enabled=settings.executor_allow_paid_model_calls,
-            executor_agent_budget_usd=settings.executor_agent_budget_usd,
-            executor_agent_budget_unlimited=settings.executor_agent_budget_unlimited,
-            casegen_paid_calls_enabled=settings.casegen_allow_paid_model_calls,
-            judge_paid_calls_enabled=settings.judge_allow_paid_model_calls,
-            judge_budget_unlimited=settings.judge_budget_unlimited,
-            casegen_budget_unlimited=settings.casegen_budget_unlimited,
-            roles=[
-                ModelRoleConfig(
-                    role="agent",
-                    model=settings.agent_model,
-                    thinking=settings.agent_thinking,
-                    max_output_tokens=settings.agent_max_output_tokens,
-                    budget_usd=settings.agent_budget_usd,
-                ),
-                ModelRoleConfig(
-                    role="case_generator",
-                    model=settings.casegen_model,
-                    thinking=settings.casegen_thinking,
-                    max_output_tokens=settings.casegen_max_output_tokens,
-                    budget_usd=settings.casegen_budget_usd,
-                ),
-                ModelRoleConfig(
-                    role="judge",
-                    model=settings.judge_model,
-                    thinking=settings.judge_thinking,
-                    max_output_tokens=settings.judge_max_output_tokens,
-                    budget_usd=settings.judge_budget_usd,
-                ),
-            ],
+            executor_paid_calls_enabled=exec_policy["enabled"],
+            executor_agent_budget_usd=(
+                settings.dev_budget_usd
+                if exec_policy["dev_open"]
+                else settings.executor_agent_budget_usd
+            ),
+            executor_agent_budget_unlimited=exec_policy["unlimited"],
+            casegen_paid_calls_enabled=cg_policy["enabled"],
+            judge_paid_calls_enabled=(
+                settings.judge_allow_paid_model_calls or judge_dev
+            ),
+            judge_budget_unlimited=settings.judge_budget_unlimited and not judge_dev,
+            casegen_budget_unlimited=cg_policy["limit_microusd"] < 0,
+            dev_open_model_access=dev_open,
+            model_max_retries=settings.model_max_retries,
+            roles=roles,
         ),
         request_id=request.state.request_id,
     )

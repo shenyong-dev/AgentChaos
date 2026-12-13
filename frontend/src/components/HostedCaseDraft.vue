@@ -4,10 +4,15 @@ import { ElButton } from 'element-plus'
 import { hostedRequest, type HostedCase } from '../api/hostedAgents'
 import '../hosted.css'
 
-const props = defineProps<{ versionId: number; source: { id: string; rounds: { turn: number; inputs: string[] }[] } }>()
+const props = defineProps<{ versionId: number; source: { id: string; rounds: { turn: number; inputs: string[]; reply?: string }[] } }>()
 const emit = defineEmits<{ saved: [value: HostedCase] }>()
 const lastRound = props.source.rounds.at(-1)
 const title = ref(''), sourceTurn = ref(lastRound?.turn), turns = ref(lastRound ? [...lastRound.inputs] : [])
+const currentReply = computed(() => props.source.rounds.find(item => item.turn === sourceTurn.value)?.reply ?? '')
+function prefillFromReply() {
+  const snippet = currentReply.value.trim().split(/[\n。！？!?]/).map(s => s.trim()).find(s => s.length >= 2)
+  if (snippet) contains.value = snippet.slice(0, 24)
+}
 const edits = new Map<number, string[]>()
 watch(sourceTurn, (selected, previous) => {
   if (previous !== undefined) edits.set(previous, turns.value)
@@ -58,6 +63,13 @@ async function save() {
       </select>
     </label>
     <p class="hosted-help">可修改带入的用户输入，并为最后一轮填写预期。</p>
+    <section v-if="currentReply" class="hosted-reply-preview" aria-label="Agent 实际回复参考">
+      <div class="hosted-reply-preview-head">
+        <strong>Agent 实际回复参考（第 {{ sourceTurn }} 轮）</strong>
+        <ElButton size="small" :disabled="busy" @click="prefillFromReply">基于实际回复预填断言</ElButton>
+      </div>
+      <p>{{ currentReply }}</p>
+    </section>
     <label>用例名称<input v-model="title" maxlength="100" :disabled="busy" placeholder="例如，缺少订单号时先澄清" /></label>
     <div v-for="(_, index) in turns" :key="index" class="hosted-fields">
       <label>第 {{ index + 1 }} 轮用户输入<textarea v-model="turns[index]" maxlength="4000" rows="2" :disabled="busy" /></label>
@@ -82,6 +94,13 @@ async function save() {
 
 <style scoped>
 .hosted-fields.hosted-case-draft label textarea { min-height: 64px; }
+.hosted-reply-preview {
+  padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--ac-glass-line); background: var(--ac-surface-soft);
+}
+.hosted-reply-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.hosted-reply-preview-head strong { font-size: 13px; color: var(--ac-ink); }
+.hosted-reply-preview p { margin: 6px 0 0; font-size: 13px; color: var(--ac-text); white-space: pre-wrap; max-height: 120px; overflow: auto; }
 @media (max-width: 760px) {
   .hosted-fields.hosted-case-draft label :is(input, select),
   .hosted-case-draft :is(.el-button, summary) { min-height: 44px; }

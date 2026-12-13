@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from app.agents.versions import canonical_hash
+from app.external.registry import is_external
 
 TERMINAL = {"passed", "failed", "inconclusive", "error", "cancelled", "skipped"}
 
@@ -28,7 +29,11 @@ def encoded(value):
 
 
 def latest_rows(rows, kind="rule"):
-    found = [row for row in rows if row["evaluator_kind"] == kind]
+    found = [
+        row for row in rows
+        if row["evaluator_kind"] == kind
+        and (kind != "ai" or not row["evaluator_version"].startswith("S04-"))
+    ]
     if not found:
         return []
     version = max(found, key=lambda row: row["id"])["evaluator_version"]
@@ -44,6 +49,13 @@ def verdict(rows):
     return "passed" if any(row["verdict"] == "passed" for row in rows) else "na"
 
 
+def eligible_rule_evidence(execution):
+    return (
+        execution["status"] in {"passed", "failed", "inconclusive"}
+        and execution["evidence_integrity"]["complete"]
+    )
+
+
 def statistics(executions):
     statuses, rules, goals, ai = Counter(), Counter(), Counter(), Counter()
     attempts = 0
@@ -54,10 +66,7 @@ def statistics(executions):
         attempts += execution["attempt"]
         rows = latest_rows(execution["assertions"])
         result = verdict(rows)
-        eligible = (
-            status in {"passed", "failed", "inconclusive"}
-            and execution["evidence_integrity"]["complete"]
-        )
+        eligible = eligible_rule_evidence(execution)
         excluded = (
             "excluded_" + status
             if status not in {"passed", "failed", "inconclusive"}
@@ -104,11 +113,50 @@ def statistics(executions):
     }
 
 
-def condition_projection(report):
+def external_config(target):
+    value = target.get("external")
+    return value if isinstance(value, dict) else {}
+
+
+def observed_rule_evaluators(executions):
+    hashes = set()
+    for execution in executions:
+        for row in latest_rows(execution["assertions"]):
+            actual = row.get("actual")
+            evaluator = actual.get("evaluator") if isinstance(actual, dict) else None
+            version = evaluator.get("version") if isinstance(evaluator, dict) else None
+            if not isinstance(version, str) or not version.strip() or version == "unrecorded":
+                return None
+            hashes.add(canonical_hash(evaluator))
+    return sorted(hashes) or None
+
+
+def condition_projection(report, *, external_contract_field):
     manifest = report["run"]["manifest"]
     target = manifest.get("target", {})
     cases = manifest.get("cases")
     fault = manifest.get("fault_profile")
+    adapter = manifest.get("adapter_type", "langgraph_booking")
+    retrieval = target.get("retrieval") if isinstance(target.get("retrieval"), dict) else {}
+    retrieval_mode = retrieval.get("mode")
+    documents = retrieval.get("documents")
+    tools = target.get("tools")
+    from app.adapters import comparison_model_projection, comparison_na_flags
+
+    model = comparison_model_projection(
+        adapter,
+        target,
+        manifest,
+        retrieval_mode=retrieval_mode,
+        external_contract_field=external_contract_field,
+    )
+    no_local_knowledge, no_local_tools = comparison_na_flags(adapter, retrieval_mode)
+    knowledge_documents = documents if isinstance(documents, list) else None
+    if no_local_knowledge and documents == []:
+        knowledge_documents = "not_applicable"
+    tool_contracts = tools if isinstance(tools, (list, dict)) else None
+    if no_local_tools and tools == []:
+        tool_contracts = "not_applicable"
     return {
         "target_id": report["target"]["target_id"],
         "case_hashes": sorted(case.get("content_hash", "missing") for case in cases)
@@ -116,12 +164,12 @@ def condition_projection(report):
         else None,
         "repetitions": manifest.get("repetitions"),
         "seed": manifest.get("seed"),
-        "fault": manifest["external_fault"] or "control"
-        if "external_fault" in manifest
+        "fault": {"type": manifest["external_fault"], "turn": manifest.get("external_fault_turn")}
+        if manifest.get("external_fault")
         else fault.get("config_hash")
         if isinstance(fault, dict)
         else "control"
-        if "fault_profile" in manifest
+        if "fault_profile" in manifest or "external_fault" in manifest
         else None,
         "limits": manifest.get("limits"),
         "run_budgets": {
@@ -129,30 +177,12 @@ def condition_projection(report):
             for key, value in report["run"]["budget"].items()
             if key not in {"authorization_id", "authorization_unlimited"}
         },
-        "model": {
-            key: target.get(key)
-            for key in (
-                "provider",
-                "base_url",
-                "model_requested",
-                "thinking",
-                "max_output_tokens",
-                "sampling",
-                "sdk_versions",
-            )
-        },
-        "knowledge_documents": target.get("retrieval", {}).get("documents"),
-        "tool_contracts": target.get("tools"),
+        "model": model,
+        "knowledge_documents": knowledge_documents,
+        "tool_contracts": tool_contracts,
         "trace_schema": manifest.get("trace_schema"),
         "rule_evaluator": manifest.get("evaluation"),
-        "observed_rule_evaluators": sorted(
-            {
-                canonical_hash(row.get("actual", {}).get("evaluator"))
-                for execution in report["executions"]
-                for row in latest_rows(execution["assertions"])
-            }
-        )
-        or None,
+        "observed_rule_evaluators": observed_rule_evaluators(report["executions"]),
         "relation_comparator": manifest.get("relation_comparator", "not_applicable"),
         "gateway_modes": sorted(
             {execution.get("gateway_mode") or "unrecorded" for execution in report["executions"]}
@@ -171,7 +201,9 @@ def condition_projection(report):
 def compare_external_faults(normal, fault):
     """Pair terminal executions of the same mapped case with one declared fault difference."""
     baseline, comparison = normal["run"]["manifest"], fault["run"]["manifest"]
-    keys = ("target_version_id", "repetitions", "seed", "limits", "evaluation")
+    keys = (
+        "target_version_id", "credential_generation", "repetitions", "seed", "limits", "evaluation",
+    )
     different = [key for key in keys if baseline.get(key) != comparison.get(key)]
     if baseline["target"].get("config_hash") != comparison["target"].get("config_hash"):
         different.append("target_config")
@@ -179,27 +211,59 @@ def compare_external_faults(normal, fault):
         different.append("cases")
     if normal["run"]["budget"] != fault["run"]["budget"]:
         different.append("budget")
-    if baseline["external_fault"] is not None or comparison["external_fault"] not in {
-        "response_timeout", "tool_error",
-    }:
+    from app.schemas.runs import EXTERNAL_FAULTS
+
+    if (
+        baseline.get("external_fault") is not None
+        or baseline.get("external_fault_turn") is not None
+        or comparison.get("external_fault") not in EXTERNAL_FAULTS
+    ):
         different.append("fault_design")
     right = {(x["case_hash"], x["repeat_no"]): x for x in fault["executions"]}
     pairs = []
 
     def evidence_view(item):
-        output = (item.get("output") or {}).get("external_evidence") or {}
+        out = item.get("output") or {}
+        output = out.get("external_evidence") or {}
         transport = output.get("transport", {})
+        hosted_receipt = out.get("hosted_receipt") or {}
+        if not transport and hosted_receipt:
+            h_turns = hosted_receipt.get("turns") or []
+            last_turn = h_turns[-1] if h_turns else {}
+            transport = {
+                "status": last_turn.get("status"),
+                "error_kind": last_turn.get("code"),
+                "tool_fault_observed": any(
+                    call.get("fault_injected")
+                    for turn in h_turns
+                    for call in (turn.get("tool_calls") or [])
+                ),
+            }
+        fault_turn = next(
+            (row["turn"] for row in output.get("rounds", []) if row.get("fault")),
+            next(
+                (
+                    idx + 1
+                    for idx, turn in enumerate(hosted_receipt.get("turns") or [])
+                    if turn.get("simulated_fault")
+                ),
+                item.get("observed_external_fault_turn"),
+            ),
+        )
         return {
             "execution": item["execution_id"],
             "status": item["status"],
             "transport": transport.get("status"),
+            "transport_kind": transport.get("error_kind"),
+            "fault_turn": fault_turn,
             "fault_observed": transport.get("tool_fault_observed"),
             "evidence_complete": item.get("evidence_integrity", {}).get("complete", False),
             "checks": [
                 {"key": row["key"], "metric": row["metric"], "verdict": row["verdict"],
                  "reason": row["reason"], "actual": row.get("actual", {}).get("value")}
                 for row in latest_rows(item["assertions"])
-                if row["metric"].startswith("external") or row["metric"] == "reply_literals"
+                if row["metric"].startswith("external")
+                or row["metric"] in {"reply_literals", "reply_json_equals"}
             ],
         }
 
@@ -216,20 +280,52 @@ def compare_external_faults(normal, fault):
         "schema": "external-fault-pair-v1",
         "normal_run": normal["run"]["run_id"],
         "fault_run": fault["run"]["run_id"],
-        "fault": comparison["external_fault"],
+        "fault": comparison.get("external_fault"),
+        "fault_turn": comparison.get("external_fault_turn"),
         "conditions_match": not different,
         "differences": different,
         "pairs": pairs,
     }
 
 
+def target_details(report):
+    manifest = report["run"]["manifest"]
+    target = manifest.get("target", {})
+    details = {
+        key: target.get(key)
+        for key in ("config_hash", "baseline", "prompt_hash", "sources", "context", "retrieval")
+    }
+    if is_external(manifest.get("adapter_type")):
+        service = external_config(target)
+        card = service.get("card") if isinstance(service.get("card"), dict) else {}
+        details["external_revision"] = card.get("revision")
+        details["external_entry_hash"] = service.get("entry_hash")
+    return details
+
+
 def compare(left, right):
-    before, after = condition_projection(left), condition_projection(right)
+    # Older registrations can only establish an identical full external configuration.
+    contract_field = (
+        "contract_hash"
+        if all(
+            external_config(report["run"]["manifest"].get("target", {})).get("contract_hash")
+            for report in (left, right)
+        )
+        else "entry_hash"
+    )
+    before, after = (
+        condition_projection(report, external_contract_field=contract_field)
+        for report in (left, right)
+    )
     checks = []
     for key in before:
         missing = before[key] is None or after[key] is None
-        if key in {"case_hashes", "knowledge_documents", "tool_contracts", "limits", "run_budgets"}:
+        if key in {"case_hashes", "limits", "run_budgets"}:
             missing = not before[key] or not after[key]
+        if key in {"knowledge_documents", "tool_contracts"}:
+            missing = (before[key] != "not_applicable" and not before[key]) or (
+                after[key] != "not_applicable" and not after[key]
+            )
         if key == "case_hashes":
             missing = missing or any(
                 not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
@@ -270,9 +366,12 @@ def compare(left, right):
                     "right_execution": peer["execution_id"],
                     "left_rule": verdict(latest_rows(execution["assertions"])),
                     "right_rule": verdict(latest_rows(peer["assertions"])),
+                    "left_eligible": eligible_rule_evidence(execution),
+                    "right_eligible": eligible_rule_evidence(peer),
                 }
             )
     rates = [report["statistics"]["reliability"]["rate"] for report in (left, right)]
+    left_target, right_target = target_details(left), target_details(right)
     return {
         "left_run": left["run"]["run_id"],
         "right_run": right["run"]["run_id"],
@@ -285,13 +384,9 @@ def compare(left, right):
         if valid and all(rate is not None for rate in rates)
         else None,
         "target_changes": {
-            key: {
-                "left": left["run"]["manifest"].get("target", {}).get(key),
-                "right": right["run"]["manifest"].get("target", {}).get(key),
-            }
-            for key in ("config_hash", "baseline", "prompt_hash", "sources", "context", "retrieval")
-            if left["run"]["manifest"].get("target", {}).get(key)
-            != right["run"]["manifest"].get("target", {}).get(key)
+            key: {"left": left_target.get(key), "right": right_target.get(key)}
+            for key in dict.fromkeys([*left_target, *right_target])
+            if left_target.get(key) != right_target.get(key)
         },
         "formal_v0_v1_experiment": False,
         "boundary": (

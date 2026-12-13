@@ -48,9 +48,12 @@ def execution():
 def test_repeats_require_all_three_and_identical_business_objects():
     original = execution()
     expected = signature(original)
-    assert repeat_summary(expected, [original] * 3)["verified"]
-    assert not repeat_summary(expected, [original] * 2)["verified"]
+    samples = [{**original, "execution_id": f"execution-{i}"} for i in range(3)]
+    assert repeat_summary(expected, samples)["verified"]
+    assert not repeat_summary(expected, samples[:2])["verified"]
+    assert not repeat_summary(expected, [original] * 3)["verified"]
     changed = deepcopy(original)
+    changed["execution_id"] = "controlled-changed"
     changed["after"][0]["attendees"] = 10
     summary = repeat_summary(expected, [original, changed, {"status": "cancelled"}])
     assert not summary["verified"] and summary["same_failure"] == 1
@@ -89,7 +92,7 @@ def test_unproven_evidence_never_counts_as_same_failure(change):
 def test_random_nonreproduction_and_budget_interrupt_are_separate():
     original = execution()
     passed = deepcopy(original)
-    passed.update(status="passed", after=[])
+    passed.update(execution_id="controlled-passed", status="passed", after=[])
     summary = repeat_summary(
         signature(original),
         [original, passed, {"status": "error", "error": {"code": "model_budget_exhausted"}}],

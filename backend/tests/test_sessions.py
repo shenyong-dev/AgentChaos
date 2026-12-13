@@ -129,7 +129,8 @@ def test_created_accounts_can_read_shared_versions_with_role_appropriate_control
             json={"username": username, "password": TEST_PASSWORD, "role": role},
         )
         assert response.status_code == 201
-        assert response.json()["data"]["model_calls_enabled"] is False
+        with Session(engine) as db:
+            assert denied_call(db, response.json()["data"]["id"]) is None
         with TestClient(lab.app, headers=HEADERS) as account:
             assert account.post(
                 "/api/v1/auth/login", json={"username": username, "password": TEST_PASSWORD}
@@ -164,8 +165,7 @@ def test_admin_manages_accounts_without_resurrecting_old_logins(engine, lab):
         )
         assert response.status_code == 201
         account = response.json()["data"]
-        assert set(account) == {"id", "username", "role", "enabled", "model_calls_enabled"}
-        assert account["model_calls_enabled"] is False
+        assert set(account) == {"id", "username", "role", "enabled"}
         assert member.post(
             "/api/v1/auth/login", json={"username": "ordinary_member", "password": TEST_PASSWORD}
         ).status_code == 200
@@ -174,21 +174,14 @@ def test_admin_manages_accounts_without_resurrecting_old_logins(engine, lab):
         external = member.get("/api/v1/external-agents")
         assert external.status_code == 200 and external.json()["data"]["items"] == []
         path = f"{prefix}/accounts/{account['id']}"
-        global_policy = prefix + "/model-calls"
-        member_policy = path + "/model-calls"
-        assert member.patch(global_policy, json={"enabled": True}).status_code == 403
-        assert lab.client.patch(member_policy, json={"enabled": True}).status_code == 200
-        with Session(engine) as db:
-            assert denied_call(db, account["id"])[0] == "model_calls_globally_disabled"
-        assert lab.client.patch(global_policy, json={"enabled": True}).status_code == 200
+        assert lab.client.patch(prefix + "/model-calls", json={"enabled": True}).status_code == 404
+        assert lab.client.patch(path + "/model-calls", json={"enabled": True}).status_code == 404
         with Session(engine) as db:
             assert denied_call(db, account["id"]) is None
-        assert lab.client.patch(member_policy, json={"enabled": False}).status_code == 200
-        with Session(engine) as db:
-            assert denied_call(db, account["id"])[0] == "model_calls_account_disabled"
         assert member.get("/api/v1/auth/session").status_code == 200
-        assert lab.client.patch(global_policy, json={"enabled": False}).status_code == 200
         assert lab.client.patch(path, json={"enabled": False}).status_code == 200
+        with Session(engine) as db:
+            assert denied_call(db, account["id"])[0] == "model_account_unavailable"
         assert lab.client.patch(path, json={"enabled": True}).status_code == 200
         assert member.get("/api/v1/auth/session").status_code == 401
         changed = "changed-credential-for-test-only"

@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import RunExecutionPicker from './RunExecutionPicker.vue'
 import { ElButton } from 'element-plus'
 import { ChevronDown } from '@lucide/vue'
 import { workspace, workspacePost } from '../api/workspace'
 import { moduleIcons } from '../icons'
-import { externalFaultNames, statuses } from '../types/workbench'
-import type { RunSnapshot } from '../types/evidence'
+import { externalFaultNames } from '../types/workbench'
+import { simulatedFaultLabels } from '../types/fault-pairs'
+import type { RunSnapshot, TraceFact } from '../types/evidence'
+import RunJourney from './RunJourney.vue'
+import { focusedStep, receiptEvent, type EvidenceStep } from '../runJourney'
 import AgentRunSummary from './AgentRunSummary.vue'
-const props = defineProps<{ snapshot: RunSnapshot; executionId?: string; diagnosis: boolean; refresh: () => Promise<void>; showAnalysis?: boolean }>()
-const emit = defineEmits<{ execution: [id: string]; assertions: []; trace: []; diagnose: [id: string]; analysis: [id: string]; receiptPending: [execution?: string] }>()
+const props = defineProps<{ snapshot: RunSnapshot; facts: TraceFact[]; executionId?: string; diagnosis: boolean; refresh: () => Promise<void>; showAnalysis?: boolean }>()
+const emit = defineEmits<{ execution: [id: string]; assertions: []; trace: []; locate: [id: string]; diagnose: [id: string]; analysis: [id: string]; receiptPending: [execution?: string] }>()
 const selected = computed(() => props.snapshot.executions.find(e => e.execution_id === props.executionId) ?? props.snapshot.executions[0])
 const busy = ref(false), error = ref(''), lookupMessage = ref('')
 const reconciled = ref(new Map<string, unknown>())
@@ -29,17 +33,19 @@ const failedResponses: Record<string, string> = {
 }
 function requestFailure(value: unknown, id: string) {
   const { status, request_id, reason, http_status, content_type, error_kind, code } = record(value)
-  if ((status !== 'unknown' && status !== 'receipt_timeout') || request_id !== id) return
-  const httpStatus = typeof http_status === 'number' && Number.isInteger(http_status) && http_status >= 100 && http_status <= 599
+  if ((status !== 'unknown' && status !== 'receipt_timeout' && status !== 'simulated_no_request') || request_id !== id) return
+  const noRequest = status === 'simulated_no_request' || error_kind === 'simulated_429' || error_kind === 'simulated_503'
+  const httpStatus = !noRequest && typeof http_status === 'number' && Number.isInteger(http_status) && http_status >= 100 && http_status <= 599
     ? http_status : undefined
   const kind = typeof error_kind === 'string' ? error_kind
     : code === 'external_response_mapping' ? 'answer_mapping' : code === 'external_session_mapping' ? 'session_mapping' : undefined
   const failed = httpStatus !== undefined && httpStatus !== 200 ? 'HTTP 响应失败'
     : kind && Object.hasOwn(failedResponses, kind) ? failedResponses[kind] : undefined
   return {
-    label: failed || (status === 'receipt_timeout' ? '已模拟回执超时'
+    label: (kind && simulatedFaultLabels[kind]) || failed || (status === 'receipt_timeout' ? '平台模拟回执缺失'
       : kind === 'timeout' ? '等待响应超时' : kind === 'network' ? '外部服务通信中断' : undefined),
     tone: failed ? 'danger' : 'warning',
+    noRequest,
     reason: typeof reason === 'string' ? reason : undefined,
     httpStatus,
     contentType: typeof content_type === 'string' && mediaTypes.has(content_type) ? content_type : undefined,
@@ -71,24 +77,26 @@ const turns = computed(() => Object.entries(intents.value).flatMap(([id, value])
   const response = received ? record(intent.response) : {}
   const state = typeof response.state === 'string' ? response.state : undefined
   const late = received && intent.late === true
-  const label = received
+  const failure = failureFor(intent, id)
+  const label = failure?.noRequest ? '仅本地模拟' : received
     ? state === 'failed' ? '远端失败' : late ? '补录回执' : (state && remoteStates[state]) || '已收到回执'
     : terminal.value ? '回执待查明' : '等待回执'
   return [{ id, revision: input.expected_revision, input: input.text, received, late, state, label,
     answer: typeof response.assistant_text === 'string' ? response.assistant_text : null,
-    failure: failureFor(intent, id) }]
+    failure }]
 }).sort((a, b) => a.revision - b.revision))
 const reply = computed(() => {
   const answer = record(selected.value?.output).assistant_text
   if (typeof answer === 'string' && answer.trim()) return { label: '已保存的回答', text: answer }
   const last = turns.value.filter(turn => turn.received && turn.answer?.trim()).at(-1)
-  return last?.answer ? { label: last.late ? '最近一轮回答（补录）' : '最近一轮回答', text: last.answer } : null
+  return last?.answer ? { id: last.id, label: last.late ? '最近一轮回答（补录）' : '最近一轮回答', text: last.answer } : null
 })
 const executionStatus = computed(() => selected.value?.status ?? '')
 const terminalLookup = computed(() => ['error', 'cancelled', 'inconclusive'].includes(executionStatus.value) ||
   (mapped.value && executionStatus.value === 'failed'))
 const terminal = computed(() => terminalLookup.value || ['passed', 'failed', 'skipped'].includes(executionStatus.value))
-const pending = computed(() => Object.values(intents.value).some(value => record(value).state !== 'received'))
+const pending = computed(() => Object.entries(intents.value).some(([id, value]) =>
+  record(value).state !== 'received' && !failureFor(record(value), id)?.noRequest))
 const receipts = computed(() => {
   const total = turns.value.length
   const received = turns.value.filter(turn => turn.received).length
@@ -97,7 +105,9 @@ const receipts = computed(() => {
   const detail = [total ? '已收回执 / 已记录轮次' : '没有已记录的对话请求']
   if (late) detail.push(`${late} 轮为补录回执`)
   if (failed) detail.push(`${failed} 轮有明确异常`)
-  const waiting = turns.value.filter(turn => !turn.received && turn.failure?.tone !== 'danger').length
+  const simulated = turns.value.filter(turn => turn.failure?.noRequest).length
+  if (simulated) detail.push(`${simulated} 轮仅本地模拟`)
+  const waiting = turns.value.filter(turn => !turn.received && !turn.failure?.noRequest && turn.failure?.tone !== 'danger').length
   if (waiting) detail.push(`${waiting} 轮${terminal.value ? '待查明' : '等待回执'}`)
   return { label: '对话回执', value: total ? `${received} / ${total} 轮` : '尚无记录', detail: detail.join(' · ') }
 })
@@ -132,17 +142,41 @@ const requests = computed(() => {
   })
   return [...dialogue, ...cancellations].map(request => ({
     ...request,
-    tone: request.remoteFailed || request.failure?.tone === 'danger' ? 'danger'
+    tone: request.failure?.noRequest ? 'warning' : request.remoteFailed || request.failure?.tone === 'danger' ? 'danger'
       : request.received ? 'success' : terminal.value ? 'warning' : undefined,
-  }))
+  } as const))
 })
-const awaiting = computed(() => requests.value.filter(request => !request.received).length)
-watch([() => props.snapshot.run_id, () => selected.value?.execution_id, workspace.authorization], () => {
+const chosen = ref<string>()
+const steps = computed<(EvidenceStep & { request: typeof requests.value[number] })[]>(() => {
+  const execution = selected.value
+  if (!execution) return []
+  const byId = new Map(turns.value.map(t => [t.id, t]))
+  return requests.value.map(r => {
+    const turn = byId.get(r.id)
+    const label = r.failure?.noRequest ? '仅本地模拟' : r.late ? '补录回执' : r.received ? '已收回执'
+      : r.cancellation && terminal.value ? '取消回执未知' : terminal.value ? '回执待查明' : '等待回执'
+    return {
+      request: r, id: r.id, title: r.title, label, tone: r.tone, input: turn?.input, answer: turn?.answer,
+      answerLabel: reply.value?.id === r.id ? reply.value.label : undefined,
+      note: r.failure?.label ?? (r.remoteFailed ? '远端返回失败状态。' : undefined),
+      meta: [r.result, r.failure?.contentType].filter(Boolean).join(' · '),
+      eventId: receiptEvent(props.facts, execution.execution_id, execution.attempt, r.id),
+    }
+  })
+})
+const awaiting = computed(() => requests.value.filter(request => !request.received && !request.failure?.noRequest).length)
+const receivedCount = computed(() => requests.value.filter(request => request.received).length)
+const selectedAnswer = computed(() => {
+  const step = focusedStep(steps.value, chosen.value)
+  return reply.value?.id && reply.value.id !== step?.id ? undefined : step?.answer
+})
+watch([() => props.snapshot.run_id, () => selected.value?.execution_id, () => selected.value?.attempt, workspace.authorization], () => {
+  chosen.value = undefined
   lookupGeneration++
   busy.value = false; error.value = ''; lookupMessage.value = ''
   reconciled.value.clear()
 }, { flush: 'sync' })
-watch(() => terminal.value && turns.value.some(turn => !turn.received && turn.failure?.tone !== 'danger')
+watch(() => terminal.value && turns.value.some(turn => !turn.received && !turn.failure?.noRequest && turn.failure?.tone !== 'danger')
   ? selected.value?.execution_id : undefined, execution => emit('receiptPending', execution), { immediate: true })
 onBeforeUnmount(() => { lookupGeneration++; emit('receiptPending', undefined) })
 async function lookup() {
@@ -171,18 +205,21 @@ async function lookup() {
 </script>
 <template>
   <div class="agent-run-view external-overview">
-    <div v-if="selected" class="agent-run-toolbar ac-material-card">
-      <label>查看执行<select :value="selected.execution_id" aria-label="选择外部执行" @change="emit('execution', ($event.target as HTMLSelectElement).value)">
-        <option v-for="e in snapshot.executions" :key="e.execution_id" :value="e.execution_id">{{ e.case_key ?? e.execution_id.slice(0, 8) }}{{ e.repeat_no == null ? '' : ` · 重复 ${e.repeat_no}` }} · {{ statuses[e.status] ?? e.status }}</option>
-      </select></label>
+    <RunExecutionPicker v-if="selected" :rows="snapshot.executions" :current="selected" label="选择外部执行" @select="emit('execution', $event)">
       <RouterLink v-if="mapped && snapshot.status === 'completed' && !fault" class="ac-action" :to="{ path: '/workbench', query: { source: snapshot.run_id, action: 'copy', external_fault: 'response_timeout' } }">复制为回执超时组 →</RouterLink>
       <RouterLink v-if="mapped && snapshot.status === 'completed' && fault && source" class="ac-action" :to="{ path: '/reports', query: { tab: 'compare', mode: 'fault', run: source, peer: snapshot.run_id } }">与来源运行对照 →</RouterLink>
-    </div>
-    <AgentRunSummary v-if="selected && !diagnosis" :execution="selected" source="接入 Agent · 外部服务" :receipts="receipts" :reply="reply">
+    </RunExecutionPicker>
+    <AgentRunSummary v-if="selected && !diagnosis" :execution="selected" source="接入 Agent · 外部服务" :receipts="receipts" :reply="reply" :selected-answer="selectedAnswer">
       <template #actions>
+        <ElButton v-if="!pending || !terminalLookup" class="ac-action" @click="emit('diagnose', selected.execution_id)">查看请求链路</ElButton>
         <ElButton v-if="pending && terminalLookup" type="primary" @click="emit('diagnose', selected.execution_id)">前往链路诊断</ElButton>
         <ElButton :type="pending && terminalLookup ? 'default' : 'primary'" @click="emit('assertions')">{{ mapped ? '查看证据判定' : '查看文本判定' }}</ElButton>
         <ElButton v-if="showAnalysis" class="ac-action" title="按需使用测试助手额度" @click="emit('analysis', selected.execution_id)">解读这次执行</ElButton>
+        <RouterLink v-if="['completed','cancelled','failed'].includes(snapshot.status)" class="ac-action" :to="`/reports?run=${snapshot.run_id}`">打开运行报告</RouterLink>
+      </template>
+      <template #journey>
+        <RunJourney v-if="steps.length" :key="selected.execution_id + selected.attempt" :steps="steps" title="外部请求顺序" :initial="chosen"
+          @select="chosen = $event" @locate="emit('locate', $event)" />
       </template>
       <details v-if="turns.length" :key="selected.execution_id" class="agent-run-disclosure external-dialogue">
         <summary><span class="agent-run-disclosure-label">查看多轮对话 <small>{{ turns.length }} 轮</small><ChevronDown aria-hidden="true" /></span></summary>
@@ -246,7 +283,7 @@ async function lookup() {
           <span class="agent-run-heading-icon"><component :is="moduleIcons.diagnosis" aria-hidden="true" /></span>
           <div>
             <h2 id="external-requests-title">请求与回执</h2>
-            <p v-if="requests.length">{{ requests.length - awaiting }} 条已收回执<span v-if="awaiting"> · {{ awaiting }} 条尚无回执</span></p>
+            <p v-if="requests.length">{{ receivedCount }} 条已收回执<span v-if="awaiting"> · {{ awaiting }} 条尚无回执</span></p>
           </div>
         </div>
         <div class="agent-run-actions">
@@ -260,30 +297,28 @@ async function lookup() {
         <summary>补录的业务查证</summary>
         <pre>{{ JSON.stringify(Object.fromEntries(lateFacts), null, 2) }}</pre>
       </details>
-      <ol v-if="requests.length" :key="selected.execution_id" class="agent-run-timeline request-list" aria-label="外部请求阶段">
-        <li v-for="request in requests" :key="request.id" :data-tone="request.tone">
-          <details>
-            <summary>
-              <span class="agent-run-stage-title">{{ request.title }}</span>
-              <span class="agent-run-state" :data-tone="request.received ? 'success' : terminal ? 'warning' : undefined">
-                {{ request.late ? '补录回执' : request.received ? '已收回执' : request.cancellation && terminal ? '取消回执未知' : terminal ? '回执待查明' : '等待回执' }}
-              </span>
-              <span v-if="request.failure?.httpStatus !== undefined" class="agent-run-state" :data-tone="request.failure.tone">HTTP {{ request.failure.httpStatus }}</span>
-              <span v-if="request.failure?.label && request.failure.label !== 'HTTP 响应失败'" class="agent-run-state" :data-tone="request.failure.tone">{{ request.failure.label }}</span>
-              <span v-if="request.result" class="agent-run-state" :data-tone="request.remoteFailed ? 'danger' : undefined">{{ request.result }}</span>
-              <ChevronDown class="agent-run-stage-chevron" aria-hidden="true" />
-            </summary>
-            <div class="agent-run-stage-detail">
-              <dl>
-                <div><dt>{{ request.cancellation ? '取消请求 ID' : '请求 ID' }}</dt><dd><code>{{ request.id }}</code></dd></div>
-                <div v-if="request.failure?.contentType"><dt>响应类型</dt><dd><code>{{ request.failure.contentType }}</code></dd></div>
-              </dl>
-              <p v-if="request.failure?.reason" class="request-reason">{{ request.failure.reason }}</p>
-              <pre tabindex="0" aria-label="请求与回执原始记录">{{ JSON.stringify({ original: request.value, reconciliation: reconciled.get(request.id) }, null, 2) }}</pre>
-            </div>
-          </details>
-        </li>
-      </ol>
+      <dl v-if="requests.length" class="request-stats" aria-label="外部请求统计">
+        <div><dt>请求记录</dt><dd>{{ requests.length }}</dd></div>
+        <div><dt>收到回执</dt><dd>{{ receivedCount }}</dd></div>
+        <div><dt>未收回执</dt><dd>{{ awaiting }}</dd></div>
+        <div><dt>仅本地模拟</dt><dd>{{ requests.filter(r => r.failure?.noRequest).length }}</dd></div>
+      </dl>
+      <RunJourney v-if="steps.length" class="request-list" :key="selected.execution_id + selected.attempt" :steps="steps" title="外部请求阶段" diagnosis
+        :initial="chosen" @select="chosen = $event" @locate="emit('locate', $event)">
+        <template #badges="{ step: { request } }">
+          <span v-if="request.failure?.httpStatus !== undefined" class="agent-run-state" :data-tone="request.failure.tone">HTTP {{ request.failure.httpStatus }}</span>
+          <span v-if="request.failure?.label && request.failure.label !== 'HTTP 响应失败'" class="agent-run-state" :data-tone="request.failure.tone">{{ request.failure.label }}</span>
+          <span v-if="request.result" class="agent-run-state" :data-tone="request.remoteFailed ? 'danger' : undefined">{{ request.result }}</span>
+        </template>
+        <template #technical="{ step: { request } }">
+          <dl>
+            <div><dt>{{ request.cancellation ? '取消请求 ID' : '请求 ID' }}</dt><dd><code>{{ request.id }}</code></dd></div>
+            <div v-if="request.failure?.contentType"><dt>响应类型</dt><dd><code>{{ request.failure.contentType }}</code></dd></div>
+          </dl>
+          <p v-if="request.failure?.reason" class="request-reason">{{ request.failure.reason }}</p>
+          <pre tabindex="0" aria-label="请求与回执原始记录">{{ JSON.stringify({ original: request.value, reconciliation: reconciled.get(request.id) }, null, 2) }}</pre>
+        </template>
+      </RunJourney>
       <p v-else class="agent-run-muted">尚无已记录的外部请求。</p>
     </section>
     <p v-else class="agent-run-panel agent-run-muted">尚无可查看的执行。</p>

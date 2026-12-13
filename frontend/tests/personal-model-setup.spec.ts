@@ -50,7 +50,7 @@ async function fixture(page: Page) {
       return send(connection())
     }
     if (path === root + '/hosted-agents/quick-test') {
-      expect(request.postDataJSON()).toEqual({ model, expected_generation: 1 })
+      expect(request.postDataJSON()).toEqual({ model, expected_generation: 1, provider: 'anthropic' })
       prepared = true
       return send(version)
     }

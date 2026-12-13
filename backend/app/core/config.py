@@ -3,9 +3,11 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
+
+from app.core.model_routing import normalize_base_url
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -39,7 +41,9 @@ class Settings(BaseSettings):
     redis_password: SecretStr = SecretStr("")
     dependency_timeout_seconds: int = Field(default=2, ge=1, le=10)
     deepseek_api_key: SecretStr = SecretStr("")
-    deepseek_base_url: Literal["https://api.deepseek.com"] = "https://api.deepseek.com"
+    deepseek_base_url: str = "https://api.deepseek.com"
+    model_fast: str = ""
+    model_reasoning: str = ""
     agent_model: str = "deepseek-flash"
     casegen_model: str = "deepseek-flash"
     judge_model: str = "deepseek-flash"
@@ -48,13 +52,13 @@ class Settings(BaseSettings):
     casegen_thinking: Literal["enabled", "disabled"] = "disabled"
     judge_thinking: Literal["enabled", "disabled"] = "disabled"
     model_timeout_seconds: int = Field(default=30, ge=1, le=300)
-    model_max_retries: int = Field(default=0, ge=0, le=3)
+    model_max_retries: int = Field(default=1, ge=0, le=3)
     agent_max_output_tokens: int = Field(default=1024, ge=1)
     casegen_max_output_tokens: int = Field(default=2048, ge=1)
     judge_max_output_tokens: int = Field(default=1024, ge=1)
     copilot_model: str = "deepseek-flash"
-    copilot_thinking: Literal["disabled"] = "disabled"
-    copilot_max_output_tokens: int = Field(default=1536, ge=1, le=1536)
+    copilot_thinking: Literal["enabled", "disabled"] = "disabled"
+    copilot_max_output_tokens: int = Field(default=1536, ge=1, le=4096)
     copilot_allow_paid_model_calls: bool = False
     copilot_official_references_enabled: bool = False
     copilot_web_search_provider: Literal["auto", "bing_rss"] = "auto"
@@ -62,6 +66,9 @@ class Settings(BaseSettings):
     copilot_local_unlimited_calls: bool = False
     copilot_budget_authorization_id: str = ""
     copilot_budget_usd: float = Field(default=0, ge=0, le=1, allow_inf_nan=False)
+    # Unified local development opt-in with finite USD ledger cap; inert in production/cloud.
+    dev_open_model_access: bool = False
+    dev_budget_usd: float = Field(default=5.0, ge=0, le=100, allow_inf_nan=False)
     allow_paid_model_calls: bool = False
     interactive_local_unlimited: bool = False
     model_budget_authorization_id: str = ""
@@ -85,6 +92,11 @@ class Settings(BaseSettings):
     sse_max_seconds: int = Field(default=30, ge=5, le=60)
     sse_send_timeout_seconds: float = Field(default=5, ge=0.01, le=30)
     sse_max_backlog: int = Field(default=1000, ge=100, le=10000)
+
+    @model_validator(mode="after")
+    def _validate_model_endpoint(self) -> "Settings":
+        self.deepseek_base_url = normalize_base_url(self.deepseek_base_url, app_env=self.app_env)
+        return self
 
     @property
     def mysql_url(self) -> URL:

@@ -3,6 +3,7 @@
 from typing import Literal
 
 AccountRole = Literal["admin", "operator", "reviewer", "user"]
+ACCOUNT_USERNAME_PATTERN = r"^[a-z][a-z0-9_-]{2,31}$"
 
 
 def permits(role, required):
@@ -40,9 +41,17 @@ def basic_route(request):
         "/api/v1/executions/{execution_id}/events",
         "/api/v1/executions/{execution_id}/assertions",
         "/api/v1/reports/runs/{identifier}",
+        "/api/v1/reports/runs/{identifier}/trends",
         "/api/v1/reports/compare",
         "/api/v1/reports/fault-compare",
         "/api/v1/reports/exports/{artifact_id}/download",
+        "/api/v1/guidance/context",
+        "/api/v1/guidance/actions",
+        "/api/v1/copilot/access",
+        "/api/v1/copilot/alerts",
+        "/api/v1/copilot/sessions",
+        "/api/v1/copilot/sessions/{session_id}",
+        "/api/v1/copilot/sessions/{session_id}/messages/{request_id}",
     }:
         return True
     if method == "POST" and path in {
@@ -50,6 +59,9 @@ def basic_route(request):
         "/api/v1/workbench/run-plans/commit",
         "/api/v1/external-agents/self-service/challenge",
         "/api/v1/external-agents/self-service/connect",
+        "/api/v1/external-agents/self-service/dify-inputs",
+        "/api/v1/external-agents/self-service/test-turn",
+        "/api/v1/external-agents/sandbox/turn",
         "/api/v1/external-agents/register",
         "/api/v1/external-agents/cases",
         "/api/v1/hosted-agents/connection/revoke",
@@ -61,9 +73,19 @@ def basic_route(request):
         "/api/v1/runs/{run_id}/executions/{execution_id}/external-receipt",
         "/api/v1/runs/{run_id}/executions/{execution_id}/input",
         "/api/v1/reports/runs/{identifier}/exports",
+        "/api/v1/copilot/sessions",
+        "/api/v1/copilot/sessions/{session_id}/messages",
+        "/api/v1/copilot/sessions/{session_id}/messages/stream",
     }:
         return True
+    if (
+        method in {"PATCH", "DELETE"}
+        and path == "/api/v1/external-agents/self-service/{registered_id}"
+    ):
+        return True
     if method == "PUT" and path == "/api/v1/hosted-agents/connection":
+        return True
+    if method == "DELETE" and path == "/api/v1/hosted-agents/targets/{target_id}":
         return True
     if not path:
         return False

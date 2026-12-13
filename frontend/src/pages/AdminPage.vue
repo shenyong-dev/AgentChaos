@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { ElButton, ElDialog, ElInput, ElOption, ElSelect, ElSwitch, ElTabPane, ElTabs, ElTag } from 'element-plus'
-import 'element-plus/es/components/switch/style/css'
+import { ElButton, ElDialog, ElInput, ElOption, ElSelect, ElTabPane, ElTabs, ElTag } from 'element-plus'
 import 'element-plus/es/components/tabs/style/css'
 import 'element-plus/es/components/tag/style/css'
 import { Clock, Cpu, DataAnalysis, EditPen, Plus, Reading, Refresh, Search, Tickets, User } from '@element-plus/icons-vue'
 import { Activity, Badge, Boxes, Fingerprint, ListVideo, ScrollText, UsersRound } from '@lucide/vue'
+import { resumedView, useSectionView } from '../sectionMemory'
 import { moduleIcons } from '../icons'
 import { session, sessionFetch } from '../api/session'
 import LoginAuditPanel from '../components/LoginAuditPanel.vue'
 import { roleLabel } from '../roles'
 
-type Account = { id: number; username: string; role: string; enabled: boolean; model_calls_enabled: boolean }
+type Account = { id: number; username: string; role: string; enabled: boolean }
 type Login = { id: string; username: string; role: string; created_at: number | null; idle_expires_at: number; current: boolean }
 type Run = { run_id: string; owner: string; target: string; status: string; started_at: string | null; finished_at: string | null }
 type RunDetail = { status: string; executions: { execution_id: string; case_key: string | null; status: string; attempt: number }[] }
@@ -19,18 +19,19 @@ type Page<T> = { items: T[]; next_cursor: string | number | null }
 type Section = 'accounts' | 'login-events' | 'sessions' | 'runs'
 type Summary = {
   accounts: number; roles: Record<string, number>; targets: number; runs: number
-  model_calls_enabled: boolean; interactive_configured: boolean; batch_configured: boolean
+  interactive_configured: boolean; batch_configured: boolean
 }
 
 const roles = ['user', 'operator', 'reviewer', 'admin']
 const states: Record<string, string> = { queued: '排队中', running: '运行中', cancelling: '正在取消', completed: '已结束', failed: '运行失败', cancelled: '已取消' }
 const sections = {
-  accounts: { label: '用户管理', title: '账号列表', detail: '查看角色、账号状态与模型调用权限。', icon: UsersRound },
+  accounts: { label: '用户管理', title: '账号列表', detail: '管理账号角色和启用状态。', icon: UsersRound },
   'login-events': { label: '登录日志', title: '登录记录', detail: '按账号、结果与时间筛选，打开明细核对单次登录。', icon: ScrollText },
   sessions: { label: '登录会话', title: '在线会话', detail: '核对登录时间和空闲过期时间，可撤销其他会话。', icon: Fingerprint },
   runs: { label: '全站运行', title: '测试运行', detail: '从运行查看每条用例的执行状态和尝试次数。', icon: Activity },
 } satisfies Record<Section, { label: string; title: string; detail: string; icon: typeof UsersRound }>
-const section = ref<Section>('accounts'), summary = ref<Summary>()
+const section = ref<Section>(resumedView('/admin')?.adminTab ?? 'accounts'), summary = ref<Summary>()
+useSectionView(() => ({ adminTab: section.value }))
 const currentSection = computed(() => sections[section.value])
 const metrics = computed(() => summary.value ? [
   { label: '平台账号', value: summary.value.accounts, icon: Badge },
@@ -47,7 +48,6 @@ const confirmation = ref<{ account: Account } | { login: Login } | { run: Run }>
 const confirmOpen = ref(false)
 const detailOpen = ref(false), detailLoading = ref(false), detailError = ref('')
 const selectedRun = ref<Run>(), detail = ref<RunDetail>()
-const savingSwitch = ref<number | 'global'>()
 const auditPanel = ref<InstanceType<typeof LoginAuditPanel>>()
 const auditAccount = ref<Account>()
 let revision = 0
@@ -116,21 +116,6 @@ function search() { appliedQuery.value = query.value.trim(); void load() }
 function showLoginEvents(account: Account) {
   auditAccount.value = account
   section.value = 'login-events'
-}
-async function changeModelCalls(enabled: boolean, account?: Account) {
-  if (savingSwitch.value !== undefined) return
-  savingSwitch.value = account?.id ?? 'global'
-  error.value = ''; notice.value = ''
-  try {
-    const path = account ? `accounts/${account.id}/model-calls` : 'model-calls'
-    const result = await request<{ model_calls_enabled: boolean }>(path, 'PATCH', { enabled })
-    if (account) {
-      const row = accounts.value.find(item => item.id === account.id)
-      if (row) row.model_calls_enabled = result.model_calls_enabled
-    } else if (summary.value) summary.value.model_calls_enabled = result.model_calls_enabled
-    notice.value = `${account?.username ?? '平台'}的真实模型调用已${enabled ? '开启' : '关闭'}。`
-  } catch (cause) { error.value = (cause as Error).message }
-  finally { savingSwitch.value = undefined }
 }
 function edit(row?: Account) {
   editing.value = row; username.value = row?.username ?? ''; role.value = row?.role ?? 'user'
@@ -239,20 +224,19 @@ onMounted(() => void load())
             <LoginAuditPanel v-if="section === 'login-events'" ref="auditPanel" :account="auditAccount"
               @clear-account="auditAccount = undefined" />
             <template v-else>
-              <section v-if="section === 'accounts' && summary" class="model-call-policy" aria-label="模型调用权限">
+              <section v-if="section === 'accounts' && summary" class="platform-model-summary" aria-label="平台模型配置">
                 <span class="admin-policy-icon"><Cpu aria-hidden="true" /></span>
-                <div class="admin-policy-copy">
-                  <h3>平台模型调用</h3>
-                  <p>使用平台模型的测试须同时开启全局和账号授权。个人模型测试使用成员保存的厂商密钥。</p>
-                  <small v-if="!summary.interactive_configured || !summary.batch_configured">
-                    {{ !summary.interactive_configured && !summary.batch_configured ? '对话和批量测试的模型配置尚未就绪。' : !summary.interactive_configured ? '对话测试的模型配置尚未就绪。' : '批量测试的模型配置尚未就绪。' }}
-                  </small>
+                <div>
+                  <h3>平台模型</h3>
+                  <p>已启用的成员可按测试权限使用平台模型，费用由平台承担。</p>
                 </div>
-                <div class="model-global-switch">
-                  <span>{{ summary.model_calls_enabled ? '全局已开启' : '全局已关闭' }}</span>
-                  <ElSwitch :model-value="summary.model_calls_enabled" :loading="savingSwitch === 'global'"
-                    :disabled="loading || savingSwitch !== undefined" aria-label="全局真实模型调用"
-                    @update:model-value="value => changeModelCalls(value === true)" />
+                <div class="platform-model-status">
+                  <ElTag size="small" :type="summary.interactive_configured ? 'success' : 'warning'">
+                    {{ summary.interactive_configured ? 'Agent 对话已配置' : 'Agent 对话待配置' }}
+                  </ElTag>
+                  <ElTag size="small" :type="summary.batch_configured ? 'success' : 'warning'">
+                    {{ summary.batch_configured ? '批量测试已配置' : '批量测试待配置' }}
+                  </ElTag>
                 </div>
               </section>
               <form v-if="section === 'accounts'" class="admin-search" @submit.prevent="search">
@@ -264,14 +248,11 @@ onMounted(() => void load())
 
               <div class="admin-table" :aria-busy="loading">
                 <table v-if="section === 'accounts' && accounts.length" role="table" aria-label="账号列表">
-                  <thead role="rowgroup"><tr role="row"><th scope="col">账号</th><th scope="col">角色</th><th scope="col">状态</th><th scope="col">模型调用</th><th scope="col">操作</th></tr></thead>
+                  <thead role="rowgroup"><tr role="row"><th scope="col">账号</th><th scope="col">角色</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
                   <tbody role="rowgroup"><tr v-for="row in accounts" :key="row.id" role="row">
                     <td class="admin-row-primary" role="cell"><span class="admin-row-icon"><User aria-hidden="true" /></span><div><strong>{{ row.username }}</strong><small v-if="row.id === session.identity.value?.user_id">当前账号</small></div></td>
                     <td role="cell"><span class="admin-mobile-label">角色</span>{{ roleLabel(row.role) }}</td>
                     <td role="cell"><span class="admin-mobile-label">账号状态</span><ElTag round :type="row.enabled ? 'success' : 'info'">{{ row.enabled ? '已启用' : '已停用' }}</ElTag></td>
-                    <td role="cell"><span class="admin-mobile-label">模型调用</span><ElSwitch :model-value="row.model_calls_enabled" :loading="savingSwitch === row.id"
-                      :disabled="loading || savingSwitch !== undefined" :aria-label="`${row.username} 真实模型调用`"
-                      @update:model-value="value => changeModelCalls(value === true, row)" /></td>
                     <td class="admin-row-footer" role="cell">
                       <div class="admin-account-actions">
                         <ElButton :icon="Tickets" :aria-label="`登录日志 · ${row.username}`" @click="showLoginEvents(row)">登录日志</ElButton>
@@ -388,17 +369,16 @@ onMounted(() => void load())
 .admin-section-heading h2 { margin: 0; color: var(--ac-ink); font-size: 20px; font-weight: 670; }
 .admin-section-heading .el-button { flex: none; }
 
-.model-call-policy {
+.platform-model-summary {
   display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 11px; padding: 12px;
   border: 1px solid var(--ac-glass-line); border-radius: 11px;
   background: linear-gradient(110deg, var(--ac-glass-face), var(--ac-surface-soft));
 }
 .admin-policy-icon { width: 33px; height: 33px; }
 .admin-policy-icon svg { width: 17px; height: 17px; }
-.model-call-policy h3 { margin: 0 0 3px; color: var(--ac-ink); font-size: 14px; }
-.model-call-policy p, .model-call-policy small { margin: 0; font-size: 12px; line-height: 1.55; color: var(--ac-muted); }
-.model-call-policy small { display: block; margin-top: 4px; color: var(--el-color-warning); }
-.model-global-switch { display: flex; justify-content: flex-end; align-items: center; gap: 8px; font-size: 12px; color: var(--ac-ink); }
+.platform-model-summary h3 { margin: 0 0 3px; color: var(--ac-ink); font-size: 14px; }
+.platform-model-summary p { margin: 0; font-size: 12px; line-height: 1.55; color: var(--ac-muted); }
+.platform-model-status { display: flex; flex-wrap: wrap; gap: 6px; }
 .admin-search { display: flex; gap: 7px; width: min(100%, 392px); }
 .admin-search > :first-child { min-width: 0; }
 .admin-success, .admin-panel-body > .evidence-error { margin: 0; }
@@ -448,12 +428,12 @@ onMounted(() => void load())
   .admin-tabs :deep(.el-tabs__item) { padding-inline: 6px; }
   .admin-tabs :deep(.el-tabs__nav-next), .admin-tabs :deep(.el-tabs__nav-prev) { display: none; }
   .admin-tabs :deep(.el-tabs__nav-wrap.is-scrollable) { padding: 0; }
-  .model-call-policy { grid-template-columns: auto minmax(0,1fr); gap: 6px 9px; }
-  .model-global-switch { grid-column: 1 / -1; padding-top: 4px; border-top: 1px solid var(--ac-border); }
+  .platform-model-summary { grid-template-columns: auto minmax(0,1fr); gap: 6px 9px; }
+  .platform-model-status { grid-column: 2; }
 }
 @media (max-width: 760px) {
   .admin-page { padding-bottom: 53px; }
-  .admin-tabs :deep(.el-tabs__item), .admin-page .el-button, .admin-page :deep(.el-switch) { min-height: 44px; }
+  .admin-tabs :deep(.el-tabs__item), .admin-page .el-button { min-height: 44px; }
   .admin-search :deep(input), .admin-form :deep(input), .admin-form :deep(.el-select__wrapper) { font-size: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {

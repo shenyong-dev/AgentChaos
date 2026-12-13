@@ -14,11 +14,23 @@ class RunPlan(BaseModel):
     action: Literal["new", "rerun", "copy"] = "new"
     source_run_id: UUID | None = None
     dispatch: Literal["ready", "queue_only"] = "ready"
+    normal_request_id: UUID | None = None
 
     @model_validator(mode="after")
     def source_required(self):
         if (self.action == "new") != (self.source_run_id is None):
             raise ValueError("Only rerun/copy require an owned source run")
+        if self.normal_request_id is not None:
+            config = self.configuration
+            if (
+                self.action == "rerun" or self.normal_request_id == config.request_id
+                or bool(config.fault_profile_id) == bool(config.external_fault)
+                or len(config.case_revision_ids) * config.repetitions > 120
+            ):
+                raise ValueError(
+                    "Fault pairs require distinct IDs and one fault. "
+                    "Use at most 120 executions per side."
+                )
         return self
 
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -106,8 +107,8 @@ def test_valid_json_can_have_wrong_expected_and_is_not_semantically_approved():
     )
 
 
-@pytest.fixture(scope="module")
-def lab():
+@contextmanager
+def generation_lab():
     if os.getenv("AC_INTEGRATION") != "1":
         pytest.skip("Real MySQL/Redis; no provider calls")
     s = Settings().model_copy(update={"casegen_allow_paid_model_calls": False})
@@ -127,6 +128,18 @@ def lab():
             other = user.id
         yield engine, redis, s, other
     redis.close()
+
+
+@pytest.fixture(scope="module")
+def lab():
+    with generation_lab() as env:
+        yield env
+
+
+@pytest.fixture
+def downgrade_lab():
+    with generation_lab() as env:
+        yield env
 
 
 def service(lab, queue, *, clock=REFERENCE):
@@ -220,10 +233,10 @@ def test_generation_drafts_idempotency_duplicate_order_and_role_bound_review(lab
         )
 
 
-def test_wrong_expected_requires_explicit_edit_new_revision_and_preserves_raw(lab):
+def test_wrong_expected_requires_explicit_edit_new_revision_and_preserves_raw(downgrade_lab):
     clock = REFERENCE.replace(day=29)
     bad = proposal("capacity", day="2026-10-30", wrong_count=True)
-    svc, _ = service(lab, [{"candidates": [bad]}], clock=clock)
+    svc, _ = service(downgrade_lab, [{"candidates": [bad]}], clock=clock)
     batch = svc.generate(1, GenerateCandidates(request_id=uuid4(), profiles=["capacity"]))
     item = batch["candidates"][0]
     assert item["status"] == "semantic_error"
@@ -240,7 +253,7 @@ def test_wrong_expected_requires_explicit_edit_new_revision_and_preserves_raw(la
         reread["candidates"][0]["case_revisions"][-1]["candidate"]["assertions"][0]["equals"] == 0
     )
     with pytest.raises(RuntimeError):
-        migrate(lab[0], "downgrade", "20261026_0003")
+        migrate(downgrade_lab[0], "downgrade", "20261026_0003")
 
 
 def test_current_dedup_recheck_preserves_initial_metrics_after_rejection(lab):

@@ -85,7 +85,11 @@ test('real overview and library preserve counts search option values and read-on
   await expect(page.getByRole('dialog',{name:'已审核用例与独立预期',exact:true})).toContainText('schema_version')
   await page.keyboard.press('Escape')
   await shot(page,'library-desktop')
-  await page.getByRole('link',{name:'对象与版本',exact:true}).click()
+  // U05: 对象与版本已并入侧栏「Agent 管理」，从用例库经快速跳转进入同一页面。
+  await page.keyboard.press('Control+k')
+  await page.getByRole('dialog',{name:'快速跳转',exact:true}).getByRole('textbox',{name:'搜索页面'}).fill('对象与版本')
+  await page.getByRole('dialog',{name:'快速跳转',exact:true}).getByRole('textbox',{name:'搜索页面'}).press('Enter')
+  await expect(page).toHaveURL(/\/targets$/)
   await expect(page.locator('.version-row').first()).toBeVisible(); await shot(page,'targets-desktop')
   await page.setViewportSize({width:390,height:844}); await fits(page); await shot(page,'targets-mobile')
 })

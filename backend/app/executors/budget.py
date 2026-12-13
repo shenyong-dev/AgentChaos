@@ -14,6 +14,15 @@ from app.agents.budget import peak_estimate_microusd
 from app.agents.errors import AgentError
 from app.core.cloud import executor_authorized as cloud_executor_authorized
 from app.core.cloud import root_key
+from app.core.model_routing import (
+    DEV_OPEN_AUTHORIZATION,
+    dev_budget_microusd,
+    dev_ledger_key,
+    dev_open_access,
+    ensure_dev_ledger,
+    resolve_role_model,
+    valid_model_name,
+)
 from app.executors.control import locked_pair
 
 AUTHORIZATION = "T05-20261026-agent-1"
@@ -25,7 +34,7 @@ PLATFORM_AUTHORIZATION = "T17-20261030-agent-1"
 FIELD_SOURCE_AUTHORIZATION = "T17A-20261030-agent-1"
 
 
-def authorization_limit(settings):
+def _explicit_authorization_limit(settings):
     """-1 explicitly means the user's open T06 approval; zero never means unlimited."""
     if cloud_executor_authorized(settings) and settings.executor_agent_budget_unlimited:
         return -1
@@ -46,11 +55,70 @@ def authorization_limit(settings):
     return 0
 
 
+def executor_policy(settings, *, prefix="ac:t05:budget"):
+    """Single source of truth for ExecutorBudget, readiness, AdminService and RunService."""
+    explicit_limit = _explicit_authorization_limit(settings)
+    if settings.executor_allow_paid_model_calls and explicit_limit != 0:
+        return {
+            "enabled": True,
+            "authorization_id": settings.executor_budget_authorization_id,
+            "unlimited": explicit_limit < 0,
+            "limit_microusd": explicit_limit,
+            "redis_key": root_key(settings, "agent")
+            or f"{prefix}:{settings.executor_budget_authorization_id}:agent",
+            "dev_open": False,
+        }
+    if dev_open_access(settings):
+        return {
+            "enabled": True,
+            "authorization_id": DEV_OPEN_AUTHORIZATION,
+            "unlimited": False,
+            "limit_microusd": dev_budget_microusd(settings),
+            "redis_key": dev_ledger_key("agent"),
+            "dev_open": True,
+        }
+    return {
+        "enabled": bool(settings.executor_allow_paid_model_calls),
+        "authorization_id": settings.executor_budget_authorization_id,
+        "unlimited": bool(settings.executor_agent_budget_unlimited),
+        "limit_microusd": explicit_limit,
+        "redis_key": root_key(settings, "agent")
+        or f"{prefix}:{settings.executor_budget_authorization_id}:agent",
+        "dev_open": False,
+    }
+
+
+def authorization_limit(settings):
+    """-1 explicitly means open approval; positive is microUSD cap; zero never means unlimited."""
+    explicit = _explicit_authorization_limit(settings)
+    if explicit != 0:
+        return explicit
+    if dev_open_access(settings):
+        return dev_budget_microusd(settings)
+    return 0
+
+
+def executor_configured(settings) -> bool:
+    policy = executor_policy(settings)
+    return bool(
+        policy["enabled"]
+        and policy["limit_microusd"] != 0
+        and valid_model_name(resolve_role_model(settings, "agent"))
+        and 1 <= settings.agent_max_output_tokens <= 4096
+    )
+
+
 RESERVE = """
 local cap=tonumber(redis.call('HGET',KEYS[1],'limit') or '0')
-if cap==0 or redis.call('HGET',KEYS[1],'protocol_overrun') then return -1 end
+if not cap or cap==0 or redis.call('HGET',KEYS[1],'protocol_overrun') then return -1 end
 local requested=tonumber(ARGV[3])
-if (cap<0)~=(requested<0) then return -1 end
+if not requested or requested==0 or (cap<0)~=(requested<0) then return -1 end
+for i=1,3 do
+ for _,field in ipairs({'charged_estimate','held_upper','calls_started','token_upper'}) do
+  local value=redis.call('HGET',KEYS[i],field) or '0'
+  if not string.match(value,'^%d+$') then return -1 end
+ end
+end
 local upper=tonumber(ARGV[1]); local tokens=tonumber(ARGV[2])
 local function used(key)
  return tonumber(redis.call('HGET',key,'charged_estimate') or '0')+
@@ -100,10 +168,8 @@ class ExecutorBudget:
         self, redis, settings, control, run_uuid, execution_uuid, *, prefix="ac:t05:budget"
     ):
         self.redis, self.settings, self.control = redis, settings, control
-        self.key = (
-            root_key(settings, "agent")
-            or f"{prefix}:{settings.executor_budget_authorization_id}:agent"
-        )
+        self.policy = executor_policy(settings, prefix=prefix)
+        self.key = self.policy["redis_key"]
         self.run_key = f"{self.key}:run:{run_uuid}"
         self.execution_key = f"{self.run_key}:execution:{execution_uuid}"
 
@@ -112,18 +178,21 @@ class ExecutorBudget:
 
     def reserve(self, prompt_bytes, max_output):
         s = self.settings
-        platform = s.executor_budget_authorization_id in (
+        policy = executor_policy(s)
+        platform = policy["authorization_id"] in (
             PLATFORM_AUTHORIZATION,
             FIELD_SOURCE_AUTHORIZATION,
         )
         if (
-            not s.executor_allow_paid_model_calls
-            or authorization_limit(s) == 0
-            or s.agent_model != "deepseek-flash"
+            not policy["enabled"]
+            or policy["limit_microusd"] == 0
+            or not valid_model_name(resolve_role_model(s, "agent"))
         ):
             raise AgentError("model_not_authorized", "当前任务的模型调用未获准。", 403)
         if prompt_bytes > 65_536 or not 1 <= max_output <= 4096:
             raise AgentError("model_input_limit", "请求超过模型输入或输出限制。", 400)
+        if policy["dev_open"] and not ensure_dev_ledger(self.redis, s, "agent"):
+            raise AgentError("budget_ledger_unavailable", "开发账本缺少有效上限。", 503)
         input_upper = prompt_bytes * 2 + 8192
         ticket = {
             "call_id": str(uuid4()),
@@ -134,7 +203,7 @@ class ExecutorBudget:
         ticket["key"] = f"{self.execution_key}:call:{ticket['call_id']}"
         with self.control.transaction() as (_, run, e):
             limits = run.manifest_json["limits"]
-            if run.budget_json["authorization_id"] != s.executor_budget_authorization_id:
+            if run.budget_json["authorization_id"] != policy["authorization_id"]:
                 raise AgentError(
                     "budget_authorization_changed", "运行预算授权与当前配置不一致。", 403
                 )
@@ -144,14 +213,14 @@ class ExecutorBudget:
                 *self.keys(ticket),
                 ticket["upper_microusd"],
                 input_upper + max_output,
-                authorization_limit(s),
+                policy["limit_microusd"],
                 min(run.budget_json["agent_microusd"], 100_000)
                 if platform
                 else run.budget_json["agent_microusd"],
                 limits["max_model_calls"],
                 limits["max_tokens"],
                 80
-                if s.executor_budget_authorization_id == FIELD_SOURCE_AUTHORIZATION
+                if policy["authorization_id"] == FIELD_SOURCE_AUTHORIZATION
                 else (60 if platform else 400),
             )
             if result != 1:

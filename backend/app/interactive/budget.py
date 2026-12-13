@@ -9,6 +9,14 @@ from app.agents.errors import AgentError
 from app.core.cloud import authorized as cloud_authorized
 from app.core.cloud import root_key
 from app.core.config import PROJECT_ROOT
+from app.core.model_routing import (
+    dev_budget_microusd,
+    dev_ledger_key,
+    dev_open_access,
+    ensure_dev_ledger,
+    resolve_role_model,
+    valid_model_name,
+)
 from app.executors.budget import RESERVE, SETTLE, UNKNOWN
 
 AUTHORIZATION = "T17D-20261102-agent-1"
@@ -48,9 +56,12 @@ def local_unlimited(settings):
 
 
 def limits(settings):
-    unlimited = local_unlimited(settings)
+    dev_open = dev_open_interactive(settings)
+    unlimited = not dev_open and local_unlimited(settings)
     return {
-        "session_microusd": None if unlimited else SESSION_LIMIT,
+        "session_microusd": (
+            dev_budget_microusd(settings) if dev_open else None if unlimited else SESSION_LIMIT
+        ),
         "session_calls": None if unlimited else SESSION_CALL_LIMIT,
         "total_calls": None if unlimited else CALL_LIMIT,
         "round_seconds": 120,
@@ -58,29 +69,56 @@ def limits(settings):
     }
 
 
+def _explicit_paid_authorized(settings):
+    return settings.allow_paid_model_calls and (
+        local_unlimited(settings)
+        or (
+            not settings.interactive_local_unlimited
+            and settings.model_budget_authorization_id == AUTHORIZATION
+            and 0 < settings.agent_budget_usd <= 1
+        )
+    )
+
+
+def dev_open_interactive(settings):
+    return dev_open_access(settings) and not _explicit_paid_authorized(settings)
+
+
 def authorized(settings):
     return (
-        settings.allow_paid_model_calls
-        and (
-            local_unlimited(settings)
-            or (
-                not settings.interactive_local_unlimited
-                and settings.model_budget_authorization_id == AUTHORIZATION
-                and 0 < settings.agent_budget_usd <= 1
-            )
-        )
-        and settings.agent_model == "deepseek-flash"
-        and settings.agent_thinking == "disabled"
-        and 1 <= settings.agent_max_output_tokens <= 1024
+        (_explicit_paid_authorized(settings) or dev_open_access(settings))
+        and valid_model_name(resolve_role_model(settings, "agent"))
+        and 1 <= settings.agent_max_output_tokens <= 4096
+    )
+
+
+def account_has_room(account, requested, call_limit, *, dev_open=False):
+    if not account:
+        return dev_open and requested > 0
+    if "protocol_overrun" in account or any(
+        account.get(field, 0) < 0
+        for field in ("charged_estimate", "held_upper", "calls_started", "token_upper")
+    ):
+        return False
+    limit = account.get("limit", 0)
+    if requested < 0:
+        return limit == -1
+    used = account.get("charged_estimate", 0) + account.get("held_upper", 0)
+    return (
+        min(requested, limit) > used
+        and (call_limit is None or account.get("calls_started", 0) < call_limit)
     )
 
 
 class InteractionBudget:
     def __init__(self, redis, settings, session_id, *, directory: Path | None = None):
         self.redis, self.settings = redis, settings
+        self.dev_open = dev_open_interactive(settings)
         namespace = "ac:local:interactive" if local_unlimited(settings) else "ac:t17d"
         self.key = (
-            root_key(settings, "agent")
+            dev_ledger_key("agent")
+            if self.dev_open
+            else root_key(settings, "agent")
             or f"{namespace}:budget:{settings.model_budget_authorization_id}:agent"
         )
         self.session_key = self.key + ":session:" + str(session_id)
@@ -99,11 +137,31 @@ class InteractionBudget:
             encoding="utf-8",
         )
 
+    def available(self):
+        if not authorized(self.settings) or not self.settings.deepseek_api_key.get_secret_value():
+            return False
+        account = {
+            (k.decode() if isinstance(k, bytes) else k): int(v)
+            for k, v in self.redis.hgetall(self.key).items()
+        }
+        requested = (
+            dev_budget_microusd(self.settings)
+            if self.dev_open
+            else -1 if local_unlimited(self.settings)
+            else int(self.settings.agent_budget_usd * 1_000_000)
+        )
+        return account_has_room(account, requested, CALL_LIMIT, dev_open=self.dev_open)
+
     def reserve(self, prompt_bytes, max_output):
         if not authorized(self.settings):
             raise AgentError("interactive_not_authorized", "交互调用授权或模型配置未匹配。", 403)
-        if not 0 <= prompt_bytes <= 65_536 or not 1 <= max_output <= 1024:
+        if not (
+            0 <= prompt_bytes <= 65_536
+            and 1 <= max_output <= self.settings.agent_max_output_tokens
+        ):
             raise AgentError("interactive_input_limit", "交互请求超过输入或输出上限。", 400)
+        if self.dev_open and not ensure_dev_ledger(self.redis, self.settings, "agent"):
+            raise AgentError("interactive_budget_unavailable", "开发账本缺少有效上限。", 503)
         tokens = prompt_bytes * 2 + 8192
         ticket = {
             "call_id": str(uuid4()),
@@ -112,14 +170,19 @@ class InteractionBudget:
             "upper_microusd": peak_estimate_microusd(tokens, max_output),
         }
         ticket["key"] = self.calls_key + ":" + ticket["call_id"]
+        requested_cap = (
+            dev_budget_microusd(self.settings)
+            if self.dev_open
+            else int(self.settings.agent_budget_usd * 1_000_000)
+        )
         result = self.redis.eval(
-            LOCAL_RESERVE if local_unlimited(self.settings) else RESERVE,
+            LOCAL_RESERVE if (not self.dev_open and local_unlimited(self.settings)) else RESERVE,
             4,
             *self.keys(ticket),
             ticket["upper_microusd"],
             tokens + max_output,
-            int(self.settings.agent_budget_usd * 1_000_000),
-            SESSION_LIMIT,
+            requested_cap,
+            requested_cap if self.dev_open else SESSION_LIMIT,
             SESSION_CALL_LIMIT,
             1_000_000,
             CALL_LIMIT,

@@ -12,11 +12,13 @@ export const agentPages = {
   external: { path: '/external-agents', label: '外部接入', hint: '接入外部 Agent、Dify、通用 HTTP 和共享服务', icon: moduleIcons.external },
   hosted: { path: '/hosted-agents', label: '自建 Agent', hint: '连接个人模型并创建 Agent', icon: moduleIcons.hosted },
 } as const
+export const agentVersions = { path: '/targets', label: '对象与版本', hint: '核对内置、外部与自建 Agent 的冻结版本与配置', icon: moduleIcons.targets }
+export const agentSections = [agentPages.external, agentPages.hosted] as const
 
 export const navigationGroups = [
   { label: '工作区', items: [
     { path: '/workspace', label: '项目概览', hint: '查看运行概况与实验起点', icon: moduleIcons.workspace },
-    { path: '/targets', label: '对象与版本', hint: '核对冻结版本与配置', icon: moduleIcons.targets },
+    agentVersions,
     agentManagement,
     { path: '/library', label: '开发用例库', hint: '查找已审核的用例和预期', icon: moduleIcons.library },
     { path: '/workbench', label: '测试工作台', hint: '配置实验并跟进执行', icon: moduleIcons.workbench },
@@ -34,7 +36,7 @@ export function accessible(path: string, role?: string) {
   const group = navigationPath(path)
   if (group === '/admin') return role === 'admin'
   if (path.toLowerCase().replace(/\/$/, '') === agentPages.hosted.path) return ['admin', 'operator', 'user'].includes(role ?? '')
-  if (role === 'user') return ['/reports', '/targets'].includes(path) || ['/workspace', '/library', '/interactive', '/workbench', agentManagement.path].includes(group)
+  if (role === 'user') return path === '/reports' || ['/workspace', '/library', '/interactive', '/workbench', agentManagement.path, agentVersions.path].includes(group)
   return true
 }
 export function groupsFor(role?: string) {
@@ -49,7 +51,8 @@ export function groupsFor(role?: string) {
 
 export function navigationPath(path: string) {
   const normalized = path.toLowerCase().replace(/\/$/, '')
-  if ([agentManagement.path, ...Object.values(agentPages).map(page => page.path)].includes(normalized)) return agentManagement.path
+  if ([agentManagement.path, ...agentSections.map(page => page.path)].includes(normalized)) return agentManagement.path
+  if (normalized === agentVersions.path) return agentVersions.path
   if (path.startsWith('/reports/')) return '/reports'
   if (path.startsWith('/runs')) return '/workbench'
   if (path.startsWith('/semantic') || path.startsWith('/judging')) return '/judging'
@@ -61,11 +64,12 @@ export function navigationPath(path: string) {
 export function pageTitle(path: string, role?: string) {
   if (path === '/reports' && role === 'user') return '运行报告'
   if (path === '/admin') return '平台管理'
+  if (path.toLowerCase().replace(/\/$/, '') === agentVersions.path) return agentVersions.label
   if (navigationPath(path) === agentManagement.path) return agentManagement.label
   if (path.startsWith('/reports/')) return '缺陷与报告'
   if (path.startsWith('/runs') || path === '/workbench') return '测试工作台'
   if (path.startsWith('/judging') || path.startsWith('/semantic')) return '辅助评价与校准'
   if (path.startsWith('/cases')) return 'AI生成与审核'
   if (path.startsWith('/interactive')) return 'Agent 测试'
-  return ({ '/targets': '对象与版本', '/library': '开发用例库', '/environment': '工程环境', '/reports': '缺陷与报告' } as Record<string,string>)[path] ?? '项目概览'
+  return ({ '/library': '开发用例库', '/environment': '工程环境', '/reports': '缺陷与报告' } as Record<string,string>)[path] ?? '项目概览'
 }

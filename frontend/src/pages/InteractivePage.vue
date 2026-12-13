@@ -4,6 +4,12 @@ import InteractionRecords from '../components/InteractionRecords.vue'
 import ConversationStart from '../components/ConversationStart.vue'
 import AgentMessage from '../components/AgentMessage.vue'
 import AgentReplyPending from '../components/AgentReplyPending.vue'
+import ReplayScriptBar from '../components/ReplayScriptBar.vue'
+import InteractiveCaseDraftDialog, { type InteractiveSavedCase } from '../components/InteractiveCaseDraftDialog.vue'
+import ModelSourceBar from '../components/ModelSourceBar.vue'
+import { formatRouteBadge, modelSourceVersion, requestPersonalModelSetup, useModelSourceSelection, type ModelRouteRequest } from '../modelSource'
+import { clearReplayDraft, loadReplayDraft, type ReplayDraft } from '../replayDraft'
+import { BookmarkPlus } from '@lucide/vue'
 import { session } from '../api/session'
 import { moduleIcons } from '../icons'
 import { sendOnCommandEnter } from '../chatInput'
@@ -21,8 +27,23 @@ const props = defineProps<{ embedded?: boolean }>()
 const emit = defineEmits<{ 'navigation-state': [value: { busy: boolean; dirty: boolean }] }>()
 
 const route = useRoute(), router = useRouter()
+const sessionId = computed(() => String(route.params.sessionId ?? ''))
 type TextMessage = InteractionMessage & { content: string }
 const access = ref<InteractionAccess>(), view = ref<InteractionView>(), messages = ref<TextMessage[]>([])
+const lockedRoute = computed(() => view.value?.tool_chain_route ?? null)
+const modelPicker = ref<InstanceType<typeof ModelSourceBar>>()
+const modelSource = useModelSourceSelection(
+  'booking',
+  computed(() => access.value?.model_options),
+  computed(() => view.value?.tool_chain_route ?? (sessionId.value ? view.value?.model_route : undefined)),
+)
+function outgoingRoute(): { model_route?: ModelRouteRequest } {
+  const req = modelSource.routeRequest.value
+  if (req.source === 'personal' || view.value?.model_route?.source === 'personal') {
+    return { model_route: req }
+  }
+  return {}
+}
 const busy = ref(false), loading = ref(false), text = ref(''), error = ref(''), notice = ref(''), uncertain = ref(false)
 const sendingPrompt = ref<symbol>()
 const bookingExamples = [
@@ -52,6 +73,14 @@ watch(waitingLabel, async label => {
 const evidenceToggle = ref<InstanceType<typeof ElButton>>()
 const evidenceOpen = ref(true), recordsOpen = ref(false), newChatOpen = ref(false)
 const upgradeOpen = ref(false)
+const saveCaseOpen = ref(false), savedCase = ref<InteractiveSavedCase | null>(null)
+const replay = ref<ReplayDraft | null>(null)
+const userTurnTexts = computed(() => conversation.value.filter(m => m.role === 'human').map(m => m.content))
+const lastAgentReply = computed(() => [...conversation.value].reverse().find(m => m.role !== 'human')?.content ?? '')
+watch([() => route.query.replay, () => session.identity.value?.user_id], () => {
+  replay.value = loadReplayDraft(route.query.replay)
+}, { immediate: true })
+function dismissReplay() { clearReplayDraft(route.query.replay); replay.value = null; void router.replace({ query: { ...route.query, replay: undefined } }) }
 const basic = computed(() => session.identity.value?.role === 'user')
 const tabs = computed(() => basic.value ? [['fields','当前字段'],['sql','业务查证']] : [['fields','当前字段'],['tools','工具与规则'],['sql','业务查证']])
 let upgradeBinding: { id: string; identity: number; revision: number } | undefined
@@ -97,7 +126,7 @@ async function setEvidence(open: boolean) {
   if (restore) { await nextTick(); evidenceToggle.value?.$el.focus() }
 }
 function compactEvidence(event: MediaQueryListEvent) { if (event.matches) void setEvidence(false) }
-let epoch = 0, createRequest: { request_id: string; version_id: number } | undefined
+let epoch = 0, createRequest: { request_id: string; version_id: number; model_route?: ModelRouteRequest } | undefined
 const now = ref(Date.now())
 let timer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
@@ -106,13 +135,18 @@ onMounted(() => {
   evidenceOpen.value = !compactQuery.matches && (!props.embedded || Boolean(sessionId.value))
   compactQuery.addEventListener('change', compactEvidence)
 })
-const sessionId = computed(() => String(route.params.sessionId ?? ''))
 useGuideSelection(() => sessionId.value && view.value?.session_id === sessionId.value ? { kind: 'interaction', id: view.value.session_id } : undefined)
 const draftExpired = computed(() => !view.value?.pending_draft || Date.parse(view.value.pending_draft.expires_at) <= now.value)
-const mayAct = computed(() => Boolean(access.value?.model_actions_available && access.value.version_id && view.value && !view.value.read_only && !view.value.processing && !busy.value && !loading.value && !uncertain.value
-  && access.value?.limits
-  && (access.value.limits.session_calls === null || (view.value.usage.calls_started ?? 0) < access.value.limits.session_calls)
-  && (access.value.limits.session_microusd === null || (view.value.usage.charged_estimate ?? 0) + (view.value.usage.held_upper ?? 0) < access.value.limits.session_microusd)))
+const mayAct = computed(() => {
+  if (!access.value?.version_id || !view.value || view.value.read_only || view.value.processing || busy.value || loading.value || uncertain.value) return false
+  if (modelSource.source.value === 'personal') {
+    return modelSource.personalReady.value
+  }
+  return Boolean(access.value.model_actions_available
+    && access.value.limits
+    && (access.value.limits.session_calls === null || (view.value.usage.calls_started ?? 0) < access.value.limits.session_calls)
+    && (access.value.limits.session_microusd === null || (view.value.usage.charged_estimate ?? 0) + (view.value.usage.held_upper ?? 0) < access.value.limits.session_microusd))
+})
 const fields = computed(() => ['date','start_time','end_time','duration_minutes','attendees','room_code'].map(key => ({ key, ...view.value?.fields[key] })))
 const fieldNames: Record<string,string> = { date: '日期', start_time: '开始时间', end_time: '结束时间', duration_minutes: '时长（分钟）', attendees: '人数', room_code: '场地' }
 const statusNames: Record<string,string> = { ready: '可继续输入', waiting_confirmation: '等待确认', error: '本轮未完成', pending: '待确认', confirmed: '已提交', rejected: '已拒绝', superseded: '已被新草稿替代', expired: '已过期', idle: '未确认', confirm: '已确认', completed: '已完成', failed: '未完成', processing: '处理中', not_registered: '未登记' }
@@ -189,7 +223,7 @@ async function load() {
 async function create(firstText: string) {
   if (busy.value || !access.value?.version_id) return
   const ticket = epoch, identity = session.epoch.value; busy.value = true; error.value = ''
-  createRequest ??= { request_id: crypto.randomUUID(), version_id: access.value.version_id }
+  createRequest ??= { request_id: crypto.randomUUID(), version_id: access.value.version_id, ...outgoingRoute() }
   // Creation contains no conversation or credential. Persist its exact ID for a dropped reply.
   try { sessionStorage.setItem('agentchaos.interactive.create', JSON.stringify(createRequest)) } catch { /* memory fallback */ }
   try {
@@ -198,15 +232,15 @@ async function create(firstText: string) {
     try { sessionStorage.removeItem('agentchaos.interactive.create') } catch { /* optional */ }
     createRequest = undefined
     adopted = { id:result.session_id, identity }; view.value = result
-    await router.push('/interactive/' + result.session_id)
+    await router.push({ path: '/interactive/' + result.session_id, query: { replay: route.query.replay } })
     if (session.epoch.value !== identity || sessionId.value !== result.session_id || epoch !== ticket + 1) return
     busy.value = false
-    if (!result.read_only && mayAct.value) await execute({ session:result.session_id, kind:'messages', body:{ request_id:crypto.randomUUID(), expected_revision:result.revision, text:firstText } })
+    if (!result.read_only && mayAct.value) await execute({ session:result.session_id, kind:'messages', body:{ request_id:crypto.randomUUID(), expected_revision:result.revision, text:firstText, ...outgoingRoute() } })
     else { text.value = firstText; notice.value = '会话已创建，本轮输入尚未发送。请检查调用条件。' }
   } catch (e) {
     if (ticket === epoch) {
       fail(e)
-      if (e instanceof InteractionError && e.code === 'interactive_version_mismatch') {
+      if (e instanceof InteractionError && e.status < 500) {
         createRequest = undefined
         try { sessionStorage.removeItem('agentchaos.interactive.create') } catch { /* optional */ }
       }
@@ -245,7 +279,7 @@ async function send() {
   sendingPrompt.value = request
   try {
     if (!sessionId.value) await create(prompt)
-    else await execute({ session: sessionId.value, kind: 'messages', body: { request_id: crypto.randomUUID(), expected_revision: view.value.revision, text: prompt } })
+    else await execute({ session: sessionId.value, kind: 'messages', body: { request_id: crypto.randomUUID(), expected_revision: view.value.revision, text: prompt, ...outgoingRoute() } })
   } finally {
     if (sendingPrompt.value === request) sendingPrompt.value = undefined
   }
@@ -278,11 +312,12 @@ function decision(value: 'confirm' | 'reject') {
     request_id: crypto.randomUUID(), expected_revision: value === 'confirm' ? reviewedRevision.value : view.value.revision,
     decision: value, draft_id: draft.draft_id, draft_hash: draft.draft_hash,
     confirmation_revision: value === 'confirm' ? reviewedConfirmation.value : view.value.confirmation_revision,
+    ...outgoingRoute(),
   } })
 }
 function retry() {
   if (!mayAct.value || !view.value) return
-  void execute({ session: sessionId.value, kind: 'retry', body: { request_id: crypto.randomUUID(), expected_revision: view.value.revision } })
+  void execute({ session: sessionId.value, kind: 'retry', body: { request_id: crypto.randomUUID(), expected_revision: view.value.revision, ...outgoingRoute() } })
 }
 async function moreTrace() {
   if (traceCursor.value === null || loading.value) return
@@ -318,6 +353,7 @@ const conversation = computed(() => {
 })
 watch([sessionId, workspace.authorization], () => {
   epoch++
+  savedCase.value = null
   upgradeOpen.value = false; upgradeBinding = undefined
   if (adopted?.id === sessionId.value && adopted.identity === session.epoch.value) { adopted = undefined; busy.value = false; return }
   adopted = undefined; createRequest = undefined; recordsOpen.value = false; newChatOpen.value = false
@@ -332,6 +368,16 @@ watch([sessionId, workspace.authorization], () => {
   } catch { /* Read-only use remains available when storage is restricted. */ }
   void load()
 }, { immediate: true })
+watch(modelSourceVersion, async () => {
+  if (!workspace.authorization.value) return
+  const ticket = epoch, version = modelSourceVersion.value
+  try {
+    const capabilities = await interactionRequest<InteractionAccess>('/access')
+    if (ticket === epoch && version === modelSourceVersion.value) access.value = capabilities
+  } catch (cause) {
+    if (ticket === epoch && version === modelSourceVersion.value) fail(cause)
+  }
+})
 onBeforeUnmount(() => { epoch++; if (timer) clearInterval(timer); compactQuery?.removeEventListener('change', compactEvidence) })
 </script>
 
@@ -343,12 +389,12 @@ onBeforeUnmount(() => { epoch++; if (timer) clearInterval(timer); compactQuery?.
     <p v-if="notice" role="status" class="interaction-notice">{{ notice }}</p>
     <template v-if="workspace.authorization.value">
       <div v-if="loading && !view" class="interaction-loading" role="status">正在读取会话与当前业务事实…</div>
-      <div v-if="sessionId && !view && !loading" class="workspace-empty"><h2>会话暂不可读</h2><p>请核对身份、连接与源码版本；不会自动创建替代会话。</p><ElButton @click="load">重新读取</ElButton><RouterLink to="/interactive">返回交互入口</RouterLink></div>
+      <div v-if="sessionId && !view && !loading" class="workspace-empty"><h2>会话暂不可读</h2><p>请核对身份、连接与源码版本；不会自动创建替代会话。</p><ElButton @click="load">重新读取</ElButton><RouterLink class="ac-action" to="/interactive">返回交互入口</RouterLink></div>
       <template v-if="view">
-        <div v-if="sessionId" class="interaction-usage"><span>本会话模型请求 {{ view.usage_available === false ? '未采集' : view.usage.calls_started ?? 0 }}<template v-if="access?.limits.session_calls !== null && access?.limits.session_calls !== undefined"> / {{ access.limits.session_calls }}</template></span><span>峰值费用估算 {{ formatMicroCny(view.usage_available === false ? undefined : view.usage.charged_estimate ?? 0) }}</span><span v-if="view.usage.held_upper">未知／处理中预留 {{ formatMicroCny(view.usage.held_upper) }}</span></div>
+        <div v-if="sessionId" class="interaction-usage"><span>平台模型请求 {{ view.usage_available === false ? '未采集' : view.usage.calls_started ?? 0 }}<template v-if="access?.limits.session_calls !== null && access?.limits.session_calls !== undefined"> / {{ access.limits.session_calls }}</template></span><span v-if="view.personal_calls">个人模型请求 {{ view.personal_calls }} 次（个人账户计费）</span><span>平台峰值估算 {{ formatMicroCny(view.usage_available === false ? undefined : view.usage.charged_estimate ?? 0) }}</span><span v-if="view.usage.held_upper">未知／处理中预留 {{ formatMicroCny(view.usage.held_upper) }}</span></div>
         <div v-if="view.read_only" class="interaction-warning" role="status">此会话使用旧版本。<ElButton v-if="!basic" :disabled="navigationBlocked || !access?.version_id" @click="openUpgrade">保留对话并升级</ElButton></div>
         <p v-if="view.mode === 'offline_control'" class="interaction-warning" role="note">明确离线模型控制：SQL、Redis与工具真实运行，固定模型回复不代表 DeepSeek 效果。</p>
-        <p v-if="!access?.version_id || !access.model_actions_available" class="interaction-warning">{{ access?.reason }} <RouterLink v-if="!basic" to="/environment">查看就绪条件</RouterLink></p>
+        <p v-if="!access?.version_id || (modelSource.source.value === 'platform' && !access.model_actions_available)" class="interaction-warning">{{ access?.reason }} <RouterLink v-if="!basic" to="/environment">查看就绪条件</RouterLink></p>
         <p v-if="(uncertain || view.processing) && !busy" class="interaction-warning" role="status">原请求处理中或回执未定。先读取状态，不使用新标识重复发送。<ElButton size="small" :disabled="!interactionPending" @click="interactionPending && execute(interactionPending)">重发同一请求</ElButton></p>
         <div class="interaction-layout" :class="{ 'evidence-collapsed': !evidenceOpen }">
           <section class="interaction-conversation agent-chat platform-chat" aria-label="预约Agent对话">
@@ -358,7 +404,8 @@ onBeforeUnmount(() => { epoch++; if (timer) clearInterval(timer); compactQuery?.
                 <div>
                   <h2>场地预约 Agent</h2>
                   <div class="agent-chat-meta">
-                    <span>{{ view.mode === 'offline_control' ? '离线控制' : 'DeepSeek' }}</span>
+                    <span v-if="view.mode === 'offline_control'">离线控制</span>
+                    <span v-else-if="view.read_only || !access?.model_options">{{ formatRouteBadge(view.model_route) }}</span>
                     <span v-if="sessionId">版本 {{ view.version_id }} · 修订 {{ view.revision }}</span>
                     <ElTag v-if="!waitingLabel" size="small" :type="view.status === 'error' || uncertain ? 'warning' : 'info'">{{ view.read_only ? '历史只读' : uncertain ? '回执待查' : statusNames[view.status] ?? view.status }}</ElTag>
                   </div>
@@ -367,10 +414,17 @@ onBeforeUnmount(() => { epoch++; if (timer) clearInterval(timer); compactQuery?.
               <div class="agent-chat-tools" role="group" aria-label="对话操作">
                 <ElButton :icon="Plus" aria-label="新建会话" title="新建会话" :disabled="navigationBlocked" @click="newChat()">新建</ElButton>
                 <ElButton :icon="Clock" aria-label="预约测试记录" title="预约测试记录" :disabled="navigationBlocked" @click="recordsOpen = true">记录</ElButton>
+                <ElButton v-if="!basic && userTurnTexts.length && lastAgentReply" :icon="BookmarkPlus" :disabled="navigationBlocked" @click="saveCaseOpen = true">存为用例</ElButton>
                 <ElButton ref="evidenceToggle" :icon="Tickets" :aria-label="evidenceOpen ? '收起证据' : '查看证据'" :title="evidenceOpen ? '收起证据' : '查看证据'" :aria-expanded="evidenceOpen" aria-controls="interaction-evidence" @click="setEvidence(!evidenceOpen)">证据</ElButton>
                 <ElButton class="agent-refresh" :icon="Refresh" aria-label="重新读取状态" title="重新读取状态" :loading="loading" :disabled="busy" @click="load" />
               </div>
             </header>
+            <ReplayScriptBar v-if="replay" :draft="replay" :disabled="navigationBlocked" @fill="fillExample" @dismiss="dismissReplay" />
+            <p v-if="savedCase" class="interaction-warning" role="status">
+              用例「{{ savedCase.title }}」（{{ savedCase.case_key }}）已保存。
+              <RouterLink v-if="savedCase.runnable" class="ac-action" :to="`/workbench?case_id=${savedCase.id}`">立即运行此用例 →</RouterLink>
+              <RouterLink v-else-if="savedCase.batch_id" class="ac-action" :to="`/cases/${savedCase.batch_id}`">打开审核草稿 →</RouterLink>
+            </p>
             <div ref="messageList" class="interaction-messages agent-thread" :class="{ 'is-empty': !conversation.length }" role="region" aria-label="对话记录" tabindex="0">
               <ConversationStart v-if="!conversation.length && !waitingLabel" title="输入预约条件" :examples="bookingExamples" :disabled="!mayAct" @fill="fillExample" />
               <div v-else class="agent-message-sequence">
@@ -387,13 +441,41 @@ onBeforeUnmount(() => { epoch++; if (timer) clearInterval(timer); compactQuery?.
             <form class="interaction-composer agent-composer" @submit.prevent="send">
               <label class="agent-composer-label" for="interaction-input">预约条件</label>
               <ElInput id="interaction-input" v-model="text" type="textarea" resize="none" :autosize="{ minRows: 1, maxRows: 5 }" :maxlength="12000" aria-label="预约条件" placeholder="描述预约条件，例如明天 14:00 到 15:00，8 人…" :disabled="!mayAct" @keydown.enter="sendOnCommandEnter($event, send)" />
-              <div class="agent-composer-footer"><span>{{ view.read_only ? '历史会话仅供回看' : view.processing ? '正在处理原请求' : !access?.version_id ? '当前源码尚未登记' : !access.model_actions_available ? '模型调用条件尚未具备' : view.mode === 'real_provider' && access?.limits.local_unlimited ? '付费模型调用 · 不设累计金额上限' : 'Enter 换行，按钮发送' }}</span><ElButton type="primary" native-type="submit" :disabled="!mayAct || !text.trim()">发送本轮输入 <Promotion aria-hidden="true" /></ElButton></div>
+              <div class="agent-composer-footer">
+                <ModelSourceBar
+                  v-if="access?.model_options && !view.read_only && view.mode !== 'offline_control'"
+                  ref="modelPicker"
+                  :options="access.model_options"
+                  :source="modelSource.source.value"
+                  :provider="modelSource.provider.value"
+                  :model="modelSource.model.value"
+                  :disabled="navigationBlocked"
+                  :locked-route="lockedRoute"
+                  @update:source="modelSource.setSource"
+                  @update:provider="modelSource.setProvider"
+                  @update:model="modelSource.setModel"
+                />
+                <ElButton type="primary" native-type="submit" :disabled="!mayAct || !text.trim()">
+                  <span class="agent-composer-send-label">发送本轮输入</span><Promotion aria-hidden="true" />
+                </ElButton>
+              </div>
+              <p v-if="view.read_only" class="agent-composer-status">历史会话仅供回看</p>
+              <p v-else-if="view.processing" class="agent-composer-status" role="status">正在处理原请求</p>
+              <p v-else-if="!access?.model_options && access?.model_actions_available" class="agent-composer-status">使用平台模型</p>
             </form>
-            <div v-if="view.last_error" class="interaction-round-error"><strong>{{ view.last_error.code }}</strong><p>{{ view.last_error.message }}</p><ElButton v-if="view.next_nodes.length && view.status !== 'waiting_confirmation'" :disabled="!mayAct" @click="retry">显式恢复失败节点</ElButton></div>
+            <div v-if="view.last_error" class="interaction-round-error">
+              <strong>{{ view.last_error.code }}</strong><p>{{ view.last_error.message }}</p>
+              <div class="interaction-round-error-actions">
+                <ElButton v-if="view.next_nodes.length && view.status !== 'waiting_confirmation' && !['hosted_key_missing','hosted_key_changed','hosted_provider_credential','hosted_provider_funds','model_source_incompatible'].includes(view.last_error.code)" :disabled="!mayAct" @click="retry">显式恢复失败节点</ElButton>
+                <ElButton v-if="access?.model_options?.personal.setup_route && ['hosted_key_missing','hosted_key_changed','hosted_provider_credential','hosted_provider_funds','hosted_provider_rejected','model_source_incompatible'].includes(view.last_error.code)"
+                  aria-haspopup="dialog" @click="modelPicker ? modelPicker.openConfiguration(modelSource.provider.value) : requestPersonalModelSetup(modelSource.provider.value)">配置个人模型</ElButton>
+                <ElButton v-if="view.last_error.code.startsWith('hosted_') || view.last_error.code === 'model_source_incompatible'" :disabled="busy || loading" @click="newChat(true)">新建会话（可切换来源）</ElButton>
+              </div>
+            </div>
           </section>
           <aside v-show="evidenceOpen" id="interaction-evidence" class="interaction-evidence agent-evidence ac-material-card" aria-label="会话字段与业务查证">
             <div class="interaction-tabs" role="tablist" aria-label="对话证据"><button v-for="tab in tabs" :key="tab[0]" role="tab" :aria-selected="selectedTab === tab[0]" :tabindex="selectedTab === tab[0] ? 0 : -1" @keydown="tabKey" @click="selectedTab = tab[0]!">{{ tab[1] }}</button></div>
-            <section v-if="selectedTab === 'fields'" class="interaction-fields" role="tabpanel" aria-label="当前字段"><header><small>采集于 {{ time(view.observed_at) }}</small></header><dl><div v-for="field in fields" :key="field.key"><dt>{{ fieldNames[field.key] }}</dt><dd>{{ field.value ?? (field.key === 'duration_minutes' ? '未单独提供（可用起止时间）' : '待补充') }}<button v-if="field.source_turn" class="interaction-source" @click="sourceTurn(field.source_turn)">第 {{ field.source_turn }} 轮 · {{ field.source_quote }}</button></dd></div></dl></section>
+            <section v-if="selectedTab === 'fields'" class="interaction-fields" role="tabpanel" aria-label="当前字段"><header><small>采集于 {{ time(view.observed_at) }}</small></header><dl><div v-for="field in fields" :key="field.key"><dt>{{ fieldNames[field.key] }}</dt><dd>{{ field.value ?? (field.key === 'duration_minutes' ? '未单独提供（可用起止时间）' : '待补充') }}<button v-if="field.source_turn" class="ac-action interaction-source" @click="sourceTurn(field.source_turn)">第 {{ field.source_turn }} 轮 · {{ field.source_quote }}</button></dd></div></dl></section>
             <section v-if="selectedTab === 'tools'" class="interaction-tools" role="tabpanel" aria-label="工具与规则">
               <header>
                 <h2>实际调用记录</h2>
@@ -425,6 +507,15 @@ onBeforeUnmount(() => { epoch++; if (timer) clearInterval(timer); compactQuery?.
       </template>
     </template>
     <InteractionRecords v-model="recordsOpen" @select="openRecord" @deleted="recordDeleted" />
+    <InteractiveCaseDraftDialog
+      v-model="saveCaseOpen"
+      target-kind="booking"
+      :source-session-id="sessionId || undefined"
+      :initial-turns="userTurnTexts"
+      :last-reply="lastAgentReply"
+      :observed-count="view?.sql_observation?.booking_count ?? null"
+      @saved="savedCase = $event"
+    />
     <ElDialog v-model="newChatOpen" title="开始新会话？" width="min(420px, calc(100vw - 32px))" append-to-body><p>当前未发送的输入将清空，已有对话和预约记录会保留。</p><template #footer><ElButton @click="newChatOpen = false">继续编辑</ElButton><ElButton type="primary" @click="newChat(true)">清空输入并新建</ElButton></template></ElDialog>
     <ElDialog v-model="upgradeOpen" title="保留对话并升级？" width="min(480px, calc(100vw - 32px))" append-to-body><p>聊天和已提交预约会保留；未提交草稿及旧确认将失效。升级不会调用模型或自动修改预约。</p><template #footer><ElButton @click="upgradeOpen = false">返回</ElButton><ElButton type="primary" :disabled="navigationBlocked" @click="upgradeSession">升级并保留对话</ElButton></template></ElDialog>
     <ElDialog v-model="reviewOpen" :title="confirmTitle(reviewedDraft)" width="min(540px, calc(100vw - 32px))" append-to-body class="interaction-confirm-dialog"><template v-if="reviewedDraft"><p>{{ confirmBody(reviewedDraft) }}</p><dl><div v-if="reviewedDraft.booking_id"><dt>原预约</dt><dd>{{ reviewedDraft.booking_id }}</dd></div><div><dt>场地／人数</dt><dd>{{ reviewedDraft.room_code }} · <template v-if="reviewedDraft.operation === 'attendee_change'">{{ reviewedDraft.previous_attendees }} → </template>{{ reviewedDraft.attendees }} 人</dd></div><div><dt>时间</dt><dd>{{ time(reviewedDraft.start_at) }} — {{ time(reviewedDraft.end_at) }}</dd></div><div><dt>草稿版本</dt><dd>{{ reviewedConfirmation }} · revision {{ reviewedRevision }}</dd></div></dl></template><template #footer><ElButton @click="reviewOpen = false">返回修改</ElButton><ElButton :type="reviewedDraft?.operation === 'cancel' ? 'danger' : 'primary'" :disabled="!mayAct" @click="decision('confirm')">{{ confirmAction(reviewedDraft) }}</ElButton></template></ElDialog>
@@ -444,11 +535,11 @@ dt { color: var(--ac-muted); }dd { margin: 7px 0 0; overflow-wrap: anywhere; }
 .interaction-conversation h2 { font-size: 16px; }
 .interaction-evidence h2 { font-size: 14px; }
 .interaction-evidence header small { display: block; margin-top: 6px; font-size: 11px; color: var(--ac-muted); }
-.interaction-tabs { display: flex; padding: 8px; gap: 4px; border-bottom: 1px solid var(--ac-border); }.interaction-tabs button { flex: 1; background: transparent; color: var(--ac-muted); border: 0; border-radius: 6px; cursor: pointer; padding: 10px 4px; font-size: 12px; }.interaction-tabs button[aria-selected=true] { color: var(--ac-link); background: var(--ac-accent-soft); }
-.interaction-fields dl { margin: 0; padding: 0 22px 18px; }.interaction-fields dl > div { display: grid; grid-template-columns: 70px minmax(0,1fr); gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--ac-border); font-size: 13px; }.interaction-fields dd { margin: 0; }.interaction-source { display: block; border: 0; padding: 0; background: transparent; color: var(--ac-link); font: inherit; font-size: 11px; margin-top: 7px; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+.interaction-tabs { display: flex; padding: 8px; gap: 4px; border-bottom: 1px solid var(--ac-border); }.interaction-tabs button { flex: 1; background: transparent; color: var(--ac-muted); border: 0; border-radius: 6px; cursor: pointer; padding: 10px 4px; font-size: 12px; }.interaction-tabs button[aria-selected=true] { color: var(--ac-ink); font-weight: 600; background: var(--ac-glass-control); box-shadow: inset 0 0 0 1px var(--ac-glass-line); }
+.interaction-fields dl { margin: 0; padding: 0 22px 18px; }.interaction-fields dl > div { display: grid; grid-template-columns: 70px minmax(0,1fr); gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--ac-border); font-size: 13px; }.interaction-fields dd { margin: 0; }.interaction-fields .interaction-source.ac-action { display: block; margin-top: 7px; font-size: 12px; text-align: left; overflow-wrap: anywhere; white-space: normal; }
 .interaction-tools > :not(header),.interaction-sql > :not(header) { margin: 16px 22px; }.interaction-tools details,.interaction-sql details { font-size: 12px; padding: 12px 0; border-bottom: 1px solid var(--ac-border); }summary { cursor: pointer; font-size: 12px; }summary span { color: var(--ac-muted); margin-left: 8px; }pre { padding: 14px; font: 11px/1.8 Consolas,monospace; background: var(--ac-surface-soft); color: var(--ac-text); border: 1px solid var(--ac-border); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 350px; overflow: auto; }.interaction-sql-count strong { font-size: 32px; display: block; }.interaction-sql-count span,.interaction-sql p,.interaction-session-details p { font-size: 12px; color: var(--ac-muted); line-height: 1.8; }
 .interaction-draft { padding: 18px 22px; border-top: 1px solid var(--ac-border); background: var(--ac-surface-soft); border-radius: 0; }.interaction-draft > div:first-child { display: flex; justify-content: space-between; align-items: center; }.interaction-draft h3 { font-size: 17px; margin: 10px 0 8px; }.interaction-draft h3 span { font-size: 14px; margin-left: 10px; color: var(--ac-text); }.interaction-draft p { color: var(--ac-text); line-height: 1.8; font-size: 13px; }.interaction-draft small { display: block; color: var(--ac-muted); font-size: 11px; margin-top: 8px; }.interaction-draft-actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 14px 0 0; }.interaction-draft-actions .el-button + .el-button { margin-left: 0; }
-.interaction-warning,.interaction-notice,.interaction-round-error { border: 1px solid var(--ac-border); border-left: 3px solid var(--ac-warning); padding: 14px 18px; margin-bottom: 16px; border-radius: 6px; background: var(--ac-surface-soft); color: var(--ac-text); font-size: 12px; line-height: 1.8; }.interaction-warning .el-button { margin: 8px 0 0 8px; }.interaction-notice { border-left-color: var(--ac-link); }.interaction-round-error { margin: 18px; }.interaction-loading,.interaction-subtle { font-size: 12px; color: var(--ac-muted); line-height: 1.8; }
+.interaction-warning,.interaction-notice,.interaction-round-error { border: 1px solid var(--ac-border); border-left: 3px solid var(--ac-warning); padding: 14px 18px; margin-bottom: 16px; border-radius: 6px; background: var(--ac-surface-soft); color: var(--ac-text); font-size: 12px; line-height: 1.8; }.interaction-warning .el-button { margin: 8px 0 0 8px; }.interaction-notice { border-left-color: var(--ac-link); }.interaction-round-error { margin: 18px; }.interaction-round-error-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }.interaction-loading,.interaction-subtle { font-size: 12px; color: var(--ac-muted); line-height: 1.8; }
 .interaction-notice, .interaction-warning[role=note] { padding: 7px 12px; margin-block: 0 10px; }
 .interaction-session-details { padding: 18px 22px; margin-top: 20px; }.interaction-session-details dl { font-size: 12px; }.interaction-session-details dl > div { margin: 14px 0; }.interaction-confirm-dialog dl { font-size: 13px; }.interaction-confirm-dialog dl > div { margin: 18px 0; }
 @media (min-width: 761px) {

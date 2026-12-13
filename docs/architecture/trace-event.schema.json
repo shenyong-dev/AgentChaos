@@ -274,6 +274,96 @@
       "title": "EvaluationPayload",
       "type": "object"
     },
+    "ExternalFaultPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "kind": {
+          "const": "external.fault.injected",
+          "title": "Kind",
+          "type": "string"
+        },
+        "fault_type": {
+          "enum": [
+            "response_timeout",
+            "truncated_response",
+            "latency_spike",
+            "http_429",
+            "http_503"
+          ],
+          "title": "Fault Type",
+          "type": "string"
+        },
+        "turn": {
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Turn",
+          "type": "integer"
+        },
+        "request_id": {
+          "format": "uuid",
+          "title": "Request Id",
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "platform_before_send",
+            "platform_after_receipt"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "simulated_http_status": {
+          "anyOf": [
+            {
+              "enum": [
+                429,
+                503
+              ],
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Simulated Http Status"
+        },
+        "delay_ms": {
+          "anyOf": [
+            {
+              "maximum": 2000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Delay Ms"
+        }
+      },
+      "required": [
+        "kind",
+        "fault_type",
+        "turn",
+        "request_id",
+        "source"
+      ],
+      "title": "ExternalFaultPayload",
+      "type": "object"
+    },
     "FaultPayload": {
       "additionalProperties": false,
       "properties": {
@@ -423,6 +513,85 @@
         "dispatched"
       ],
       "title": "FaultPayload",
+      "type": "object"
+    },
+    "HostedFaultPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "kind": {
+          "enum": [
+            "hosted.fault.injected",
+            "hosted.fault.not_applied"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "fault_type": {
+          "enum": [
+            "response_timeout",
+            "truncated_response",
+            "latency_spike",
+            "http_429",
+            "http_503",
+            "tool_error"
+          ],
+          "title": "Fault Type",
+          "type": "string"
+        },
+        "turn": {
+          "maximum": 12,
+          "minimum": 1,
+          "title": "Turn",
+          "type": "integer"
+        },
+        "request_id": {
+          "format": "uuid",
+          "title": "Request Id",
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "platform_before_send",
+            "platform_after_receipt",
+            "mock_tool"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "delay_ms": {
+          "anyOf": [
+            {
+              "maximum": 2000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Delay Ms"
+        }
+      },
+      "required": [
+        "kind",
+        "fault_type",
+        "turn",
+        "request_id",
+        "source"
+      ],
+      "title": "HostedFaultPayload",
       "type": "object"
     },
     "InputPayload": {
@@ -1165,9 +1334,12 @@
           "execution.error": "#/$defs/LifecyclePayload",
           "execution.started": "#/$defs/LifecyclePayload",
           "execution.waiting_input": "#/$defs/LifecyclePayload",
+          "external.fault.injected": "#/$defs/ExternalFaultPayload",
           "fault.injected": "#/$defs/FaultPayload",
           "fault.not_applied": "#/$defs/FaultPayload",
           "fault.scheduled": "#/$defs/FaultPayload",
+          "hosted.fault.injected": "#/$defs/HostedFaultPayload",
+          "hosted.fault.not_applied": "#/$defs/HostedFaultPayload",
           "input.received": "#/$defs/InputPayload",
           "model.completed": "#/$defs/ModelPayload",
           "model.error": "#/$defs/ModelPayload",
@@ -1219,6 +1391,12 @@
         },
         {
           "$ref": "#/$defs/FaultPayload"
+        },
+        {
+          "$ref": "#/$defs/ExternalFaultPayload"
+        },
+        {
+          "$ref": "#/$defs/HostedFaultPayload"
         },
         {
           "$ref": "#/$defs/AssertionPayload"

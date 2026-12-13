@@ -18,8 +18,10 @@ from test_external_agents import TOKEN, remote  # noqa: F401
 from test_reports import lab  # noqa: F401
 
 from app.agents.errors import AgentError
+from app.api.auth import get_session_service
 from app.api.cases import get_case_service
 from app.api.external_agents import get_external_service
+from app.auth.service import SessionService
 from app.cases.service import CaseService
 from app.core.config import Settings
 from app.executors.dispatch import dispatch_pending
@@ -32,7 +34,7 @@ from app.external.registry import credential, entry_for
 from app.external.service import ExternalService
 from app.external.transport import Client
 from app.main import create_app
-from app.models import TestExecution, TestRun, User
+from app.models import TargetVersion, TestExecution, TestRun, User
 from app.schemas.runs import CreateRun
 from app.workbench.service import WorkbenchService
 
@@ -396,6 +398,7 @@ def dify_probe(lab, monkeypatch, tmp_path):
     engine, redis, base, *_ = lab
     settings = base.model_copy(
         update={
+            "app_env": "test",
             "mysql_database": engine.url.database,
             "external_agent_calls_enabled": True,
             "external_agent_registry_path": "",
@@ -406,6 +409,9 @@ def dify_probe(lab, monkeypatch, tmp_path):
     (tmp_path / "policy.json").write_text('{"profiles":[]}', encoding="utf-8")
     service = ExternalService(engine, settings)
     app = create_app()
+    browser_sessions = SessionService(engine, redis, settings)
+    monkeypatch.setattr("app.auth.service.get_session_service", lambda: browser_sessions)
+    app.dependency_overrides[get_session_service] = lambda: browser_sessions
     app.dependency_overrides[get_case_service] = lambda: CaseService(engine, redis, settings)
     app.dependency_overrides[get_external_service] = lambda: service
     limits, queries, requests = [], [], []
@@ -445,6 +451,76 @@ def dify_probe(lab, monkeypatch, tmp_path):
     monkeypatch.setattr("app.external.transport.httpcore.ConnectionPool", ParametersPool)
     with TestClient(app) as api:
         yield api, settings, reply, queries, requests, limits
+
+
+@pytest.mark.skipif(os.getenv("AC_INTEGRATION") != "1", reason="needs disposable MySQL/Redis")
+def test_member_can_register_manage_and_archive_own_workflow(dify_probe):
+    api, settings, upstream, _, _, _ = dify_probe
+    service = api.app.dependency_overrides[get_external_service]()
+    owner_name, peer_name = [f"member_{uuid4().hex[:10]}" for _ in range(2)]
+    with Session(service.engine) as db, db.begin():
+        for name in (owner_name, peer_name):
+            db.add(User(username=name, role="user", enabled=True,
+                        password_hash=db.get(User, 1).password_hash))
+
+    def login(client, username):
+        origin = "http://testserver"
+        client.headers.update({"Origin": origin, "X-AC-Origin": origin})
+        response = client.post("/api/v1/auth/login", json={
+            "username": username, "password": TEST_PASSWORD,
+        })
+        assert response.status_code == 200, response.text
+        record = response.json()["data"]
+        client.headers["X-CSRF-Token"] = record["csrf_token"]
+        return record["user_id"]
+
+    owner = login(api, owner_name)
+    endpoint = "https://dify.example.org/v1"
+    upstream.update(
+        url=endpoint + "/parameters",
+        proof=personal.challenge(settings, owner, endpoint, protocol="dify-workflow")["value"],
+        body={"user_input_form": [
+            {"text-input": {"variable": "question", "required": True}},
+            {"text-input": {"variable": "department", "required": True}},
+        ]},
+    )
+    prefix = "/api/v1/external-agents/self-service"
+    body = {
+        "protocol": "dify-workflow", "endpoint": endpoint, "name": "接待流程",
+        "revision": "v1", "access_token": TOKEN,
+        "http": {"message_field": "question", "body_fields": {"inputs": {"department": "服务台"}}},
+    }
+    discovery = api.post(prefix + "/dify-inputs", json=body)
+    assert discovery.status_code == 200, discovery.text
+    connected = api.post(prefix + "/connect", json={
+        **body, "expected_inputs_hash": discovery.json()["data"]["schema_hash"],
+    })
+    assert connected.status_code == 200, connected.text
+    record = connected.json()["data"]
+    identity, previous_version = record["registered_id"], record["version_id"]
+    path = f"{prefix}/{identity}"
+    with TestClient(api.app) as peer:
+        login(peer, peer_name)
+        assert peer.patch(path, json={"enabled": False}).status_code == 404
+        assert peer.delete(path).status_code == 404
+
+    with Session(service.engine) as db:
+        frozen = db.get(TargetVersion, previous_version).model_config_json
+    updated = api.patch(path, json={"name": "接待助手", "timeout_seconds": 55, "enabled": False})
+    assert updated.status_code == 200, updated.text
+    change = updated.json()["data"]
+    assert change["name"] == "接待助手" and change["version_id"] != previous_version
+    stored = personal.read(settings, owner, identity)
+    assert stored.entry.card.name == "接待流程" and stored.entry.timeout_seconds == 55
+    assert api.patch(path, json={"enabled": True}).status_code == 200
+    assert api.delete(path).status_code == 200
+    assert api.delete(path).status_code == 200
+    assert personal.read(settings, owner, identity) is None
+    rejected = api.post(prefix + "/connect", json=body)
+    assert rejected.json()["error"]["code"] == "external_self_archived"
+    with Session(service.engine) as db:
+        assert db.get(TargetVersion, previous_version).model_config_json == frozen
+        assert db.get(TargetVersion, change["version_id"]).model_config_json != frozen
 
 
 @pytest.mark.skipif(os.getenv("AC_INTEGRATION") != "1", reason="needs disposable MySQL/Redis")

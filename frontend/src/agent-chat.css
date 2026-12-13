@@ -109,7 +109,7 @@
 .agent-test-page .agent-chat .agent-composer > label.agent-composer-label {
   position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
 }
-.platform-chat .agent-composer-footer > span { color: var(--ac-muted); font-size: 12px; }
+.platform-chat .agent-composer-status { margin: 3px 0 0; color: var(--ac-muted); font-size: 12px; }
 .platform-chat .agent-chat-meta, .platform-chat .agent-chat-identity { overflow-wrap: anywhere; }
 .platform-chat .agent-chat-identity > div { min-width: 0; }
 .agent-test-page .agent-chat .agent-composer {
@@ -136,8 +136,8 @@
   line-height: 1.6;
 }
 .agent-test-page .agent-chat .agent-composer .agent-composer-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; margin: 0; }
-.agent-composer .agent-composer-footer .el-button { min-height: 38px; margin: 0 0 0 auto; border-radius: 10px; }
-.agent-composer .agent-composer-footer svg { width: 16px; height: 16px; margin-left: 6px; }
+.agent-composer .agent-composer-footer > .el-button { min-height: 38px; margin: 0 0 0 auto; border-radius: 10px; }
+.agent-composer .agent-composer-footer > .el-button svg { width: 16px; height: 16px; margin-inline-start: 6px; }
 .agent-test-page .agent-evidence { border-radius: 16px; animation: agent-evidence-enter 200ms var(--ac-ease); }
 @keyframes agent-evidence-enter { from { opacity: .4; transform: translateX(8px); } to { opacity: 1; transform: none; } }
 
@@ -158,6 +158,11 @@
   .agent-test-page .agent-chat .agent-composer { width: calc(100% - 20px); margin-bottom: 10px; padding-inline: 10px; border-radius: 12px; }
   .agent-composer .agent-composer-footer .el-button { min-height: 44px; }
   .agent-message-sequence, .agent-message-list { gap: 13px; }
+}
+@media (max-width: 390px) {
+  .platform-chat .agent-composer-footer > .el-button[type=submit] { min-width: 44px; padding-inline: 9px; }
+  .platform-chat .agent-composer-footer > .el-button[type=submit] svg { margin-inline-start: 0; }
+  .platform-chat .agent-composer-send-label { position: absolute; width: 1px; height: 1px; overflow: hidden; white-space: nowrap; clip-path: inset(50%); }
 }
 @media (prefers-reduced-motion: reduce) {
   .agent-object-menu.el-popper, .agent-chat .agent-chat-tools .el-button { transition: none; }

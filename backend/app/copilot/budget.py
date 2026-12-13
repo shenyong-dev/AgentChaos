@@ -4,12 +4,23 @@ from app.agents.errors import AgentError
 from app.core.cloud import authorized as cloud_authorized
 from app.core.cloud import root_key
 from app.core.config import PROJECT_ROOT
+from app.core.model_routing import (
+    dev_budget_microusd,
+    dev_ledger_key,
+    dev_open_access,
+    ensure_dev_ledger,
+    resolve_role_model,
+    valid_model_name,
+)
 from app.interactive.budget import LOCAL_RESERVE as CLOUD_RESERVE
 from app.interactive.budget import InteractionBudget
 
 AUTHORIZATION = "T17E-20261104-copilot-1"
 CALL_LIMIT = 60
 SESSION_CALL_LIMIT = 12
+TURN_CALL_LIMIT = 6
+SESSION_LIMIT = 100_000
+COPILOT_CONTEXT_BYTES = 65_536
 
 # Only request counts are uncapped. Original global/session money reservations
 # and unknown usage remain binding; this script never initializes a ledger.
@@ -40,38 +51,59 @@ return 1
 
 
 def unlimited_calls(settings):
-    return (
+    return not dev_open_copilot(settings) and (
+        (
         settings.app_env == "development" and settings.copilot_local_unlimited_calls
-    ) or cloud_authorized(settings, "copilot")
+        ) or cloud_authorized(settings, "copilot")
+    )
+
+
+def _explicit_copilot_authorized(settings):
+    return settings.copilot_allow_paid_model_calls and (
+        cloud_authorized(settings, "copilot")
+        or (
+            settings.copilot_budget_authorization_id == AUTHORIZATION
+            and 0 < settings.copilot_budget_usd <= 1
+        )
+    )
+
+
+def dev_open_copilot(settings):
+    return dev_open_access(settings) and not _explicit_copilot_authorized(settings)
 
 
 def authorized(settings):
     return (
-        settings.copilot_allow_paid_model_calls
-        and (
-            cloud_authorized(settings, "copilot")
-            or (
-                settings.copilot_budget_authorization_id == AUTHORIZATION
-                and 0 < settings.copilot_budget_usd <= 1
-            )
-        )
-        and settings.copilot_model == "deepseek-flash"
-        and settings.copilot_thinking == "disabled"
-        and settings.model_timeout_seconds <= 45
-        and settings.copilot_max_output_tokens <= 1536
+        (_explicit_copilot_authorized(settings) or dev_open_access(settings))
+        and valid_model_name(resolve_role_model(settings, "copilot"))
+        and settings.model_timeout_seconds <= 120
+        and 1 <= settings.copilot_max_output_tokens <= 4096
     )
 
 
 class CopilotBudget(InteractionBudget):
     def __init__(self, redis, settings, session_id, *, directory=None):
         self.redis, self.settings = redis, settings
+        self.dev_open = dev_open_copilot(settings)
         self.key = (
-            root_key(settings, "copilot")
+            dev_ledger_key("copilot")
+            if self.dev_open
+            else root_key(settings, "copilot")
             or f"ac:t17e:budget:{settings.copilot_budget_authorization_id}:copilot"
         )
         self.session_key = self.key + ":session:" + str(session_id)
         self.calls_key = self.session_key + ":calls"
         self.directory = directory or PROJECT_ROOT / ".local/t17e/budget-tickets" / str(session_id)
+
+    def amount(self):
+        if self.dev_open:
+            return dev_budget_microusd(self.settings)
+        if cloud_authorized(self.settings, "copilot"):
+            return -1
+        return int(self.settings.copilot_budget_usd * 1_000_000)
+
+    def session_cap(self):
+        return self.amount() if self.dev_open else SESSION_LIMIT
 
     def reserve(self, prompt_bytes, max_output):
         from uuid import uuid4
@@ -81,8 +113,13 @@ class CopilotBudget(InteractionBudget):
 
         if not authorized(self.settings):
             raise AgentError("copilot_not_authorized", "助手调用开关或独立预算尚未启用。", 403)
-        if not 0 <= prompt_bytes <= 32768 or not 1 <= max_output <= 1536:
+        if not (
+            0 <= prompt_bytes <= COPILOT_CONTEXT_BYTES
+            and 1 <= max_output <= self.settings.copilot_max_output_tokens
+        ):
             raise AgentError("copilot_input_limit", "助手请求超过上下文或输出上限。", 400)
+        if self.dev_open and not ensure_dev_ledger(self.redis, self.settings, "copilot"):
+            raise AgentError("copilot_budget_unavailable", "开发账本缺少有效上限。", 503)
         tokens = prompt_bytes * 2 + 8192
         ticket = {
             "call_id": str(uuid4()),
@@ -93,7 +130,7 @@ class CopilotBudget(InteractionBudget):
         ticket["key"] = self.calls_key + ":" + ticket["call_id"]
         result = self.redis.eval(
             CLOUD_RESERVE
-            if cloud_authorized(self.settings, "copilot")
+            if (not self.dev_open and cloud_authorized(self.settings, "copilot"))
             else LOCAL_RESERVE
             if unlimited_calls(self.settings)
             else RESERVE,
@@ -101,8 +138,8 @@ class CopilotBudget(InteractionBudget):
             *self.keys(ticket),
             ticket["upper_microusd"],
             tokens + max_output,
-            int(self.settings.copilot_budget_usd * 1_000_000),
-            100000,
+            self.amount(),
+            self.session_cap(),
             SESSION_CALL_LIMIT,
             1_000_000,
             CALL_LIMIT,

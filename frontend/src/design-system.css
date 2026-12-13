@@ -526,3 +526,53 @@ h1 { font-size: 30px; line-height: 1.3; letter-spacing: -.85px; font-weight: 650
   .run-row:hover, .workflow-links a:hover, .metric-link:hover,
   .workflow-links a:hover svg, .run-row:hover .run-arrow { transform: none; }
 }
+
+/* Shared page actions and overlays use the same spacing at every entry point. */
+.main-shell :is(.catalog-panel-header, .section-heading, .quality-section-heading) {
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 8px;
+}
+.main-shell :is(.catalog-panel-header, .quality-toolbar, .section-heading, .quality-section-heading) > :is(h2, div) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.main-shell :is(.el-button, .ac-action, .quick-nav-trigger),
+.el-dialog :is(.el-button, .ac-action), .quick-nav-item { touch-action: manipulation; }
+.el-overlay-dialog .el-dialog__body, .el-drawer__body { overscroll-behavior: contain; }
+.el-overlay-dialog .el-dialog__header { padding-inline-end: 38px; overflow-wrap: anywhere; }
+.el-overlay-dialog .el-dialog__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.el-overlay-dialog .el-dialog__footer > .el-button + .el-button { margin-inline-start: 0; }
+:is(.main-shell, .el-overlay, .copilot-panel) :is(button, a[href], summary, [tabindex="0"]):focus-visible {
+  outline: 2px solid var(--ac-link);
+  outline-offset: 2px;
+  scroll-margin-block: 8px;
+}
+.el-dialog .el-dialog__headerbtn:focus-visible, .quick-nav-item:focus-visible { outline-offset: -3px; }
+@media (max-width: 760px), (pointer: coarse) {
+  /* Element Plus sets the autosize minimum inline, keep short composers tappable. */
+  .main-shell textarea.el-textarea__inner { min-block-size: 44px !important; }
+  .skip-navigation,
+  :is(.main-shell, .el-overlay, .copilot-panel) :is(button, .ac-action, .download-link, summary, textarea, select) {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+  :is(.main-shell, .el-overlay, .copilot-panel) :is(textarea, input, select) { font-size: 16px; }
+  .el-overlay-dialog .el-dialog { max-inline-size: calc(100vw - 24px); }
+  .el-overlay-dialog .el-dialog__footer { padding-bottom: env(safe-area-inset-bottom); }
+  .el-overlay-dialog .el-dialog__footer > .el-button { max-width: 100%; white-space: normal; height: auto; }
+  .quick-nav-panel .quick-nav-item { padding-block: 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .el-overlay, .el-overlay .el-dialog, .el-overlay .el-drawer,
+  .el-overlay .el-button, .quick-nav-item {
+    animation: none !important;
+    transition: none !important;
+  }
+}

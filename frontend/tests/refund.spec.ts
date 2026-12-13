@@ -2,7 +2,7 @@ import {test,expect,type Cookie,type Page} from '@playwright/test'
 import {readFileSync,mkdirSync} from 'node:fs'
 import {resolve} from 'node:path'
 const enabled=process.env.AC_T18_UI==='1',origin=process.env.AC_E2E_BASE_URL??'http://127.0.0.1:5173'
-const output=resolve(import.meta.dirname,'../../.local/t18/ui')
+const output=process.env.AC_E2E_EVIDENCE_DIR??resolve(import.meta.dirname,'../../.local/t18/ui')
 const report=enabled?JSON.parse(readFileSync(resolve(import.meta.dirname,'../../.local/t18/offline-final/normal/report.json'),'utf8')):{run:{run_id:''},executions:[{}]}
 const run=report.run.run_id,execution=report.executions[0].execution_id
 let cookies:Cookie[]=[],writes:string[],errors:string[]

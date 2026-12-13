@@ -9,21 +9,23 @@ import InfoHint from '../components/InfoHint.vue'
 import InteractivePage from './InteractivePage.vue'
 import RefundInteractivePage from './RefundInteractivePage.vue'
 import HostedChat from '../components/HostedChat.vue'
+import ExternalChat from '../components/ExternalChat.vue'
 import {session} from '../api/session'
 import '../agent-chat.css'
 const route=useRoute(),router=useRouter()
-const domainOf=(path:string)=>path.startsWith('/interactive/hosted')?'hosted':path.startsWith('/interactive/refund')?'refund':'booking'
+const domainOf=(path:string)=>path.startsWith('/interactive/hosted')?'hosted':path.startsWith('/interactive/external')?'external':path.startsWith('/interactive/refund')?'refund':'booking'
 const domain=computed(()=>domainOf(route.path))
 const scenarios = {
   booking: { label: '场地预约', hint: '查场地、生成草稿与确认', icon: moduleIcons.booking },
   refund: { label: '模拟订单与退款', hint: '查订单、核对模拟退款', icon: moduleIcons.refund },
 }
 const picked = computed(() => scenarios[domain.value === 'refund' ? 'refund' : 'booking'])
-const defaultPaths = { booking: '/interactive', refund: '/interactive/refund', hosted: '/interactive/hosted' }
+const defaultPaths = { booking: '/interactive', refund: '/interactive/refund', hosted: '/interactive/hosted', external: '/interactive/external' }
 const paths = reactive<Partial<typeof defaultPaths>>({})
 const lastScenario = ref<keyof typeof scenarios>('booking')
-const platformPath = computed(() => domain.value === 'hosted' ? paths[lastScenario.value] ?? defaultPaths[lastScenario.value] : route.fullPath)
+const platformPath = computed(() => (domain.value === 'hosted' || domain.value === 'external') ? paths[lastScenario.value] ?? defaultPaths[lastScenario.value] : route.fullPath)
 const hostedPath = computed(() => domain.value === 'hosted' ? route.fullPath : paths.hosted ?? defaultPaths.hosted)
+const externalPath = computed(() => domain.value === 'external' ? route.fullPath : paths.external ?? defaultPaths.external)
 const pickerOpen = ref(false)
 const picker = ref<InstanceType<typeof ElDropdown>>()
 const pickerTrigger = ref<HTMLButtonElement>()
@@ -63,7 +65,7 @@ async function select(value: unknown) {
   await router.push(paths[value] ?? defaultPaths[value])
 }
 watch(domain, value => {
-  if (value !== 'hosted') lastScenario.value = value
+  if (value === 'booking' || value === 'refund') lastScenario.value = value
   pickerOpen.value = false; warning.value = ''
 }, { immediate: true })
 watch(() => state.value.busy, busy => { if (!busy) warning.value = '' })
@@ -78,19 +80,22 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
- <section class="agent-test-page" :class="{ 'has-floating-assistant': session.identity.value?.role !== 'user' }">
+ <section class="agent-test-page has-floating-assistant">
   <header class="page-heading agent-test-header">
     <div class="agent-test-title"><h1>Agent 测试</h1><InfoHint label="测试对象" text="平台 Agent 包含场地预约和模拟订单与退款。我的 Agent 使用你的个人模型账户。" /></div>
     <div class="agent-test-actions">
       <nav class="agent-test-modes" aria-label="Agent 类别">
-        <RouterLink :to="platformPath" :aria-current="domain !== 'hosted' ? 'page' : undefined">
+        <RouterLink :to="platformPath" :aria-current="domain === 'booking' || domain === 'refund' ? 'page' : undefined">
           <component :is="moduleIcons.platformAgent" aria-hidden="true" />平台 Agent
         </RouterLink>
         <RouterLink :to="hostedPath" :aria-current="domain === 'hosted' ? 'page' : undefined">
           <component :is="moduleIcons.hostedTest" aria-hidden="true" />我的 Agent
         </RouterLink>
+        <RouterLink :to="externalPath" :aria-current="domain === 'external' ? 'page' : undefined">
+          <component :is="moduleIcons.external" aria-hidden="true" />外部 Agent
+        </RouterLink>
       </nav>
-      <div v-if="domain !== 'hosted'" class="agent-test-scenarios">
+      <div v-if="domain === 'booking' || domain === 'refund'" class="agent-test-scenarios">
         <span class="agent-scenario-label">测试场景</span>
         <ElDropdown ref="picker" trigger="click" placement="bottom-start" :show-arrow="false" :offset="8" :hide-timeout="0" popper-class="agent-object-menu" @command="select" @visible-change="pickerOpen = $event">
           <button ref="pickerTrigger" type="button" class="ac-action agent-object-trigger" :class="{ 'is-open': pickerOpen }" :aria-label="`选择测试对象，当前${picked.label}`">
@@ -114,6 +119,7 @@ onBeforeUnmount(() => {
   <p v-if="warning" role="alert" class="evidence-error">{{ warning }}</p>
   <InteractivePage v-if="domain==='booking'" embedded @navigation-state="state=$event" />
   <RefundInteractivePage v-else-if="domain==='refund'" @navigation-state="state=$event" @adopt-session="allowAdoption" />
+  <ExternalChat v-else-if="domain==='external'" @navigation-state="state=$event" />
   <HostedChat v-else @navigation-state="state=$event" @adopt-session="allowHosted" />
   <ElDialog v-model="confirmOpen" title="切换并清空未发送输入？" width="min(460px,94vw)" append-to-body :close-on-click-modal="false" @closed="decide(false)"><p>未发送的文字将清空，已保存的对话和业务记录保留。</p><template #footer><ElButton @click="decide(false)">继续编辑</ElButton><ElButton type="primary" @click="decide(true)">清空并继续</ElButton></template></ElDialog>
  </section>
@@ -159,8 +165,8 @@ onBeforeUnmount(() => {
   .agent-test-environment { min-width: 44px; justify-content: center; padding-inline: 0; }
 }
 @media (max-width: 540px) {
-  .agent-test-modes { width: 100%; }
-  .agent-test-modes a { flex: 1; }
+  .agent-test-modes { width: 100%; flex-wrap: wrap; max-width: 100%; box-sizing: border-box; }
+  .agent-test-modes a { flex: 1 1 auto; padding: 5px 8px; font-size: 12px; gap: 4px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .agent-test-modes a, .agent-object-chevron { transition: none; }

@@ -152,7 +152,7 @@ def test_personal_provider_requests_follow_the_vendor_protocol(
     def handle(request):
         if provider_id == "anthropic":
             assert request.headers["x-api-key"] == PERSONAL
-            assert request.headers["anthropic-version"] == "2026-10-21"
+            assert request.headers["anthropic-version"] == "2023-06-01"
             assert "authorization" not in request.headers
         else:
             assert request.headers["authorization"] == f"Bearer {PERSONAL}"
@@ -234,26 +234,35 @@ def test_manual_model_catalog_only_falls_back_on_unavailable_metadata(context, m
 
     monkeypatch.undo()
     monkeypatch.setattr(httpx, "HTTPTransport", lambda **_: httpx.MockTransport(metadata))
-    body = ConnectionChange(api_key=ROTATED, provider="阿里云百炼", expected_generation=1)
+    body = ConnectionChange(api_key=ROTATED, provider="阿里云百炼", expected_generation=0)
     status = 401
     with pytest.raises(AgentError) as exc:
         context.service.connect(context.owner, body)
     assert exc.value.code == "hosted_provider_credential"
-    assert context.service.overview(context.owner)["connection"]["generation"] == 1
+    assert [row["provider"] for row in context.service.overview(context.owner)["connections"]] == [
+        "deepseek"
+    ]
     status = 405
     result = context.service.connect(context.owner, body)
     assert result["provider"] == "dashscope" and result["catalog"] == "manual"
     assert result["models"] == [] and ROTATED not in json.dumps(result)
     version = context.service.publish(
         context.owner,
-        PublishVersion(name="合成用例", model="qwen-plus", system_prompt="Respond briefly."),
+        PublishVersion(
+            name="合成用例",
+            model="qwen-plus",
+            provider="dashscope",
+            system_prompt="Respond briefly.",
+        ),
     )
     assert version["provider"] == "dashscope" and version["runnable"]
-    assert not context.service.detail(context.owner, context.version["id"])["runnable"]
+    assert context.service.detail(context.owner, context.version["id"])["runnable"]
     with pytest.raises(AgentError) as secret:
         context.service.publish(
             context.owner,
-            PublishVersion(name="误填", model=ROTATED, system_prompt="Respond briefly."),
+            PublishVersion(
+                name="误填", model=ROTATED, provider="dashscope", system_prompt="Respond briefly."
+            ),
         )
     assert secret.value.code == "hosted_sensitive_text"
 
@@ -404,11 +413,11 @@ def context(monkeypatch):
         )
         provider_calls = []
 
-        def available(key, operator_id="deepseek"):
+        def available(key, operator_id="deepseek", **_kw):
             assert key in (PERSONAL, ROTATED)
             return [{"deepseek": "deepseek-test", "anthropic": "claude-sonnet-test"}[operator_id]]
 
-        def complete(key, version, messages, timeout):
+        def complete(key, version, messages, timeout, **_kw):
             assert key in (PERSONAL, ROTATED)
             assert key not in str(messages) and PLATFORM not in str(messages)
             assert version["model_requested"] == {
@@ -500,7 +509,7 @@ def test_quick_test_is_owner_scoped_and_reuses_its_version_without_platform_appr
 def test_owned_key_rotation_and_original_unknown_receipt(context):
     c = context
     with Session(c.engine) as db:
-        row = db.get(HostedConnection, c.owner)
+        row = db.get(HostedConnection, (c.owner, "deepseek"))
         assert PERSONAL not in row.ciphertext and row.generation == 1
     assert c.service.overview(c.second)["versions"] == []
     with pytest.raises(AgentError, match="找不到"):
@@ -596,10 +605,11 @@ def test_trial_same_approved_plan_runs_once_and_persists_rule_evidence(context):
         db.get(User, c.owner).model_calls_enabled = False
         db.get(ModelCallPolicy, 1).enabled = False
     c.service.connect(
-        c.owner, ConnectionChange(api_key=ROTATED, provider="anthropic", expected_generation=1)
+        c.owner, ConnectionChange(api_key=ROTATED, provider="anthropic", expected_generation=0)
     )
     c.version = c.service.quick_test(
-        c.owner, QuickTestVersion(model="claude-sonnet-test", expected_generation=2)
+        c.owner,
+        QuickTestVersion(model="claude-sonnet-test", provider="anthropic", expected_generation=1),
     )
     case = private_case(c, "输出 JSON")
     visible = WorkbenchService(c.engine, c.settings)
@@ -652,6 +662,26 @@ def test_trial_same_approved_plan_runs_once_and_persists_rule_evidence(context):
     assert len(c.calls) == 1
     with Session(c.engine) as db:
         assert list(db.scalars(select(AssertionResult.verdict))) == ["passed", "passed"]
+
+    from app.copilot.execution_analysis import execution_evidence
+    from app.reports.service import ReportService
+
+    reports = ReportService(c.engine, c.settings)
+    comparison = reports.comparison(c.owner, first["run_id"], first["run_id"])
+    assert comparison["conditions_match"], comparison["checks"]
+    assert comparison["reliability_rate_delta"] == 0.0
+    with Session(c.engine) as db, db.begin():
+        db.get(User, c.owner).role = "operator"
+    analysis = execution_evidence(c.engine, c.owner, first["run_id"], identifier)
+    assert analysis["complete"], analysis["gaps"]
+    assert analysis["business"] == {
+        "kind": "hosted",
+        "status": "not_applicable",
+        "turns": 1,
+        "received": 1,
+        "unknown": 0,
+    }
+    assert len(c.calls) == 1
 
 
 @INTEGRATION

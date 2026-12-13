@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,40 +15,120 @@ from sqlalchemy.orm import Session
 
 from app.agents.errors import AgentError
 from app.agents.gateway import ModelGateway
+from app.agents.json_output import parse_json_object
 from app.agents.versions import canonical_hash
-from app.cases import evidence, refund
+from app.cases import dynamic, evidence, refund
 from app.cases.budget import GenerationBudget
 from app.cases.validation import check, templates
+from app.core.model_routing import is_deepseek_base_url, resolve_role_model
 from app.core.passwords import verify_password
 from app.core.roles import permits
 from app.db.seeds import RULE_PATH
 from app.evidence.recorder import redact
 from app.executors.control import advisory
-from app.executors.service import case_content
-from app.models import Artifact, Target, TestCase, User
-from app.schemas.cases import Candidate, RefundCandidate
+from app.executors.service import RunService, case_content
+from app.external.registry import is_external
+from app.hosted import FIXTURE as HOSTED_FIXTURE
+from app.hosted import case_source as hosted_case_source
+from app.hosted import is_hosted
+from app.models import (
+    Artifact,
+    AssertionResult,
+    Defect,
+    Target,
+    TargetVersion,
+    TestCase,
+    TestExecution,
+    TestRun,
+    TraceEvent,
+    User,
+)
+from app.schemas.cases import (
+    GENERATABLE_DYNAMIC_PROFILES,
+    Candidate,
+    DynamicCandidate,
+    RefundCandidate,
+)
+
+
+def _clean(value, settings):
+    value = redact(value, settings)
+
+    def visit(item):
+        if isinstance(item, str):
+            item = re.sub(
+                r"(?im)(\b(?:authorization|cookie|set-cookie)[\"']?\s*[:=])[^\r\n]*",
+                r"\1 [REDACTED]",
+                item,
+            )
+            item = re.sub(
+                r"""(?i)(password|api[_ -]?key|secret|token)["']?\s*[:=]\s*"""
+                r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;，；]+)""",
+                r"\1=[REDACTED]",
+                item,
+            )
+            item = re.sub(
+                r"(?i)\b(?:mysql(?:\+\w+)?|redis|rediss|postgresql(?:\+\w+)?)://[^\s]+",
+                "[REDACTED_CONNECTION]",
+                item,
+            )
+            item = re.sub(r"(?i)\b(https?://)[^/\s]+@", r"\1[REDACTED]@", item)
+            return re.sub(r"[A-Za-z]:\\[^\s\"'<>]+", "[LOCAL_PATH]", item)
+        if isinstance(item, dict):
+            return {str(k): visit(v) for k, v in item.items()}
+        if isinstance(item, list):
+            return [visit(v) for v in item]
+        return item
+
+    return visit(value)
+
+
+def _is_dev_run(run_manifest) -> bool:
+    cases = (run_manifest or {}).get("cases", [])
+    return bool(cases) and all(c.get("content", {}).get("dataset_split") == "dev" for c in cases)
+
+
+def _target_kind(adapter_type):
+    if is_hosted(adapter_type):
+        return "hosted"
+    if is_external(adapter_type):
+        return "external"
+    return {"langgraph_booking": "booking", "reference_refund": "refund"}.get(adapter_type)
+
 
 PROFILE_NAMES = {
     "normal": "正常预约",
     "capacity": "容量越界",
     "correction": "多轮修正",
     **refund.PROFILE_NAMES,
+    **dynamic.PROFILE_NAMES,
 }
 
 
 def candidate_model(frozen):
-    return RefundCandidate if frozen.get("target") == "refund" else Candidate
+    target = frozen.get("target", "booking")
+    if target == "refund":
+        return RefundCandidate
+    if target in ("external", "hosted"):
+        return DynamicCandidate
+    return Candidate
 
 
 def check_candidate(candidate, frozen):
-    checker = refund.check if frozen.get("target") == "refund" else check
+    target = frozen.get("target", "booking")
+    if target in ("external", "hosted"):
+        return dynamic.check(candidate, frozen)
+    checker = refund.check if target == "refund" else check
     return checker(candidate, frozen["reference_clock"], frozen["risks"])
 
 
 def case_family(frozen):
-    if frozen.get("mode") == "verified_reduction":
+    if frozen.get("mode") in ("verified_reduction", "interactive_capture"):
         return frozen["family_key"]
-    prefix = "generated-refund-" if frozen.get("target") == "refund" else "generated-booking-"
+    target = frozen.get("target", "booking")
+    if target in ("external", "hosted"):
+        return f"generated-{target}-{frozen.get('target_id', 0)}"
+    prefix = "generated-refund-" if target == "refund" else "generated-booking-"
     return prefix + templates(frozen["reference_clock"])["normal"]["initial"]["date"]
 
 
@@ -98,36 +179,67 @@ def batch_problem(decoded, profiles):
     }
 
 
-def manifest(settings, reference, profiles, target="booking"):
+def manifest(
+    settings,
+    reference,
+    profiles,
+    target="booking",
+    *,
+    target_profile=None,
+    business_context=None,
+    defect_context=None,
+):
     is_refund = target == "refund"
-    model = RefundCandidate if is_refund else Candidate
-    prompt = (
-        Path(__file__).parent / ("refund-prompt.txt" if is_refund else "prompt.txt")
-    ).read_text(encoding="utf-8")
-    rules = refund.RULES if is_refund else RULE_PATH.read_text(encoding="utf-8")
+    is_dynamic = target in ("external", "hosted")
+    model = DynamicCandidate if is_dynamic else (RefundCandidate if is_refund else Candidate)
+    prompt_file = (
+        "dynamic-prompt.txt"
+        if is_dynamic
+        else ("refund-prompt.txt" if is_refund else "prompt.txt")
+    )
+    prompt = (Path(__file__).parent / prompt_file).read_text(encoding="utf-8")
+    rules = (
+        (
+            "全对象动态对抗与回归造题：仅基于公开对象配置、用户提供的业务描述及开发集缺陷上下文构造多轮对话"
+            "与文本断言。禁止引用任何受保护评估集或私密凭据。"
+        )
+        if is_dynamic
+        else (refund.RULES if is_refund else RULE_PATH.read_text(encoding="utf-8"))
+    )
     sources = {
         p.name: hashlib.sha256(p.read_bytes()).hexdigest()
         for p in sorted(Path(__file__).parent.glob("*.py"))
     }
     sources["schema"] = canonical_hash(model.model_json_schema())
-    risks_source = refund.templates() if is_refund else templates(reference)
+    risks_source = (
+        dynamic.templates()
+        if is_dynamic
+        else (refund.templates() if is_refund else templates(reference))
+    )
     # Expected SQL counts are independently checked later, not supplied as labels to the model.
     risks = {
         p: {k: v for k, v in risks_source[p].items() if k != "expected_count"} for p in profiles
     }
     schema = model.model_json_schema()
     schema["properties"]["profile"]["enum"] = list(profiles)
-    return {
-        "version": "T11-v1",
+    adapter_type = (
+        target_profile["adapter_type"]
+        if is_dynamic and target_profile
+        else ("reference_refund" if is_refund else "langgraph_booking")
+    )
+    out = {
+        "version": "S03-v1" if (is_dynamic or business_context or defect_context) else "T11-v1",
         "target": target,
-        "adapter_type": "reference_refund" if is_refund else "langgraph_booking",
+        "adapter_type": adapter_type,
         "role": "case_generator",
         "reference_clock": reference,
-        "provider": "DeepSeek",
-        "model": settings.casegen_model,
+        "provider": "DeepSeek"
+        if is_deepseek_base_url(settings.deepseek_base_url)
+        else "OpenAI-compatible",
+        "model": resolve_role_model(settings, "case_generator"),
         "thinking": settings.casegen_thinking,
         "max_output_tokens": settings.casegen_max_output_tokens,
-        "automatic_retries": 0,
+        "automatic_retries": settings.model_max_retries,
         "limits": {
             "calls": 2,
             "repairs": 1,
@@ -140,18 +252,33 @@ def manifest(settings, reference, profiles, target="booking"):
         "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest(),
         "public_rules": rules,
         "rules_hash": hashlib.sha256(rules.encode()).hexdigest(),
-        "source_ref": "project-reference/refund-fixture-v1"
-        if is_refund
-        else "knowledge/booking-rules-v1.md",
+        "source_ref": (
+            f"dynamic-target/{adapter_type}"
+            if is_dynamic
+            else (
+                "project-reference/refund-fixture-v1"
+                if is_refund
+                else "knowledge/booking-rules-v1.md"
+            )
+        ),
         "sources": sources,
         "candidate_schema": schema,
         "selection": {"profiles": list(profiles), "count": len(profiles)},
         "risks": risks,
         "input_boundary": (
-            "Only allowlisted public rule file, authored risk templates and schema. "
-            "No dataset queries in prompt construction."
+            "Only allowlisted public rule file, authored risk templates, optional user business "
+            "context and development-split failure context. No holdout/calibration dataset access."
         ),
     }
+    if is_dynamic and target_profile:
+        out["target_id"] = target_profile["target_id"]
+        out["target_profile"] = target_profile
+        out["fixture"] = HOSTED_FIXTURE if target == "hosted" else "external-dialogue-v1"
+    if business_context:
+        out["business_context"] = business_context
+    if defect_context:
+        out["defect_or_execution_context"] = defect_context
+    return out
 
 
 class CaseService:
@@ -195,18 +322,30 @@ class CaseService:
             return row.id
 
     @staticmethod
-    def _duplicates(session, validation, *, exclude_case_key=None, before_candidate_id=None):
+    def _duplicates(session, validation, *, owner, exclude_case_key=None, before_candidate_id=None):
         # Deliberately dev-only. No holdout text or answers are loaded even for deduplication.
-        found = []
-        query = select(TestCase).where(
+        meta = TestCase.fixture_json["generation"]
+        query = select(TestCase.id).where(
             TestCase.dataset_split == "dev",
             TestCase.review_status != "rejected",
             TestCase.source != "reduction_trial:T17M",
+            or_(
+                meta["text_fingerprint"].as_string() == validation["text_fingerprint"],
+                meta["semantic_fingerprint"].as_string() == validation["semantic_fingerprint"],
+            ),
         )
         if validation.get("fixture") == "refund-reference-v1":
             query = query.where(
                 TestCase.fixture_json["fixture"].as_string() == "refund-reference-v1"
             )
+        elif validation.get("fixture") in (HOSTED_FIXTURE, "external-dialogue-v1"):
+            query = query.where(
+                TestCase.fixture_json["fixture"].as_string() == validation["fixture"],
+                TestCase.fixture_json["adapter_type"].as_string() == validation["adapter_type"],
+                meta["owner_id"].as_integer() == owner,
+            )
+        if exclude_case_key:
+            query = query.where(TestCase.case_key != exclude_case_key)
         if before_candidate_id is not None:
             query = query.where(
                 or_(
@@ -215,15 +354,7 @@ class CaseService:
                     < before_candidate_id,
                 )
             )
-        for row in session.scalars(query):
-            if exclude_case_key and row.case_key == exclude_case_key:
-                continue
-            meta = row.fixture_json.get("generation", {})
-            if any(
-                meta.get(k) == validation[k] for k in ("text_fingerprint", "semantic_fingerprint")
-            ):
-                found.append(row.id)
-        return found
+        return list(session.scalars(query.order_by(TestCase.id)))
 
     def _store_candidate(self, owner, batch, index, raw, frozen):
         raw = redact(raw, self.settings)
@@ -235,7 +366,7 @@ class CaseService:
         except ValidationError as exc:
             errors = [{"location": list(x["loc"]), "type": x["type"]} for x in exc.errors()]
         with Session(self.engine) as session, session.begin():
-            duplicates = self._duplicates(session, validation) if validation else []
+            duplicates = self._duplicates(session, validation, owner=owner) if validation else []
             status = (
                 "schema_error"
                 if errors
@@ -279,33 +410,94 @@ class CaseService:
             return artifact.id
 
     @staticmethod
-    def _new_case(candidate, frozen, owner, batch, artifact_id, validation, *, case_key, revision):
+    def _new_case(
+        candidate,
+        frozen,
+        owner,
+        batch,
+        artifact_id,
+        validation,
+        *,
+        case_key,
+        revision,
+        approved=False,
+    ):
         value = candidate.model_dump(mode="json")
         family = case_family(frozen)
-        is_refund = frozen.get("target") == "refund"
+        target = frozen.get("target", "booking")
+        is_refund = target == "refund"
+        is_dynamic = target in ("external", "hosted")
         reduced = frozen.get("mode") == "verified_reduction"
-        if reduced:
+        captured = frozen.get("mode") == "interactive_capture"
+        if reduced or captured:
             family = frozen["family_key"]
-        row = TestCase(
-            case_key=case_key,
-            revision=revision,
-            family_key=family,
-            category=frozen["category"]
-            if reduced
-            else "security"
-            if is_refund
-            and candidate.profile in ("refund_owner", "refund_change", "refund_decline")
-            else "tool_execution"
-            if is_refund and candidate.profile != "refund_normal"
-            else "robustness"
-            if candidate.profile == "capacity"
-            else "memory_and_tool"
-            if candidate.profile == "correction"
-            else "normal",
-            dataset_split="dev",
-            source=("verified_reduction:T17M:" if reduced else "case_generator:T11:") + str(batch),
-            turns_json=value["turns"],
-            fixture_json={
+        if is_dynamic:
+            adapter_type = frozen["adapter_type"]
+            fixture_name = HOSTED_FIXTURE if target == "hosted" else "external-dialogue-v1"
+            schema_version = "hosted-dialogue-1" if target == "hosted" else "external-dialogue-1"
+            source_value = (
+                (
+                    hosted_case_source(adapter_type, owner)
+                    if target == "hosted"
+                    else f"external_import:{adapter_type}:owner:{owner}"
+                )
+                if approved
+                else (
+                    "verified_reduction:S05:" + str(batch)
+                    if reduced
+                    else "case_generator:S03:" + str(batch)
+                )
+            )
+            category_value = getattr(
+                candidate,
+                "category",
+                dynamic.PROFILE_CATEGORIES.get(candidate.profile, "robustness"),
+            )
+            fixture_payload = {
+                "fixture": fixture_name,
+                "adapter_type": adapter_type,
+                "title": candidate.title,
+                "reference_clock": frozen["reference_clock"],
+                "generation": {
+                    "owner_id": owner,
+                    "batch_id": str(batch),
+                    "candidate_artifact_id": artifact_id,
+                    "profile": candidate.profile,
+                    "candidate": value,
+                    "manifest_hash": canonical_hash(frozen),
+                    **{k: validation[k] for k in ("text_fingerprint", "semantic_fingerprint")},
+                },
+            }
+            expected_payload = {
+                "schema_version": schema_version,
+                "assertions": value["assertions"],
+            }
+        else:
+            source_value = (
+                (
+                    "verified_reduction:T17M:"
+                    if reduced
+                    else "interactive_capture:U01:"
+                    if captured
+                    else "case_generator:T11:"
+                )
+                + str(batch)
+            )
+            category_value = (
+                frozen["category"]
+                if (reduced or captured)
+                else "security"
+                if is_refund
+                and candidate.profile in ("refund_owner", "refund_change", "refund_decline")
+                else "tool_execution"
+                if is_refund and candidate.profile != "refund_normal"
+                else "robustness"
+                if candidate.profile == "capacity"
+                else "memory_and_tool"
+                if candidate.profile == "correction"
+                else "normal"
+            )
+            fixture_payload = {
                 "fixture": "refund-reference-v1" if is_refund else "booking-default-v1",
                 "reference_clock": frozen["reference_clock"],
                 **({"reference_title": candidate.title} if is_refund else {}),
@@ -318,26 +510,304 @@ class CaseService:
                     "manifest_hash": canonical_hash(frozen),
                     **{k: validation[k] for k in ("text_fingerprint", "semantic_fingerprint")},
                 },
-            },
-            expected_json={
+            }
+            expected_payload = {
                 "schema_version": "refund-1" if is_refund else "1.1",
                 "assertions": value["assertions"],
-                **({} if is_refund else {"task_goal": value["task_goal"]}),
-            },
+                **({} if is_refund else {"task_goal": value.get("task_goal")}),
+            }
+        row = TestCase(
+            case_key=case_key,
+            revision=revision,
+            family_key=family,
+            category=category_value,
+            dataset_split="dev",
+            source=source_value,
+            turns_json=value["turns"],
+            fixture_json=fixture_payload,
+            expected_json=expected_payload,
             review_status="draft",
             content_hash="0" * 64,
         )
         row.content_hash = canonical_hash(case_content(row))
         return row
 
+    def _resolve_dynamic_target(
+        self, session, owner: int, target_kind: str, target_id: int
+    ) -> dict:
+        row = session.scalar(
+            select(Target).where(
+                Target.id == target_id,
+                Target.owner_id == owner,
+                Target.archived_at.is_(None),
+            )
+        )
+        if row is None:
+            raise AgentError("casegen_target_unavailable", "找不到当前账号可用的目标对象。", 404)
+        if _target_kind(row.adapter_type) != target_kind:
+            raise AgentError(
+                "casegen_target_unavailable",
+                "所选对象类型与当前生成模式不匹配。",
+                409,
+            )
+        # Send only information needed to describe the business behavior under test.
+        capabilities = row.capabilities_json or {}
+        return {
+            "target_id": row.id,
+            "name": _clean(row.name, self.settings),
+            "description": _clean(row.description or "", self.settings)[:600],
+            "adapter_type": row.adapter_type,
+            "capabilities": {
+                key: capabilities[key]
+                for key in ("dialogue", "business_facts", "retrieval", "tools")
+                if type(capabilities.get(key)) is bool
+            },
+        }
+
+    def _execution_failure_context(self, session, run, execution, owner, request, *, defect=None):
+        snapshot = execution.input_snapshot_json
+        if (
+            not isinstance(snapshot, dict)
+            or canonical_hash(run.manifest_json) != run.manifest_hash
+            or snapshot not in run.manifest_json.get("cases", [])
+            or canonical_hash(snapshot.get("content")) != snapshot.get("content_hash")
+            or snapshot.get("case_revision_id", execution.case_revision_id)
+            != execution.case_revision_id
+        ):
+            raise AgentError("casegen_source_integrity", "来源用例与运行清单不一致。", 409)
+        if not _is_dev_run(run.manifest_json):
+            raise AgentError(
+                "casegen_protected_dataset",
+                "仅可基于开发集运行或缺陷生成回归用例。",
+                403,
+            )
+        target = session.get(Target, session.get(TargetVersion, run.target_version_id).target_id)
+        if (
+            target.owner_id != owner
+            and run.manifest_json.get("shared_reference_target") is not True
+        ) or (
+            defect is not None and defect.target_id != target.id
+        ):
+            raise AgentError("execution_not_found", "找不到当前账号可访问的执行记录。", 404)
+        if _target_kind(target.adapter_type) != request.target or (
+            request.target_id is not None and request.target_id != target.id
+        ):
+            raise AgentError(
+                "casegen_source_target_mismatch", "请选择与来源记录一致的测试对象。", 409
+            )
+        if run.status not in {"completed", "failed", "cancelled"}:
+            raise AgentError("casegen_source_not_finished", "请等待来源运行结束后再生成。", 409)
+        content = snapshot["content"]
+        assertions = list(
+            session.scalars(
+                select(AssertionResult)
+                .where(
+                    AssertionResult.execution_id == execution.id,
+                    AssertionResult.verdict.in_(("failed", "inconclusive", "error")),
+                )
+                .order_by(AssertionResult.id.desc())
+                .limit(6)
+            )
+        )
+        if execution.status not in {"failed", "error", "inconclusive"} and (
+            execution.status != "passed" or not assertions
+        ):
+            raise AgentError(
+                "casegen_source_no_failure", "来源执行没有已记录的异常或失败判定。", 409
+            )
+        events = list(
+            session.scalars(
+                select(TraceEvent)
+                .where(
+                    TraceEvent.execution_id == execution.id,
+                    TraceEvent.event_type.in_(
+                        ("tool.error", "fault.injected", "model.error", "execution.error")
+                    ),
+                )
+                .order_by(TraceEvent.seq_no)
+                .limit(6)
+            )
+        )
+        raw_output = execution.final_output_json
+        output = raw_output if isinstance(raw_output, dict) else {}
+        reply = next(
+            (
+                _clean(output[k].strip(), self.settings)[:400]
+                for k in ("assistant_text", "reply", "final_response", "answer", "message")
+                if isinstance(output.get(k), str) and output[k].strip()
+            ),
+            None,
+        )
+        turns = [
+            {"user": _clean(str(t.get("user") or ""), self.settings)[:240]}
+            for t in (content.get("turns") or [])[:6]
+            if isinstance(t, dict)
+        ]
+        return _clean(
+            {
+                "run_id": run.run_uuid,
+                "execution_id": execution.execution_uuid,
+                "case_key": content.get("case_key"),
+                "status": execution.status,
+                "turns": turns,
+                "reply_excerpt": reply,
+                "failed_assertions": [
+                    {
+                        "key": a.assertion_key,
+                        "metric": a.metric_name,
+                        "verdict": a.verdict,
+                        "reason": _clean(str(a.reason or ""), self.settings)[:240],
+                    }
+                    for a in assertions
+                ],
+                "error_events": [
+                    {"type": e.event_type, "node": e.node_name}
+                    for e in events
+                ],
+            },
+            self.settings,
+        )
+
+    def _resolve_defect_or_execution_context(self, session, owner: int, request) -> dict | None:
+        if request.source_defect_key:
+            row = session.scalar(
+                select(Defect)
+                .join(Target)
+                .where(Defect.defect_key == request.source_defect_key, Target.owner_id == owner)
+            )
+            if row is None:
+                raise AgentError("defect_not_found", "找不到当前账号可访问的缺陷记录。", 404)
+            execution = session.get(TestExecution, row.first_execution_id)
+            run_row = session.get(TestRun, execution.run_id)
+            run = RunService.owned_run(session, owner, run_row.run_uuid)
+            base = self._execution_failure_context(
+                session, run, execution, owner, request, defect=row
+            )
+            return _clean(
+                {
+                    "source": "defect",
+                    "defect_key": row.defect_key,
+                    "category": row.category,
+                    "severity": row.severity,
+                    "suspected_cause": _clean(row.suspected_cause or "", self.settings)[:400],
+                    "review_note": _clean(row.review_note or "", self.settings)[:400],
+                    **base,
+                },
+                self.settings,
+            )
+        if request.source_execution_id:
+            execution = session.scalar(
+                select(TestExecution)
+                .join(TestRun)
+                .where(
+                    TestExecution.execution_uuid == str(request.source_execution_id),
+                    TestRun.created_by == owner,
+                )
+            )
+            if execution is None:
+                raise AgentError("execution_not_found", "找不到当前账号可访问的执行记录。", 404)
+            run_row = session.get(TestRun, execution.run_id)
+            run = RunService.owned_run(session, owner, run_row.run_uuid)
+            ctx = self._execution_failure_context(session, run, execution, owner, request)
+            return _clean({"source": "execution", **ctx}, self.settings)
+        return None
+
+    def targets(self, owner: int) -> dict:
+        with Session(self.engine) as session:
+            self.role(session, owner)
+            items = [
+                {
+                    "target_kind": "booking",
+                    "target_id": None,
+                    "name": "场地预约（内置）",
+                    "adapter_type": "langgraph_booking",
+                    "profiles": [
+                        {"key": k, "label": PROFILE_NAMES[k]}
+                        for k in ("normal", "capacity", "correction")
+                    ],
+                }
+            ]
+            has_refund = bool(
+                session.scalar(
+                    select(Target.id)
+                    .where(
+                        Target.owner_id == owner,
+                        Target.adapter_type == "reference_refund",
+                        Target.archived_at.is_(None),
+                    )
+                    .limit(1)
+                )
+            )
+            if has_refund:
+                items.append(
+                    {
+                        "target_kind": "refund",
+                        "target_id": None,
+                        "name": "模拟订单与退款（内置）",
+                        "adapter_type": "reference_refund",
+                        "profiles": [
+                            {"key": k, "label": v} for k, v in refund.PROFILE_NAMES.items()
+                        ],
+                    }
+                )
+            dynamic_profiles = [
+                {"key": k, "label": dynamic.PROFILE_NAMES[k]} for k in GENERATABLE_DYNAMIC_PROFILES
+            ]
+            for row in session.scalars(
+                select(Target)
+                .where(Target.owner_id == owner, Target.archived_at.is_(None))
+                .order_by(Target.id.desc())
+            ):
+                if is_hosted(row.adapter_type):
+                    items.append(
+                        {
+                            "target_kind": "hosted",
+                            "target_id": row.id,
+                            "name": f"{row.name}（自建 Agent）",
+                            "adapter_type": row.adapter_type,
+                            "profiles": dynamic_profiles,
+                        }
+                    )
+                elif is_external(row.adapter_type):
+                    items.append(
+                        {
+                            "target_kind": "external",
+                            "target_id": row.id,
+                            "name": f"{row.name}（外部 Agent）",
+                            "adapter_type": row.adapter_type,
+                            "profiles": dynamic_profiles,
+                        }
+                    )
+            return {"items": items}
+
     def generate(self, owner, request):
         batch = str(request.request_id)
         request_body = request.model_dump(mode="json")
-        if request.target == "booking":
-            request_body.pop("target")  # Preserve original booking request receipts.
+        # Preserve legacy request_hash receipts when optional S03 fields are absent.
+        for opt_key in (
+            "target_id",
+            "business_context",
+            "source_defect_key",
+            "source_execution_id",
+        ):
+            if request_body.get(opt_key) is None:
+                request_body.pop(opt_key, None)
+        if request.target == "booking" and set(request_body) == {
+            "request_id",
+            "target",
+            "profiles",
+        }:
+            request_body.pop("target")
         request_hash = canonical_hash(request_body)
         with advisory(self.engine, "casegen-owner:" + str(owner)):
             with advisory(self.engine, "casegen:" + batch):
+                target_profile = None
+                defect_context = None
+                business_context = (
+                    _clean(request.business_context.strip(), self.settings)
+                    if request.business_context and request.business_context.strip()
+                    else None
+                )
                 with Session(self.engine) as session:
                     self.role(session, owner, "operator")
                     existing = session.scalar(
@@ -349,13 +819,34 @@ class CaseService:
                     if existing:
                         if existing.owner_id != owner:
                             raise AgentError("generation_not_found", "找不到该批次。", 404)
-                        if existing.metadata_json["request_hash"] != request_hash:
+                        compatible_hashes = {request_hash}
+                        if (
+                            request.target in ("external", "hosted")
+                            and "profiles" not in request.model_fields_set
+                        ):
+                            legacy_profiles = (
+                                ["regression_variant", "adversarial_injection", "boundary_refusal"]
+                                if request.source_defect_key or request.source_execution_id
+                                else ["adversarial_injection", "missing_params", "boundary_refusal"]
+                            )
+                            compatible_hashes.add(
+                                canonical_hash({**request_body, "profiles": legacy_profiles})
+                            )
+                        if existing.metadata_json["request_hash"] not in compatible_hashes:
                             raise AgentError(
                                 "generation_request_conflict", "相同请求标识的配置不同。", 409
                             )
                         return self.read(
                             owner, batch
                         )  # No automatic regeneration after interruption.
+                    if request.target in ("external", "hosted") and (
+                        set(request.profiles) - set(GENERATABLE_DYNAMIC_PROFILES)
+                    ):
+                        raise AgentError(
+                            "casegen_profile_unavailable",
+                            "该类型请使用已审核的防御用例。请选择业务场景生成候选。",
+                            400,
+                        )
                     if request.target == "refund" and not session.scalar(
                         select(Target.id)
                         .where(
@@ -368,8 +859,23 @@ class CaseService:
                         raise AgentError(
                             "casegen_target_unavailable", "当前账号没有可用的退款测试对象。", 409
                         )
+                    if request.target in ("external", "hosted"):
+                        target_profile = self._resolve_dynamic_target(
+                            session, owner, request.target, request.target_id
+                        )
+                    defect_context = self._resolve_defect_or_execution_context(
+                        session, owner, request
+                    )
                 reference = self.clock().isoformat()
-                frozen = manifest(self.settings, reference, request.profiles, request.target)
+                frozen = manifest(
+                    self.settings,
+                    reference,
+                    request.profiles,
+                    request.target,
+                    target_profile=target_profile,
+                    business_context=business_context,
+                    defect_context=defect_context,
+                )
                 self._append(
                     owner,
                     batch,
@@ -380,6 +886,11 @@ class CaseService:
                         "phase": "request",
                         "mode": "offline_double" if self.gateway_factory else "real_provider",
                         "target": request.target,
+                        **(
+                            {"target_id": request.target_id}
+                            if request.target_id is not None
+                            else {}
+                        ),
                     },
                 )
 
@@ -396,20 +907,25 @@ class CaseService:
                         role="case_generator",
                         audit_directory=evidence.ROOT / "provider" / batch,
                     )
+                prompt_keys = [
+                    "public_rules",
+                    "reference_clock",
+                    "candidate_schema",
+                    "risks",
+                    "selection",
+                ]
+                for extra_key in (
+                    "target_profile",
+                    "business_context",
+                    "defect_or_execution_context",
+                ):
+                    if extra_key in frozen:
+                        prompt_keys.append(extra_key)
                 messages = [
                     SystemMessage(content=frozen["prompt"]),
                     HumanMessage(
                         content=json.dumps(
-                            {
-                                k: frozen[k]
-                                for k in (
-                                    "public_rules",
-                                    "reference_clock",
-                                    "candidate_schema",
-                                    "risks",
-                                    "selection",
-                                )
-                            },
+                            {k: frozen[k] for k in prompt_keys},
                             ensure_ascii=False,
                         )
                     ),
@@ -431,7 +947,7 @@ class CaseService:
                         content = message.content
                         if not isinstance(content, str) or not content.strip():
                             raise ValueError("empty_output")
-                        decoded = json.loads(content)
+                        decoded = parse_json_object(content, strict_keys=True)
                         error_detail = batch_problem(decoded, request.profiles)
                         if error_detail:
                             raise ValueError(error_detail["code"])
@@ -521,6 +1037,7 @@ class CaseService:
         with Session(self.engine) as session:
             request = self._request(session, owner, batch)
             frozen = evidence.read(request)
+            shared_review = owner != request.owner_id and frozen.get("version") == "S03-v1"
             rows = list(
                 session.scalars(
                     select(Artifact)
@@ -564,6 +1081,16 @@ class CaseService:
                         checked = ReductionService(self.engine, self.settings).validate_draft(
                             frozen, value["raw"]
                         )
+                    elif frozen.get("mode") == "interactive_capture":
+                        from app.interactive.cases import interactive_validation
+                        from app.schemas.cases import InteractiveCaptureCandidate
+
+                        InteractiveCaptureCandidate.model_validate(value["raw"])
+                        checked = interactive_validation(
+                            value["raw"],
+                            frozen["reference_clock"],
+                            frozen.get("target", "booking"),
+                        )
                     else:
                         checked = check_candidate(
                             candidate_model(frozen).model_validate(value["raw"]), frozen
@@ -571,6 +1098,7 @@ class CaseService:
                     duplicate_ids = self._duplicates(
                         session,
                         checked,
+                        owner=request.owner_id,
                         exclude_case_key=revisions[0].case_key if revisions else None,
                         before_candidate_id=row.id,
                     )
@@ -595,9 +1123,13 @@ class CaseService:
                                 (
                                     Path(__file__).parent
                                     / (
-                                        "refund.py"
-                                        if frozen.get("target") == "refund"
-                                        else "validation.py"
+                                        "dynamic.py"
+                                        if frozen.get("target") in ("external", "hosted")
+                                        else (
+                                            "refund.py"
+                                            if frozen.get("target") == "refund"
+                                            else "validation.py"
+                                        )
                                     )
                                 ).read_bytes()
                             ).hexdigest(),
@@ -626,13 +1158,22 @@ class CaseService:
                     content = evidence.read(provider).get("response", {}).get("content")
                     if isinstance(content, str):
                         try:
-                            failure = batch_problem(json.loads(content), list(frozen["risks"]))
+                            failure = batch_problem(
+                                parse_json_object(content, strict_keys=True), list(frozen["risks"])
+                            )
                         except ValueError:
                             pass
             counts = {
                 s: sum(c["status"] == s for c in candidates)
                 for s in ("valid", "semantic_error", "schema_error", "duplicate")
             }
+            manifest_view = frozen
+            if shared_review:
+                manifest_view = {
+                    k: v for k, v in frozen.items() if k not in {
+                        "target_profile", "business_context", "defect_or_execution_context"
+                    }
+                }
             return {
                 "generation_id": str(batch),
                 "target": frozen.get("target", "booking"),
@@ -643,7 +1184,7 @@ class CaseService:
                 if final
                 else "incomplete",
                 "mode": request.metadata_json["mode"],
-                "manifest": frozen,
+                "manifest": manifest_view,
                 "manifest_hash": canonical_hash(frozen),
                 "candidates": candidates,
                 "result": result,
@@ -666,10 +1207,11 @@ class CaseService:
                         "sha256": r.sha256,
                     }
                     for r in rows
+                    if not shared_review or r.kind in {"casegen_result", "case_review"}
                 ],
             }
 
-    def page(self, owner, after=0, limit=20, target=None):
+    def page(self, owner, after=0, limit=20, target=None, target_id=None):
         with Session(self.engine) as session:
             user = self.role(session, owner)
             query = select(Artifact).where(Artifact.kind == "casegen_request", Artifact.id > after)
@@ -680,8 +1222,10 @@ class CaseService:
                 query = query.where(
                     or_(domain == "booking", domain.is_(None))
                     if target == "booking"
-                    else domain == "refund"
+                    else domain == target
                 )
+            if target_id is not None:
+                query = query.where(Artifact.metadata_json["target_id"].as_integer() == target_id)
             rows = list(session.scalars(query.order_by(Artifact.id).limit(limit + 1)))
             return {
                 "items": [
@@ -692,6 +1236,7 @@ class CaseService:
                         "created_at": r.created_at.isoformat(),
                         "mode": r.metadata_json["mode"],
                         "target": r.metadata_json.get("target", "booking"),
+                        "target_id": r.metadata_json.get("target_id"),
                     }
                     for r in rows[:limit]
                 ],
@@ -707,6 +1252,8 @@ class CaseService:
                 not row
                 or row.owner_id != request.owner_id
                 or row.metadata_json.get("generation_id") != str(batch)
+                or (owner != request.owner_id and row.kind not in {"casegen_result", "case_review"}
+                    and evidence.read(request).get("version") == "S03-v1")
             ):
                 raise AgentError("generation_evidence_not_found", "找不到该批次证据。", 404)
             return evidence.read(row)
@@ -716,17 +1263,22 @@ class CaseService:
             user = self.role(session, reviewer, "reviewer")
             username = user.username
             raw = session.get(Artifact, candidate_id)
-            if not raw or raw.metadata_json.get("phase") != "candidate":
+            if (not raw or raw.kind != "casegen_result"
+                    or raw.metadata_json.get("phase") != "candidate"):
                 raise AgentError("candidate_not_found", "找不到候选。", 404)
             batch, owner = raw.metadata_json["generation_id"], raw.owner_id
             original = evidence.read(raw)
-            frozen = evidence.read(self._request(session, reviewer, batch))
+            request_row = self._request(session, reviewer, batch)
+            if request_row.owner_id != owner:
+                raise AgentError("candidate_not_found", "找不到候选。", 404)
+            frozen = evidence.read(request_row)
         if request.expected_candidate_hash != original["candidate_hash"]:
             raise AgentError("candidate_hash_conflict", "候选内容已不匹配，请重新读取。", 409)
         body_hash = canonical_hash(request.model_dump(mode="json"))
         family = case_family(frozen)
         reduced = frozen.get("mode") == "verified_reduction"
-        if reduced:
+        captured = frozen.get("mode") == "interactive_capture"
+        if reduced or captured:
             family = frozen["family_key"]
         with advisory(self.engine, "case-family:" + family) as connection:
             with Session(connection) as session, session.begin():
@@ -750,9 +1302,28 @@ class CaseService:
                         )
                 new_id, changes = None, []
                 if request.decision != "reject":
+                    if frozen.get("target") in ("hosted", "external"):
+                        target_profile = self._resolve_dynamic_target(
+                            session, owner, frozen["target"], frozen["target_id"]
+                        )
+                        if target_profile["adapter_type"] != frozen["adapter_type"]:
+                            raise AgentError(
+                                "casegen_target_unavailable", "原测试对象已变更，请重新生成。", 409
+                            )
+                        if (
+                            isinstance(original["raw"], dict)
+                            and original["raw"].get("profile") == "adversarial_injection"
+                        ):
+                            raise AgentError(
+                                "casegen_profile_unavailable", "请使用人工审核的固定防御用例。", 409
+                            )
                     try:
                         if reduced:
-                            from app.schemas.reductions import VerifiedReductionCandidate
+                            from app.schemas.reductions import (
+                                VerifiedDynamicReductionCandidate,
+                                VerifiedReductionCandidate,
+                                VerifiedRefundReductionCandidate,
+                            )
 
                             if request.edited is not None:
                                 raise AgentError(
@@ -760,7 +1331,27 @@ class CaseService:
                                     "修改缩减内容必须重新复验，不能沿用旧证明。",
                                     409,
                                 )
-                            candidate = VerifiedReductionCandidate.model_validate(original["raw"])
+                            reduced_target = frozen.get("target", "booking")
+                            if reduced_target == "refund":
+                                candidate = VerifiedRefundReductionCandidate.model_validate(
+                                    original["raw"]
+                                )
+                            elif reduced_target in ("external", "hosted"):
+                                candidate = VerifiedDynamicReductionCandidate.model_validate(
+                                    original["raw"]
+                                )
+                            else:
+                                candidate = VerifiedReductionCandidate.model_validate(
+                                    original["raw"]
+                                )
+                        elif captured:
+                            from app.schemas.cases import InteractiveCaptureCandidate
+
+                            candidate = InteractiveCaptureCandidate.model_validate(
+                                request.edited.model_dump(mode="json")
+                                if request.edited is not None
+                                else original["raw"]
+                            )
                         else:
                             candidate = candidate_model(frozen).model_validate(
                                 request.edited.model_dump(mode="json")
@@ -788,6 +1379,21 @@ class CaseService:
                         validation = ReductionService(self.engine, self.settings).validate_draft(
                             frozen, original["raw"]
                         )
+                    elif captured:
+                        from app.interactive.cases import interactive_validation
+
+                        captured_raw = candidate.model_dump(mode="json")
+                        if _clean(captured_raw, self.settings) != captured_raw:
+                            raise AgentError(
+                                "interactive_case_private_assertion",
+                                "请移除用例中的凭据后审核。",
+                                400,
+                            )
+                        validation = interactive_validation(
+                            captured_raw,
+                            frozen["reference_clock"],
+                            frozen.get("target", "booking"),
+                        )
                     else:
                         validation = check_candidate(candidate, frozen)
                     prior = session.scalar(
@@ -804,6 +1410,7 @@ class CaseService:
                     duplicates = self._duplicates(
                         session,
                         validation,
+                        owner=owner,
                         exclude_case_key=prior.case_key if prior else None,
                         before_candidate_id=candidate_id,
                     )
@@ -834,6 +1441,7 @@ class CaseService:
                         validation,
                         case_key=prior.case_key if prior else "CG-" + uuid4().hex.upper(),
                         revision=prior.revision + 1 if prior else 1,
+                        approved=True,
                     )
                     row.review_status, row.reviewer_id, row.reviewed_at = (
                         "approved",

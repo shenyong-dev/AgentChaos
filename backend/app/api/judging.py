@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.security import HTTPBasicCredentials
 from redis import Redis
 from sqlalchemy.orm import Session
@@ -12,6 +12,9 @@ from sqlalchemy.orm import Session
 from app.agents.errors import AgentError
 from app.api.booking import get_booking_engine, security
 from app.core.config import get_settings
+from app.judging.assistant import DEFAULT_RUBRIC, assistant_authorization
+from app.judging.assistant.executions import AssistantExecutionService
+from app.judging.budget import dev_open_judge
 from app.judging.executions import ExecutionJudgeService
 from app.judging.service import JudgeService
 from app.schemas.common import Envelope, ErrorEnvelope
@@ -21,6 +24,7 @@ from app.schemas.judging import (
     ExecutionJudgeReview,
     HumanLabel,
     RequestID,
+    RunAssistantJudgeRequest,
     SealLabels,
 )
 
@@ -69,9 +73,83 @@ def access(request: Request, user: Identity, service: Service) -> Envelope[dict]
         value = {
             "username": account.username,
             "role": account.role,
-            "judge_enabled": service.settings.judge_allow_paid_model_calls,
+            "judge_enabled": (
+                service.settings.judge_allow_paid_model_calls or dev_open_judge(service.settings)
+            ),
         }
+    try:
+        assistant_authorization(service.settings)
+        if not service.settings.deepseek_api_key.get_secret_value():
+            raise AgentError("model_key_missing", "AI裁判的模型密钥尚未配置。", 503)
+    except AgentError as exc:
+        value.update(assistant_enabled=False, assistant_reason=exc.message)
+    else:
+        value.update(assistant_enabled=True, assistant_reason=None)
     return Envelope(data=value, request_id=request.state.request_id)
+
+
+@router.get("/rubric")
+def default_rubric(request: Request, user: Identity) -> Envelope[list]:
+    return Envelope(data=DEFAULT_RUBRIC, request_id=request.state.request_id)
+
+
+@router.get("/runs/{run_id}/assistant-summary")
+def run_assistant_summary(
+    run_id: UUID, request: Request, user: Identity, service: Service,
+    rubric_hash: Annotated[str | None, Query(pattern=r"^[0-9a-f]{64}$")] = None,
+) -> Envelope[dict]:
+    evaluator = AssistantExecutionService(service.engine, service.redis, service.settings)
+    return Envelope(
+        data=evaluator.run_assistant_summary(
+            user, run_id, rubric_hash=rubric_hash, include_latest_job=True,
+        ),
+        request_id=request.state.request_id,
+    )
+
+
+@router.post("/runs/{run_id}/assistant-evaluate")
+def run_assistant_evaluate(
+    run_id: UUID,
+    body: RunAssistantJudgeRequest,
+    request: Request,
+    user: Identity,
+    service: Service,
+) -> Envelope[dict]:
+    evaluator = AssistantExecutionService(service.engine, service.redis, service.settings)
+    return Envelope(
+        data=evaluator.evaluate_run_assistant(user, run_id, body),
+        request_id=request.state.request_id,
+    )
+
+
+@router.post("/runs/{run_id}/assistant-evaluate/async", status_code=202)
+def run_assistant_evaluate_async(
+    run_id: UUID,
+    body: RunAssistantJudgeRequest,
+    request: Request,
+    user: Identity,
+    service: Service,
+) -> Envelope[dict]:
+    evaluator = AssistantExecutionService(service.engine, service.redis, service.settings)
+    return Envelope(
+        data=evaluator.start_async_batch(user, run_id, body),
+        request_id=request.state.request_id,
+    )
+
+
+@router.get("/runs/{run_id}/assistant-jobs/{job_id}")
+def run_assistant_job_status(
+    run_id: UUID,
+    job_id: UUID,
+    request: Request,
+    user: Identity,
+    service: Service,
+) -> Envelope[dict]:
+    evaluator = AssistantExecutionService(service.engine, service.redis, service.settings)
+    return Envelope(
+        data=evaluator.get_async_batch(user, run_id, job_id),
+        request_id=request.state.request_id,
+    )
 
 
 @router.get("/calibrations")
@@ -91,7 +169,10 @@ def execution_read(
 def execution_evaluate(
     execution: UUID, body: ExecutionJudgeRequest, request: Request, user: Identity, service: Service
 ) -> Envelope[dict]:
-    evaluator = ExecutionJudgeService(service.engine, service.redis, service.settings)
+    evaluator_class = (
+        AssistantExecutionService if body.mode == "assistant" else ExecutionJudgeService
+    )
+    evaluator = evaluator_class(service.engine, service.redis, service.settings)
     return Envelope(
         data=evaluator.evaluate(user, execution, body), request_id=request.state.request_id
     )
@@ -102,6 +183,15 @@ def execution_review(
     execution: UUID, body: ExecutionJudgeReview, request: Request, user: Identity, service: Service
 ) -> Envelope[dict]:
     evaluator = ExecutionJudgeService(service.engine, service.redis, service.settings)
+    with Session(service.engine) as session:
+        JudgeService.role(session, user, "reviewer")
+    if any(
+        row.get("judge_mode") == "assistant" and row["result_hash"] == body.ai_result_hash
+        for row in evaluator.read(user, execution)["items"]
+    ):
+        raise AgentError(
+            "judge_review_requires_calibration", "此复核表适用于科研校准结果，请切换评判模式。", 409
+        )
     return Envelope(
         data=evaluator.review(user, execution, body), request_id=request.state.request_id
     )

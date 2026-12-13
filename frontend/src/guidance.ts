@@ -16,9 +16,14 @@ export const guideOpen = ref(false), guideTab = ref<'page' | 'selection' | 'next
 export const assistantOpen = ref(false)
 export const assistantHintsEnabled = ref(true)
 export const guideNotice = ref('')
+export const guideAnchorPath = ref('')
 const selection = shallowRef<{ owner: symbol; path: string; epoch: number; value?: Selection; cue?: AssistantCue }>()
 onSessionReset(() => { guideOpen.value = false; assistantOpen.value = false; selection.value = undefined })
-export function pageID(path: string): PageID { const value = path === '/hosted-agents' ? 'targets' : path.split('/')[1]; return value && value in catalog.pages ? value as PageID : 'workspace' }
+export function pageID(path: string): PageID {
+  const section = path.split('/')[1]?.toLowerCase()
+  const value = section === 'hosted-agents' ? 'targets' : section
+  return value && Object.hasOwn(catalog.pages, value) ? value as PageID : 'workspace'
+}
 export function selectedFor(path: string) { return selection.value?.path === path && selection.value.epoch === session.epoch.value ? selection.value.value : undefined }
 export function openAssistant() { guideOpen.value = false; assistantOpen.value = true }
 export function openGuide(tab: typeof guideTab.value) {

@@ -142,6 +142,7 @@ test.describe('ordinary question on narrow screens', () => {
     await page.bringToFront()
     await source.getByRole('button', { name: '收起证据' }).tap()
     await expect(source).toHaveCount(0)
+    await expect(citation).toBeFocused()
     mock.state.archive = true
     await page.reload()
     const archived = await openFox(page)

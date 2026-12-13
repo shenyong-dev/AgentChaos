@@ -2,11 +2,26 @@
 import { computed } from 'vue'
 import { ElButton } from 'element-plus'
 import { TopRight } from '@element-plus/icons-vue'
-const props = defineProps<{ content: unknown }>()
+const props = defineProps<{ content: unknown; tool?: string }>()
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 const data = computed(() => record(props.content))
+const failures = computed(() => {
+  const rows = data.value?.non_passed_assertions
+  const sampled = data.value?.executions_sampled
+  if (props.tool !== 'analyze_run_failures' || !Array.isArray(rows) || typeof sampled !== 'number') return
+  const items = []
+  for (const row of rows.slice(0, 3)) {
+    const item = record(row)
+    if (typeof item?.assertion_key !== 'string' || typeof item.count !== 'number') return
+    const label = item.verdict === 'failed' ? '未通过' : item.verdict === 'inconclusive' ? '证据不足'
+      : item.verdict === 'error' ? '判定异常' : undefined
+    if (!label) return
+    items.push({ key: item.assertion_key, label, count: item.count, reason: item.sample_reason })
+  }
+  return { sampled, items, more: rows.length > items.length }
+})
 const caseContent = computed(() => data.value?.kind === 'case' && Array.isArray(data.value.turns))
 const knowledgeContent = computed(() => data.value?.kind === 'knowledge' && typeof data.value.text === 'string')
 const publicReference = computed(() => data.value?.kind === 'public_reference')
@@ -52,6 +67,18 @@ const location = computed(() => record(data.value?.locations)?.turns)
     <p v-if="typeof data?.boundary === 'string'">{{ data.boundary }}</p>
     <details><summary>前置条件、预期与原始数据</summary><pre>{{ JSON.stringify(content, null, 2) }}</pre></details>
   </div>
+  <article v-else-if="failures" class="case-source-content">
+    <p>已查看 {{ failures.sampled }} 次执行<span v-if="failures.more"> · 仅展示出现最多的 3 组断言</span></p>
+    <ol v-if="failures.items.length" aria-label="需核对的断言">
+      <li v-for="item in failures.items" :key="item.key + item.label">
+        <code>{{ item.key }}</code> · <strong>{{ item.label }} · {{ item.count }} 次</strong>
+        <p v-if="typeof item.reason === 'string'">{{ item.reason }}</p>
+      </li>
+    </ol>
+    <p v-else>本次采样未列出需要核对的断言。</p>
+    <small v-if="typeof data?.boundary === 'string'">{{ data.boundary }}</small>
+    <details><summary>查看原始数据</summary><pre>{{ JSON.stringify(content, null, 2) }}</pre></details>
+  </article>
   <pre v-else>{{ JSON.stringify(content, null, 2) }}</pre>
 </template>
 <style scoped>

@@ -14,7 +14,7 @@ from alembic import command
 from app.adapters.refund_catalog import CASES, register
 from app.agents.versions import canonical_hash, register_version
 from app.core.config import PROJECT_ROOT
-from app.db.seeds import seed_database
+from app.db.seeds import DEMO_ACCOUNT_ROLES, seed_database
 from app.executors.service import RunService, case_content, frozen_case
 from app.faults.service import profile_spec
 from app.models import Base, FaultProfile, TestCase, User
@@ -187,9 +187,17 @@ def bundle_files():
     verify = """-- Read-only SQL checks after schema import and prepare-demo.
 SELECT DATABASE() AS selected_database, VERSION() AS mysql_version;
 SELECT version_num FROM alembic_version;
-SELECT username, role, enabled, model_calls_enabled FROM ac_users ORDER BY id;
-SELECT enabled AS agent_model_calls_enabled FROM ac_model_call_policy WHERE id = 1;
+SELECT username, role, enabled, model_calls_enabled AS legacy_account_model_calls_enabled
+FROM ac_users ORDER BY id;
+SELECT enabled AS legacy_global_model_calls_enabled FROM ac_model_call_policy WHERE id = 1;
 SELECT COUNT(*) AS login_events FROM ac_login_events;
+SELECT
+  COUNT(*) AS hosted_connections,
+  COUNT(DISTINCT provider) AS hosted_providers
+FROM ac_hosted_model_connections;
+SELECT COUNT(*) AS hosted_conversations FROM ac_hosted_conversations;
+SELECT COUNT(*) AS copilot_sessions FROM ac_copilot_sessions;
+SELECT COUNT(*) AS copilot_turns FROM ac_copilot_turns;
 SELECT adapter_type, COUNT(*) AS targets FROM ac_targets GROUP BY adapter_type;
 SELECT case_key, dataset_split, review_status, source FROM ac_test_cases ORDER BY id;
 SELECT fault_type, trigger_stage, target_tool FROM ac_fault_profiles ORDER BY id;
@@ -199,7 +207,7 @@ SELECT COUNT(*) AS bookings_expected_zero FROM sb_bookings;
 """
     files = {"schema.sql": header + schema, "demo_data.sql": "\n".join(data), "verify.sql": verify}
     migrations = {
-        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+        p.name: hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         for p in sorted((PROJECT_ROOT / "backend/alembic/versions").glob("*.py"))
     }
     manifest = {
@@ -227,7 +235,9 @@ def checked_sql(name):
     for path, digest in manifest["migration_sources"].items():
         if (
             hashlib.sha256(
-                (PROJECT_ROOT / "backend/alembic/versions" / path).read_bytes()
+                (PROJECT_ROOT / "backend/alembic/versions" / path)
+                .read_bytes()
+                .replace(b"\r\n", b"\n")
             ).hexdigest()
             != digest
         ):
@@ -290,7 +300,7 @@ def assert_demo_database(engine):
                 "Reference preparation requires a fresh schema with no history/reference data"
             )
         users = connection.execute(text("SELECT username FROM ac_users")).scalars().all()
-        if set(users) - {"demo_operator", "demo_reviewer"}:
+        if set(users) - DEMO_ACCOUNT_ROLES.keys():
             raise ValueError("Unrelated accounts exist; demo preparation refused")
 
 
@@ -334,10 +344,12 @@ def validate_demo_data(engine, *, require_unused=False):
         if actual_faults != {r["profile_key"]: r for r in reference_faults()}:
             raise ValueError("Expected exactly six matching developer reference fault profiles")
         users = list(session.scalars(select(User)))
-        if {(u.username, u.role, u.enabled) for u in users} != {
-            ("demo_operator", "operator", True),
-            ("demo_reviewer", "reviewer", True),
-        }:
+        demo_accounts = {
+            (u.username, u.role, u.enabled)
+            for u in users
+            if require_unused or u.role != "admin" or u.username in DEMO_ACCOUNT_ROLES
+        }
+        if demo_accounts != {(name, role, True) for name, role in DEMO_ACCOUNT_ROLES.items()}:
             raise ValueError("Demo accounts are missing or differ from the expected roles")
         owner = session.scalar(select(User.id).where(User.username == "demo_operator"))
     return owner

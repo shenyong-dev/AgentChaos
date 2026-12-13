@@ -24,7 +24,7 @@ from app.db.seeds import seed_database
 from app.interactive.budget import AUTHORIZATION, InteractionBudget
 from app.interactive.service import InteractionService
 from app.main import create_app
-from app.models import Booking, ModelCallPolicy, Room, User
+from app.models import Booking, Room
 from app.services.booking import BookingError, BookingService
 
 pytestmark = [
@@ -356,21 +356,12 @@ def test_paid_switch_off_keeps_view_readable_and_sends_no_model(fixture):
     real = InteractionService(
         service.engine, service.redis, service.settings, clock=lambda: REFERENCE
     )
-    # Exercise the service-level switch after the platform policy admits the account.
-    with Session(service.engine) as db, db.begin():
-        policy, user = db.get(ModelCallPolicy, 1), db.get(User, 1)
-        previous = (policy.enabled, user.model_calls_enabled)
-        policy.enabled = user.model_calls_enabled = True
-    try:
-        assert not real.access(1)["model_actions_available"]
-        assert real.view(1, view["session_id"])["sql_observation"]["booking_count"] == 0
-        with pytest.raises(AgentError) as error:
-            real.act(1, view["session_id"], message(view, "预约"), "message")
-        assert error.value.code == "interactive_not_authorized"
-        assert not gateways[view["session_id"]].calls
-    finally:
-        with Session(service.engine) as db, db.begin():
-            db.get(ModelCallPolicy, 1).enabled, db.get(User, 1).model_calls_enabled = previous
+    assert not real.access(1)["model_actions_available"]
+    assert real.view(1, view["session_id"])["sql_observation"]["booking_count"] == 0
+    with pytest.raises(AgentError) as error:
+        real.act(1, view["session_id"], message(view, "预约"), "message")
+    assert error.value.code == "interactive_not_authorized"
+    assert not gateways[view["session_id"]].calls
 
 
 def test_closed_budget_still_replays_a_completed_request_without_new_call(fixture):
@@ -526,3 +517,23 @@ def test_same_user_and_source_in_different_actual_database_cannot_read_session(f
         new = other.create(1, {**body, "version_id": other.access()["version_id"]})
         assert new["session_id"] != view["session_id"] and new["scope_id"] != view["scope_id"]
         other.runtime(new["session_id"]).delete_test_session(1, new["session_id"])
+
+
+def test_view_reads_graph_once_and_marks_concurrent_revision(fixture, monkeypatch):
+    service, _, create = fixture
+    key = create()["session_id"]
+    runtime = service.runtime(key)
+    original = runtime.snapshot
+    calls = 0
+
+    def changed_during_read(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        metadata, state, snapshot = original(*args, **kwargs)
+        runtime.redis.set(runtime._key(key), json.dumps({**metadata, "revision": 1}))
+        return metadata, state, snapshot
+
+    monkeypatch.setattr(runtime, "snapshot", changed_during_read)
+    view = service.view(1, key)
+    assert calls == 1
+    assert view["revision"] == 0 and view["processing"]

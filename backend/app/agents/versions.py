@@ -7,10 +7,11 @@ from importlib.metadata import version
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from app.agents.budget import PRICING
+from app.agents.budget import pricing_for
 from app.agents.context import CONTEXT_POLICY
 from app.agents.errors import AgentError
 from app.core.config import PROJECT_ROOT
+from app.core.model_routing import is_deepseek_base_url, resolve_role_model
 from app.models import Target, TargetVersion
 
 
@@ -20,7 +21,7 @@ def canonical_hash(data):
     ).hexdigest()
 
 
-def build_manifest(settings, retriever, registry):
+def build_base_manifest(settings):
     source_paths = sorted((PROJECT_ROOT / "backend/app").rglob("*.py"))
     source_paths += sorted((PROJECT_ROOT / "backend/app").rglob("*.json"))
     source_paths += sorted((PROJECT_ROOT / "backend/alembic/versions").glob("*.py"))
@@ -37,15 +38,22 @@ def build_manifest(settings, retriever, registry):
     prompt_hash = sources["backend/app/agents/prompt.txt"]
     probe_path = PROJECT_ROOT / "docs/evidence/T04/model-probe.json"
     probe = json.loads(probe_path.read_text(encoding="utf-8")) if probe_path.exists() else {}
-    manifest = {
+    model_name = resolve_role_model(settings, "agent")
+    return {
         "baseline": "V1" if settings.agent_tool_policy == "single_call_v1" else "V0",
         "execution_policy": settings.agent_tool_policy,
-        "provider": "DeepSeek",
+        "provider": (
+            "DeepSeek"
+            if is_deepseek_base_url(settings.deepseek_base_url)
+            else "OpenAI-compatible"
+        ),
         "role": "agent",
         "base_url": settings.deepseek_base_url,
-        "model_requested": settings.agent_model,
+        "model_requested": model_name,
         "thinking": settings.agent_thinking,
         "max_output_tokens": settings.agent_max_output_tokens,
+        "timeout_seconds": settings.model_timeout_seconds,
+        "automatic_retries": settings.model_max_retries,
         "sampling": "not asserted; temperature/top_p omitted",
         "sdk_versions": {
             name: version(name)
@@ -72,11 +80,17 @@ def build_manifest(settings, retriever, registry):
         "underlying_version": "not independently observable; official mapping recorded in pricing",
         "prompt_hash": prompt_hash,
         "sources": sources,
-        "pricing": PRICING,
-        "retrieval": retriever.manifest,
-        "tools": registry.manifest,
+        "pricing": pricing_for(model_name, settings.deepseek_base_url),
         "context": CONTEXT_POLICY,
         "validation_boundary": "protocol evidence here; dialogue outcomes recorded separately",
+    }
+
+
+def build_manifest(settings, retriever, registry):
+    manifest = {
+        **build_base_manifest(settings),
+        "retrieval": retriever.manifest,
+        "tools": registry.manifest,
     }
     manifest["config_hash"] = canonical_hash(manifest)
     return manifest

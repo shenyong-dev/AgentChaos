@@ -16,7 +16,7 @@ from agent_test_support import REFERENCE, OfflineGateway
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 from redis import Redis
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 from test_database import TEST_PASSWORD, disposable_database, migrate
 from test_evaluation import run_greeting
@@ -31,6 +31,7 @@ from app.cases.service import CaseService
 from app.core.config import PROJECT_ROOT, Settings
 from app.db.seeds import seed_database
 from app.evaluation.service import EvaluationService
+from app.evidence.recorder import append_event
 from app.executors.runner import run_execution
 from app.executors.service import RunService, case_content
 from app.main import create_app
@@ -119,6 +120,21 @@ def test_condition_check_refuses_different_cases_and_retains_zero_denominator(la
         next(item for item in different["checks"] if item["condition"] == "case_hashes")["status"]
         == "mismatch"
     )
+
+
+def test_trend_uses_only_owned_terminal_runs_up_to_anchor(lab, completed):
+    engine, _, settings, _, _, _ = lab
+    failed, execution, passed = completed
+    service = ReportService(engine, settings)
+    series = service.trends(1, passed)
+    assert [p["run_id"] for p in series["points"]][-2:] == [failed, passed]
+    assert series["points"][-2]["executions"][0]["execution_id"] == execution
+    assert series["points"][-2]["executions"][0]["rule"] == "failed"
+    assert series["points"][-1]["executions"][0]["rule"] == "passed"
+    assert all(not row["faults"] for p in series["points"] for row in p["executions"])
+    assert service.trends(1, failed)["points"][-1]["run_id"] == failed
+    with pytest.raises(AgentError, match="找不到运行"):
+        service.trends(999, passed)
 
 
 def test_candidates_and_review_are_idempotent_separate_from_original_results(lab, completed):
@@ -229,6 +245,11 @@ def test_owned_http_reads_downloads_and_no_model_dispatch(lab, completed):
         assert client.get(url, auth=("demo_reviewer", TEST_PASSWORD)).status_code == 403
         assert client.get(url, auth=("t15_other", TEST_PASSWORD)).status_code == 404
         assert client.get(url, auth=("demo_operator", TEST_PASSWORD)).status_code == 200
+        trends = url + "/trends"
+        assert client.get(trends, auth=("t15_other", TEST_PASSWORD)).status_code == 404
+        assert client.get(trends, auth=("demo_reviewer", TEST_PASSWORD)).status_code == 403
+        data = client.get(trends, auth=("demo_operator", TEST_PASSWORD)).json()["data"]
+        assert data["points"][-1]["run_id"] == completed[0]
         exported = client.post(
             url + "/exports",
             auth=("demo_operator", TEST_PASSWORD),
@@ -378,3 +399,30 @@ def test_grouping_and_same_condition_repair_verification_use_real_offline_SQL(la
         result = reports.review(1, first["defect_key"], DefectReview(**values))
         assert result["after"]["status"] == decision
     assert reports.read(1, failed_runs[0])["executions"][0]["assertions"] == original_assertions
+
+
+def test_report_reads_one_snapshot_during_concurrent_append(lab):
+    engine, _, settings, _, _, _ = lab
+    identifier, _, _ = run_greeting(lab)
+    service = ReportService(engine, settings)
+    before = service.read(1, identifier)
+    committed = False
+
+    def append_once(conn, cursor, statement, parameters, context, many):
+        nonlocal committed
+        if committed or "FROM ac_trace_events" not in statement:
+            return
+        committed = True
+        with Session(engine) as writer, writer.begin():
+            run = RunService.owned_run(writer, 1, identifier, lock=True)
+            append_event(writer, run, None, {"kind": "run.completed", "status": "completed"})
+
+    event.listen(engine, "before_cursor_execute", append_once)
+    try:
+        assert service.read(1, identifier) == before
+    finally:
+        event.remove(engine, "before_cursor_execute", append_once)
+    assert committed
+    after = service.read(1, identifier)
+    assert after["executions"] == before["executions"]
+    assert after["source_event_count"] == before["source_event_count"] + 1

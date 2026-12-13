@@ -4,26 +4,15 @@ import json
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from app.agents.json_output import parse_json_object
 from app.schemas.judging import JudgmentV2
 
 VERSION = "T17B-v2"
 
 
 def parse_response(content):
-    """Reject ambiguous duplicate keys and non-JSON numeric constants, without repairs."""
-
-    def unique(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError("Duplicate JSON key")
-            value[key] = item
-        return value
-
-    def nonfinite(_):
-        raise ValueError("Non-finite JSON number")
-
-    return json.loads(content, object_pairs_hook=unique, parse_constant=nonfinite)
+    """Parse judge JSON; strips one clean code fence while rejecting malformed/duplicate JSON."""
+    return parse_json_object(content, strict_keys=True)
 
 
 def messages(protocol, payload):

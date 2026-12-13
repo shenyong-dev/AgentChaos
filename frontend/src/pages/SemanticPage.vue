@@ -1,17 +1,24 @@
 <script setup lang="ts">
 import { useGuideSelection } from '../guidance'
-import { computed, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElInput, ElButton } from 'element-plus'
 import { workspace } from '../api/workspace'
 import SemanticPanel from '../components/SemanticPanel.vue'
 import { ArrowLeft, Search } from '@element-plus/icons-vue'
 import { moduleIcons } from '../icons'
-const route = useRoute(), executionId = ref(String(route.params.executionId ?? ''))
+const route = useRoute(), router = useRouter()
+const executionId = computed(() => String(route.params.executionId ?? ''))
 const enteredExecution = ref(executionId.value)
+watch(executionId, id => { enteredExecution.value = id })
+const resultHash = computed(() => route.query.result === undefined ? undefined :
+  typeof route.query.result === 'string' ? route.query.result : null)
 useGuideSelection(() => executionId.value ? { kind: 'execution', id: executionId.value } : undefined)
 const authorization = computed(() => workspace.authorization.value)
-function loadExecution() { executionId.value = enteredExecution.value.trim() }
+function loadExecution() {
+  const id = enteredExecution.value.trim()
+  if (id) void router.replace({ params: { executionId: id } })
+}
 </script>
 <template>
   <section class="semantic-page quality-page quality-panel">
@@ -27,7 +34,7 @@ function loadExecution() { executionId.value = enteredExecution.value.trim() }
     </form>
     <template v-if="authorization && executionId">
       <p class="semantic-current">当前执行 <code>{{ executionId }}</code></p>
-      <SemanticPanel :execution-id="executionId" :authorization="authorization" standalone />
+      <SemanticPanel :execution-id="executionId" :authorization="authorization" :result-hash="resultHash" standalone />
     </template>
     <div v-else-if="authorization" class="quality-empty">
       <h2>选择要复核的执行</h2>

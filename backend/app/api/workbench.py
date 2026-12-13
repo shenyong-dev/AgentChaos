@@ -145,8 +145,13 @@ def runs(
     q: Search = "",
     status: RunStatus | None = None,
     result: RunResult | None = None,
+    target_version_id: Annotated[int | None, Query(ge=1)] = None,
+    terminal: bool = False,
 ) -> Envelope[dict]:
     return Envelope(
-        data=service.runs(user, cursor=cursor, limit=limit, query=q, status=status, result=result),
+        data=service.runs(
+            user, cursor=cursor, limit=limit, query=q, status=status, result=result,
+            target_version_id=target_version_id, terminal=terminal,
+        ),
         request_id=request.state.request_id,
     )

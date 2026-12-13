@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from app.core.config import PROJECT_ROOT
+from app.core.model_routing import resolve_role_model
 
 PROBE_PATH = PROJECT_ROOT / ".local/t04/model-observation.json"
 
@@ -14,7 +15,7 @@ def identity(settings):
             settings.deepseek_api_key.get_secret_value().encode()
         ).hexdigest(),
         "base_url": settings.deepseek_base_url,
-        "model": settings.agent_model,
+        "model": resolve_role_model(settings, "agent"),
         "thinking": settings.agent_thinking,
     }
 

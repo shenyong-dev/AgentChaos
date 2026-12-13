@@ -3,13 +3,16 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElButton, ElDialog, ElInput } from 'element-plus'
 import { Plus, Promotion, Refresh } from '@element-plus/icons-vue'
-import { BookmarkPlus, ChevronDown, History, Logs } from '@lucide/vue'
+import { BookmarkPlus, ChevronDown, Columns2, History, Logs } from '@lucide/vue'
+import { useSectionView } from '../sectionMemory'
 import { moduleIcons } from '../icons'
 import { sendOnCommandEnter } from '../chatInput'
 import AgentReplyPending from './AgentReplyPending.vue'
 import { hostedErrors, hostedRequest, hostedStatus, PrivateRequestError,
-  type HostedCase, type HostedChat, type HostedHistory, type HostedOverview } from '../api/hostedAgents'
+  type HostedCase, type HostedChat, type HostedHistory, type HostedOverview, type HostedTurn } from '../api/hostedAgents'
 import HostedCaseDraft from './HostedCaseDraft.vue'
+import ReplayScriptBar from './ReplayScriptBar.vue'
+import { clearReplayDraft, loadReplayDraft, type ReplayDraft } from '../replayDraft'
 import { session } from '../api/session'
 import '../hosted.css'
 
@@ -18,10 +21,158 @@ const route = useRoute(), router = useRouter()
 const data = ref<HostedOverview>(), chat = ref<HostedChat>(), histories = ref<HostedHistory[]>([])
 const versionId = ref<number>(), draft = ref(''), busy = ref(false), reading = ref(false), error = ref('')
 const historyOpen = ref(false), caseOpen = ref(false), savedCase = ref<HostedCase>()
+useSectionView(() => ({ version: chat.value?.version_id ?? versionId.value }))
+const abMode = ref(false), abVersionA = ref<number>(), abVersionB = ref<number>()
+const abSessionA = ref<string>(), abSessionB = ref<string>()
+type AbRound = { user: string; idA: string; idB: string; a?: HostedTurn; b?: HostedTurn; errA?: string; errB?: string }
+const abRounds = ref<AbRound[]>([])
+let abEpoch = 0
+const runnableVersions = computed(() => data.value?.versions.filter(v => v.runnable) ?? [])
+const versionA = computed(() => data.value?.versions.find(v => v.id === abVersionA.value))
+const versionB = computed(() => data.value?.versions.find(v => v.id === abVersionB.value))
+const finalReceipt = (turn?: HostedTurn) => turn?.status === 'received' || turn?.status === 'failed'
+const abNeedsReceipt = computed(() => abRounds.value.some(row => !finalReceipt(row.a) || !finalReceipt(row.b)))
+const canAbSend = computed(() => Boolean(abMode.value && versionA.value?.runnable && versionB.value?.runnable
+  && versionA.value.id !== versionB.value.id && !busy.value && !reading.value && !abNeedsReceipt.value && abRounds.value.length < 12))
+const abStorageKey = () => `agentchaos.hosted.comparison.${session.identity.value?.user_id}`
+const validId = (value: unknown) => typeof value === 'string' && /^[0-9a-f-]{36}$/i.test(value)
+function rememberAb() {
+  const owner = session.identity.value?.user_id
+  if (!owner) return
+  try {
+    if (!abSessionA.value || !abSessionB.value || !abRounds.value.length) {
+      sessionStorage.removeItem(abStorageKey())
+      return
+    }
+    sessionStorage.setItem(abStorageKey(), JSON.stringify({
+      open: abMode.value, versionA: abVersionA.value, versionB: abVersionB.value,
+      sessionA: abSessionA.value, sessionB: abSessionB.value,
+      rounds: abRounds.value.map(({ idA, idB }) => ({ idA, idB })),
+    }))
+  } catch { /* Keep the original identifiers in memory if storage is unavailable. */ }
+}
+function restoreAb() {
+  abEpoch++
+  abMode.value = false; abRounds.value = []
+  abSessionA.value = undefined; abSessionB.value = undefined
+  abVersionA.value = undefined; abVersionB.value = undefined
+  if (!session.identity.value?.user_id) return
+  try {
+    const raw = sessionStorage.getItem(abStorageKey())
+    if (!raw) return
+    const saved = JSON.parse(raw)
+    if (!validId(saved.sessionA) || !validId(saved.sessionB) || !Number.isInteger(saved.versionA)
+      || !Number.isInteger(saved.versionB) || !Array.isArray(saved.rounds) || saved.rounds.length > 12
+      || !saved.rounds.every((row: AbRound) => validId(row?.idA) && validId(row?.idB))) return
+    abMode.value = saved.open === true
+    abSessionA.value = saved.sessionA; abSessionB.value = saved.sessionB
+    abVersionA.value = saved.versionA; abVersionB.value = saved.versionB
+    abRounds.value = saved.rounds.map(({ idA, idB }: AbRound) => ({ idA, idB, user: '' }))
+  } catch { /* Start with an empty panel if the comparison state cannot be read. */ }
+}
+function resetAb() {
+  abEpoch++
+  abRounds.value = []; abSessionA.value = undefined; abSessionB.value = undefined
+  const preferred = runnableVersions.value.find(v => v.id === current.value?.id) ?? runnableVersions.value[0]
+  abVersionA.value = preferred?.id
+  abVersionB.value = runnableVersions.value.find(v => v.id !== preferred?.id)?.id
+  rememberAb()
+}
+function toggleAbMode() {
+  if (busy.value || reading.value) return
+  abMode.value = !abMode.value
+  error.value = ''
+  if (abMode.value) {
+    if (!abRounds.value.length) resetAb()
+    else if (abNeedsReceipt.value) void readAb()
+  } else if (sessionId.value && !chat.value) {
+    void load()
+  }
+  rememberAb()
+}
+async function readAb(keepLoading = false) {
+  if (!abSessionA.value || !abSessionB.value) return
+  const epoch = abEpoch
+  reading.value = true
+  try {
+    await Promise.all((['a', 'b'] as const).map(async side => {
+      const left = side === 'a', id = left ? abSessionA.value : abSessionB.value
+      const version = left ? abVersionA.value : abVersionB.value
+      const idField = left ? 'idA' : 'idB', errField = left ? 'errA' : 'errB'
+      try {
+        const saved = await hostedRequest<HostedChat>('/chats/' + id)
+        if (epoch !== abEpoch) return
+        if (saved.id !== id || saved.version_id !== version) throw new Error('原会话信息不一致。')
+        for (const row of abRounds.value) {
+          const receipt = saved.turns.find(turn => turn.request_id === row[idField])
+          if (receipt) {
+            row[side] = receipt
+            row.user = receipt.user
+            row[errField] = undefined
+          } else if (!row[side]) {
+            row[errField] = '尚未查到这一侧的原回执。'
+          }
+        }
+      } catch (e) {
+        if (epoch !== abEpoch) return
+        for (const row of abRounds.value) {
+          if (!finalReceipt(row[side])) row[errField] = (e as Error).message
+        }
+      }
+    }))
+    if (epoch === abEpoch) await scrollToEnd()
+  } finally { if (epoch === abEpoch && !keepLoading) reading.value = false }
+}
+async function sendAb() {
+  const text = draft.value.trim(), vA = versionA.value, vB = versionB.value
+  if (!canAbSend.value || !text || !vA || !vB) return
+  const epoch = abEpoch
+  busy.value = true; error.value = ''
+  const sA = abSessionA.value ?? crypto.randomUUID()
+  const sB = abSessionB.value ?? crypto.randomUUID()
+  abSessionA.value = sA; abSessionB.value = sB
+  const expected = abRounds.value.length
+  abRounds.value.push({ user: text, idA: crypto.randomUUID(), idB: crypto.randomUUID() })
+  const entry = abRounds.value[expected]
+  rememberAb()
+  const callOne = async (side: 'a' | 'b', sid: string, vid: number, requestId: string) => {
+    const errField = side === 'a' ? 'errA' : 'errB'
+    try {
+      const saved = await hostedRequest<HostedChat>('/turns', {
+        session_id: sid, request_id: requestId, version_id: vid, text, expected_turns: expected,
+      })
+      if (epoch !== abEpoch) return
+      const turn = saved.turns.find(row => row.request_id === requestId)
+      if (saved.id !== sid || saved.version_id !== vid || !turn) throw new Error('请查证这一侧的原回执。')
+      entry[side] = turn
+    } catch (e) { if (epoch === abEpoch) entry[errField] = (e as Error).message }
+  }
+  draft.value = ''
+  try {
+    if ((vA.provider ?? 'deepseek') === (vB.provider ?? 'deepseek')) {
+      await callOne('a', sA, vA.id, entry.idA)
+      if (epoch === abEpoch) await callOne('b', sB, vB.id, entry.idB)
+    } else {
+      await Promise.all([callOne('a', sA, vA.id, entry.idA), callOne('b', sB, vB.id, entry.idB)])
+    }
+    if (epoch === abEpoch) await scrollToEnd()
+  } finally { busy.value = false; await nextTick(); composer.value?.focus() }
+}
+const replay = ref<ReplayDraft | null>(null)
+watch([() => route.query.replay, () => session.identity.value?.user_id], () => {
+  replay.value = loadReplayDraft(route.query.replay)
+}, { immediate: true })
+function fillFromReplay(text: string) { draft.value = text; void nextTick(() => composer.value?.focus()) }
+function dismissReplay() { clearReplayDraft(route.query.replay); replay.value = null; void router.replace({ query: { ...route.query, replay: undefined } }) }
 const transcript = ref<HTMLElement>(), composer = ref<InstanceType<typeof ElInput>>(), saveAction = ref<InstanceType<typeof ElButton>>()
 const unknownTransport = ref(false)
 const last = computed(() => chat.value?.turns.at(-1))
 const needsReceipt = computed(() => unknownTransport.value || last.value?.status === 'pending' || last.value?.status === 'unknown')
+const toolbarNeedsReceipt = computed(() => abMode.value ? abNeedsReceipt.value : needsReceipt.value)
+const abStatus = computed(() => abNeedsReceipt.value ? '请先查证两侧原回执。'
+  : !versionA.value?.runnable || !versionB.value?.runnable ? '请选择两个可运行版本。'
+  : versionA.value.id === versionB.value.id ? '请选择两个不同的版本进行 A/B 对比。'
+  : `A/B 并排对比 · ${abRounds.value.length} / 12 轮`)
 const current = computed(() => data.value?.versions.find(item => item.id === (chat.value?.version_id ?? versionId.value)))
 const turnCount = computed(() => chat.value?.turns.length ?? 0)
 const canSend = computed(() => !!current.value?.runnable && !reading.value && !busy.value &&
@@ -31,7 +182,7 @@ const caseRounds = computed(() => {
   return chat.value?.turns.flatMap((turn, index) => {
     if (turn.status !== 'received') return []
     inputs.push(turn.user)
-    return [{ turn: index + 1, inputs: [...inputs] }]
+    return [{ turn: index + 1, inputs: [...inputs], reply: turn.reply ?? '' }]
   }) ?? []
 })
 const composerStatus = computed(() => {
@@ -73,6 +224,7 @@ async function load() {
     ])
     if (token !== sequence) return
     data.value = overview; histories.value = history; pickVersion()
+    if (abMode.value) { await readAb(true); return }
     const saved = id ? await hostedRequest<HostedChat>('/chats/' + id) : undefined
     if (token !== sequence) return
     chat.value = saved
@@ -94,7 +246,8 @@ async function load() {
 async function refreshFromToolbar(event: MouseEvent) {
   const button = event.currentTarget
   const restoreFocus = button === document.activeElement
-  await load()
+  if (abMode.value && abRounds.value.length) await readAb()
+  else await load()
   await nextTick()
   if (restoreFocus && button instanceof HTMLButtonElement && document.activeElement === document.body) {
     button.focus({ preventScroll: true })
@@ -105,6 +258,7 @@ async function scrollToEnd() {
   if (transcript.value) transcript.value.scrollTop = transcript.value.scrollHeight
 }
 watch(busy, waiting => { if (waiting) void scrollToEnd() })
+watch(() => session.identity.value?.user_id, restoreAb, { immediate: true, flush: 'sync' })
 watch(() => route.fullPath, () => {
   if (!route.path.startsWith('/interactive/hosted')) return
   if (adopting && sessionId.value === adopting) return
@@ -112,7 +266,7 @@ watch(() => route.fullPath, () => {
   chat.value = undefined; draft.value = ''; savedCase.value = undefined; unknownTransport.value = false
   void load()
 }, { immediate: true })
-onBeforeUnmount(() => { ++sequence; emit('navigation-state', { busy: false, dirty: false }) })
+onBeforeUnmount(() => { ++sequence; ++abEpoch; emit('navigation-state', { busy: false, dirty: false }) })
 async function send() {
   const text = draft.value.trim(), version = current.value
   if (!canSend.value || !text || !version) return
@@ -126,7 +280,7 @@ async function send() {
       adopting = id
       const path = '/interactive/hosted/' + id
       emit('adopt-session', path)
-      const failure = await router.replace({ path, query: { version: version.id } })
+      const failure = await router.replace({ path, query: { version: version.id, replay: route.query.replay } })
       if (failure) throw new Error('会话地址暂未建立，请再试一次。')
     }
     remember(id, body.request_id)
@@ -145,6 +299,7 @@ async function send() {
 async function startNew() {
   const id = current.value?.id
   if (busy.value) return
+  if (abMode.value) { error.value = ''; draft.value = ''; resetAb(); return }
   if (!sessionId.value) { chat.value = undefined; draft.value = ''; savedCase.value = undefined; return }
   await router.push({ path: '/interactive/hosted', query: id ? { version: id } : {} })
 }
@@ -163,18 +318,31 @@ function restoreSaveFocus() { saveAction.value?.ref?.focus({ preventScroll: true
       <div class="agent-chat-identity">
         <span class="agent-chat-symbol"><component :is="moduleIcons.hosted" aria-hidden="true" /></span>
         <div class="hosted-chat-title">
-          <h2>{{ current?.name ?? '我的 Agent 对话' }}</h2>
-          <div v-if="current" class="agent-chat-meta"><span>V{{ current.version_no }}</span><span>{{ current.model }}</span></div>
+          <h2>{{ abMode ? 'A/B 对比' : current?.name ?? '我的 Agent 对话' }}</h2>
+          <div v-if="current && !abMode" class="agent-chat-meta"><span>V{{ current.version_no }}</span><span>{{ current.model }}</span></div>
         </div>
       </div>
       <div class="agent-chat-tools" role="group" aria-label="会话操作">
-        <ElButton :icon="Plus" :disabled="busy" @click="startNew">新会话</ElButton>
+        <ElButton :icon="Plus" :disabled="busy || reading" @click="startNew">{{ abMode ? '新建对比' : '新会话' }}</ElButton>
+        <ElButton v-if="abMode || runnableVersions.length >= 2" :icon="Columns2" :type="abMode ? 'primary' : undefined" :disabled="busy || reading" @click="toggleAbMode">{{ abMode ? '退出 A/B' : 'A/B 对比' }}</ElButton>
         <ElButton :icon="History" :disabled="busy" :aria-expanded="historyOpen" aria-controls="hosted-chat-history" @click="historyOpen ? historyOpen = false : openHistory()">会话记录</ElButton>
-        <ElButton v-if="caseRounds.length" ref="saveAction" class="hosted-save" :icon="BookmarkPlus" :disabled="busy || reading" @click="caseOpen = true">存为用例</ElButton>
-        <ElButton :class="{ 'agent-refresh': !needsReceipt }" :icon="Refresh" :disabled="busy || reading"
-          :aria-label="needsReceipt ? '查证原回执' : '刷新'" :title="needsReceipt ? undefined : '刷新'" @click="refreshFromToolbar"><span v-if="needsReceipt">查证原回执</span></ElButton>
+        <ElButton v-if="!abMode && caseRounds.length" ref="saveAction" class="hosted-save" :icon="BookmarkPlus" :disabled="busy || reading" @click="caseOpen = true">存为用例</ElButton>
+        <ElButton :class="{ 'agent-refresh': !toolbarNeedsReceipt }" :icon="Refresh" :disabled="busy || reading"
+          :aria-label="toolbarNeedsReceipt ? '查证原回执' : '刷新'" :title="toolbarNeedsReceipt ? undefined : '刷新'" @click="refreshFromToolbar"><span v-if="toolbarNeedsReceipt">查证原回执</span></ElButton>
       </div>
-      <div v-if="data && data.versions.length > 1 && !chat" class="hosted-chat-select hosted-fields">
+      <div v-if="abMode" class="hosted-ab-picker hosted-fields">
+        <label>版本 A
+          <select v-model.number="abVersionA" :disabled="busy || abRounds.length > 0" aria-label="对比版本 A">
+            <option v-for="v in runnableVersions" :key="v.id" :value="v.id">{{ v.name }} · V{{ v.version_no }} ({{ v.model }})</option>
+          </select>
+        </label>
+        <label>版本 B
+          <select v-model.number="abVersionB" :disabled="busy || abRounds.length > 0" aria-label="对比版本 B">
+            <option v-for="v in runnableVersions" :key="v.id" :value="v.id">{{ v.name }} · V{{ v.version_no }} ({{ v.model }})</option>
+          </select>
+        </label>
+      </div>
+      <div v-else-if="data && data.versions.length > 1 && !chat" class="hosted-chat-select hosted-fields">
         <label>对话版本
           <select v-model.number="versionId" :disabled="busy || reading || unknownTransport">
             <option v-for="v in data.versions" :key="v.id" :value="v.id">{{ v.name }} · V{{ v.version_no }}</option>
@@ -188,10 +356,41 @@ function restoreSaveFocus() { saveAction.value?.ref?.focus({ preventScroll: true
         <span>{{ item.title }}</span><small>{{ hostedStatus[item.status] }}</small>
       </RouterLink>
     </section>
+    <ReplayScriptBar v-if="replay" :draft="replay" :disabled="busy" @fill="fillFromReplay" @dismiss="dismissReplay" />
     <p v-if="error" class="evidence-error hosted-chat-alert" role="alert">{{ error }}</p>
-    <p v-if="savedCase" class="hosted-note hosted-chat-alert" role="status">用例「{{ savedCase.title }}」已保存。<RouterLink class="ac-action" to="/library">查看开发用例库</RouterLink></p>
-    <div ref="transcript" class="agent-thread hosted-transcript" :class="{ 'is-empty': !turnCount }" :aria-busy="reading" role="region" aria-label="对话回执" tabindex="0">
-      <div v-if="!turnCount && !busy" class="hosted-chat-empty">
+    <p v-if="savedCase" class="hosted-note hosted-chat-alert" role="status">用例「{{ savedCase.title }}」已保存。<RouterLink class="ac-action" :to="`/workbench?case_id=${savedCase.id}`">立即运行此用例 →</RouterLink> <RouterLink class="ac-action" to="/library">查看开发用例库</RouterLink></p>
+    <div ref="transcript" class="agent-thread hosted-transcript" :class="{ 'is-empty': abMode ? !abRounds.length : !turnCount }" :aria-busy="reading" role="region" aria-label="对话回执" tabindex="0">
+      <div v-if="abMode" class="hosted-turns">
+        <div v-if="!abRounds.length && !busy" class="hosted-chat-empty">
+          <h3>Prompt A/B 并排试聊</h3>
+          <p>向两个版本发送同一条输入，对比回复、Token、知识命中与工具调用。</p>
+        </div>
+        <article v-for="(round, rIdx) in abRounds" :key="rIdx" class="hosted-chat-turn">
+          <div class="hosted-user-message"><strong>第 {{ rIdx + 1 }} 轮输入</strong><p>{{ round.user }}</p></div>
+          <div class="hosted-ab-grid">
+            <div class="hosted-ab-card">
+              <div class="hosted-ab-head"><strong>A · {{ versionA?.name }} V{{ versionA?.version_no }}</strong><span class="hosted-badge">{{ versionA?.model }}</span></div>
+              <p v-if="round.errA" class="evidence-error">{{ round.errA }}</p>
+              <p v-else-if="round.a?.reply" class="hosted-reply-text">{{ round.a.reply }}</p>
+              <p v-else class="hosted-help">{{ round.a?.code ? (hostedErrors[round.a.code] ?? round.a.code) : '无回复' }}</p>
+              <small v-if="round.a?.usage" class="hosted-help">输入 {{ round.a.usage.input_tokens }} · 输出 {{ round.a.usage.output_tokens }} Token</small>
+              <small v-if="round.a?.retrieved_ids?.length" class="hosted-help">命中知识：{{ round.a.retrieved_ids.join(', ') }}</small>
+              <small v-if="round.a?.tool_calls?.length" class="hosted-help">Mock 工具：{{ round.a.tool_calls.map(t => t.name).join(', ') }}</small>
+            </div>
+            <div class="hosted-ab-card">
+              <div class="hosted-ab-head"><strong>B · {{ versionB?.name }} V{{ versionB?.version_no }}</strong><span class="hosted-badge">{{ versionB?.model }}</span></div>
+              <p v-if="round.errB" class="evidence-error">{{ round.errB }}</p>
+              <p v-else-if="round.b?.reply" class="hosted-reply-text">{{ round.b.reply }}</p>
+              <p v-else class="hosted-help">{{ round.b?.code ? (hostedErrors[round.b.code] ?? round.b.code) : '无回复' }}</p>
+              <small v-if="round.b?.usage" class="hosted-help">输入 {{ round.b.usage.input_tokens }} · 输出 {{ round.b.usage.output_tokens }} Token</small>
+              <small v-if="round.b?.retrieved_ids?.length" class="hosted-help">命中知识：{{ round.b.retrieved_ids.join(', ') }}</small>
+              <small v-if="round.b?.tool_calls?.length" class="hosted-help">Mock 工具：{{ round.b.tool_calls.map(t => t.name).join(', ') }}</small>
+            </div>
+          </div>
+        </article>
+        <AgentReplyPending v-if="busy" label="正在并排对比版本 A 与版本 B"><template #icon><component :is="moduleIcons.hosted" /></template></AgentReplyPending>
+      </div>
+      <div v-else-if="!turnCount && !busy" class="hosted-chat-empty">
         <span class="hosted-chat-emblem" aria-hidden="true"><component :is="moduleIcons.hostedTest" /></span>
         <p v-if="reading" role="status">正在读取版本与会话…</p>
         <h3 v-else-if="!data">暂时无法读取对话</h3>
@@ -227,6 +426,8 @@ function restoreSaveFocus() { saveAction.value?.ref?.focus({ preventScroll: true
                   <div><dt>状态</dt><dd>{{ hostedStatus[turn.status] }}</dd></div>
                   <div v-if="turn.usage"><dt>模型用量</dt><dd>输入 {{ turn.usage.input_tokens }} · 输出 {{ turn.usage.output_tokens }} Token</dd></div>
                   <div v-else-if="turn.status !== 'pending'"><dt>模型用量</dt><dd>模型商用量未返回</dd></div>
+                  <div v-if="turn.retrieved_ids?.length"><dt>命中知识</dt><dd>{{ turn.retrieved_ids.join(', ') }}</dd></div>
+                  <div v-if="turn.tool_calls?.length"><dt>Mock 工具</dt><dd>{{ turn.tool_calls.map(t => t.name).join(', ') }}</dd></div>
                   <div><dt>原请求标识</dt><dd><code>{{ turn.request_id }}</code></dd></div>
                 </dl>
               </details>
@@ -236,13 +437,13 @@ function restoreSaveFocus() { saveAction.value?.ref?.focus({ preventScroll: true
         <AgentReplyPending v-if="busy" label="等待 Agent 回复"><template #icon><component :is="moduleIcons.hosted" /></template></AgentReplyPending>
       </div>
     </div>
-    <form v-if="current" class="agent-composer hosted-compose" @submit.prevent="send">
+    <form v-if="abMode || current" class="agent-composer hosted-compose" @submit.prevent="abMode ? sendAb() : send()">
       <label class="hosted-visually-hidden" for="hosted-chat-input">测试输入</label>
       <ElInput id="hosted-chat-input" ref="composer" v-model="draft" type="textarea" resize="none" :autosize="{ minRows: 1, maxRows: 5 }"
-        :maxlength="4000" :disabled="!canSend" placeholder="描述测试输入或继续追问…" @keydown.enter="sendOnCommandEnter($event, send)" />
+        :maxlength="4000" :disabled="abMode ? !canAbSend : !canSend" :placeholder="abMode ? '输入要发给版本 A 与版本 B 的消息…' : '描述测试输入或继续追问…'" @keydown.enter="sendOnCommandEnter($event, abMode ? sendAb : send)" />
       <div class="agent-composer-footer">
-        <small role="status">{{ composerStatus }}</small>
-        <ElButton type="primary" native-type="submit" :disabled="!canSend || !draft.trim()">发送测试输入<Promotion aria-hidden="true" /></ElButton>
+        <small role="status">{{ abMode ? abStatus : composerStatus }}</small>
+        <ElButton type="primary" native-type="submit" :disabled="(abMode ? !canAbSend : !canSend) || !draft.trim()">{{ abMode ? '发送 A/B 对比' : '发送测试输入' }}<Promotion aria-hidden="true" /></ElButton>
       </div>
     </form>
     <ElDialog v-model="caseOpen" title="将对话存为个人用例" width="min(92vw, 620px)" append-to-body destroy-on-close @closed="restoreSaveFocus">

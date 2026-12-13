@@ -6,6 +6,8 @@ import hmac
 import secrets
 
 ITERATIONS = 600_000
+ACCOUNT_PASSWORD_MIN_LENGTH = 12
+ACCOUNT_PASSWORD_MAX_LENGTH = 128
 
 
 def hash_password(password: str) -> str:

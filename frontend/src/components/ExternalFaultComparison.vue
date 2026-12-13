@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { ExternalFaultPair } from '../types/fault-pairs'
+import { externalConditionLabel, simulatedFaultLabels, type ExternalFaultPair } from '../types/fault-pairs'
 import { externalFaultNames, statuses } from '../types/workbench'
 
 defineProps<{ value: ExternalFaultPair }>()
@@ -10,7 +10,6 @@ const metrics: Record<string, string> = {
   external_tool_sequence: '工具顺序与参数', external_fact_equals: '只读业务状态',
   external_receipt: 'HTTP 回执', external_tool_fault: '工具故障轨迹',
 }
-const conditions: Record<string, string> = { target_version_id: '对象版本', target_config: '对象配置', repetitions: '重复次数', seed: '种子', limits: '运行限制', evaluation: '判定器', cases: '用例修订', budget: '预算', fault_design: '正常组和故障组', execution_pair: '配对执行' }
 
 type Pair = ExternalFaultPair['pairs'][number]
 
@@ -36,8 +35,8 @@ function observedValue(evidence: unknown) {
   <section class="external-fault-pair">
     <header class="quality-toolbar" :data-conditions-match="value.conditions_match">
       <h2>{{ value.conditions_match ? '正常组与故障组' : '对照条件有差异' }}</h2>
-      <p v-if="!value.conditions_match">{{ value.differences.map(key => conditions[key] ?? key).join('、') }}</p>
-      <p v-else>{{ value.pairs.length }} 个用例执行对照</p>
+      <p v-if="!value.conditions_match">{{ value.differences.map(externalConditionLabel).join('、') }}</p>
+      <p v-else>{{ value.pairs.length }} 个用例执行对照<span v-if="value.fault"> · 计划在{{ value.fault_turn == null ? '最后一轮' : `第 ${value.fault_turn} 轮` }}触发</span></p>
     </header>
     <article v-for="pair in value.pairs" :key="pair.normal.execution" class="quality-surface">
       <h3>{{ pair.case_key }} · 第 {{ pair.repeat_no }} 次</h3>
@@ -50,7 +49,12 @@ function observedValue(evidence: unknown) {
                 <span>{{ side === 'normal' ? '正常组' : value.fault ? externalFaultNames[value.fault] : '故障组' }}</span>
                 <strong :data-status="pair[side].status">{{ statuses[pair[side].status] ?? pair[side].status }}</strong>
               </div>
-              <small v-if="pair[side].transport === 'receipt_timeout'">已模拟回执超时</small>
+              <small v-if="pair[side].fault_turn != null">实际触发在第 {{ pair[side].fault_turn }} 轮</small>
+              <small v-else-if="side === 'fault' && value.fault === 'tool_error' && pair[side].fault_observed === false">未观察到工具故障</small>
+              <small v-if="pair[side].transport_kind && simulatedFaultLabels[pair[side].transport_kind]">
+                {{ simulatedFaultLabels[pair[side].transport_kind] }}
+              </small>
+              <small v-else-if="pair[side].transport === 'receipt_timeout'">平台模拟回执缺失</small>
               <small v-if="!pair[side].evidence_complete">本次执行证据不完整。</small>
             </th>
           </tr>

@@ -17,21 +17,34 @@ import 'element-plus/theme-chalk/el-tag.css'
 import 'element-plus/es/components/select/style/css'
 import { sessionFetch } from '../api/session'
 import { checkedFact, evidenceGet, streamEvidence } from '../api/evidence'
+import { matchesFaultRequest } from '../diagnostics'
 import type { EventPage, RunSnapshot, TraceFact } from '../types/evidence'
 import AssertionsPanel from '../components/AssertionsPanel.vue'
 import RelationsPanel from '../components/RelationsPanel.vue'
 import ExecutionAnalysis from '../components/ExecutionAnalysis.vue'
+import RunRetrospectiveCard from '../components/RunRetrospectiveCard.vue'
+import RunBatchJudgeCard from '../components/RunBatchJudgeCard.vue'
+import RunSearchSelect from '../components/RunSearchSelect.vue'
 import ExecutionControls from '../components/ExecutionControls.vue'
 import ChainDiagnostics from '../components/ChainDiagnostics.vue'
 import ReliabilityOverview from '../components/ReliabilityOverview.vue'
 import { workspace } from '../api/workspace'
-import { statuses } from '../types/workbench'
+import { externalFaultNames, statuses } from '../types/workbench'
+import { interactiveReplayLocation, saveReplayDraft } from '../replayDraft'
+import { attemptOnlyLabel, executionRoundLabel, faultStageLabel, observedModesLabel } from '../productCopy'
 import { canOperate } from '../roles'
 
 const route = useRoute(), router = useRouter()
 const runId = ref(String(route.params.runId ?? ''))
 
 const snapshot = ref<RunSnapshot>(), facts = ref<TraceFact[]>([]), selected = ref('')
+const pairLink = computed(() => {
+  const pair = snapshot.value?.manifest?.workflow?.fault_pair
+  if (!snapshot.value || !pair) return
+  const current = snapshot.value.run_id
+  const [normal, fault] = pair.role === 'normal' ? [current, pair.peer_run_id] : [pair.peer_run_id, current]
+  return { path: '/reports', query: { tab: 'compare', mode: 'fault', run: normal, peer: fault } }
+})
 const external = computed(() => snapshot.value?.manifest?.adapter_type?.startsWith('external_http:') ?? false)
 const hosted = computed(() => snapshot.value?.manifest?.adapter_type?.startsWith('hosted_dialogue:') ?? false)
 const booking = computed(() => !snapshot.value?.manifest?.adapter_type || snapshot.value.manifest.adapter_type === 'langgraph_booking')
@@ -61,6 +74,7 @@ const analysisOptions = computed(() => (snapshot.value?.executions ?? []).filter
   `${item.case_key ?? ''} ${item.execution_id} ${item.status} ${statuses[item.status] ?? ''}`.toLowerCase().includes(analysisQuery.value)))
 function filterAnalysisExecutions(query: string) { analysisQuery.value = query.trim().toLowerCase() }
 const focusedFact = ref<TraceFact>(), factsElement = ref<HTMLDetailsElement>()
+const overviewNode = ref<string>()
 const executionFilter = ref(''), pane = ref<'cases' | 'trace' | 'detail'>('trace'), unread = ref(0)
 const detailElement = ref<HTMLElement>()
 let authorization = '', controller: AbortController | undefined, generation = 0, readGeneration = 0
@@ -68,6 +82,62 @@ let snapshotRequest = 0, snapshotFocusRequest = 0, locateRequest = 0, viewContex
 const visible = computed(() => facts.value.filter(f => (!executionFilter.value || !f.event.execution_id || f.event.execution_id === executionFilter.value) && (!filter.value ||
   `${f.event.type} ${f.event.node ?? ''} ${f.event.execution_id ?? ''}`.includes(filter.value))))
 const currentExecution = computed(() => snapshot.value?.executions.find(e => e.execution_id === executionFilter.value))
+const replayTargetExecution = computed(() =>
+  currentExecution.value
+  ?? snapshot.value?.executions.find(e => e.status === 'failed' || e.status === 'error')
+  ?? snapshot.value?.executions[0]
+)
+const replayBusy = ref(false)
+const frozenReplayCase = computed(() => snapshot.value?.manifest?.cases?.find(
+  item => item.case_revision_id === replayTargetExecution.value?.case_revision_id
+    && item.content.dataset_split === 'dev',
+)?.content)
+async function openInInteractiveDebug() {
+  const snap = snapshot.value, exec = replayTargetExecution.value
+  const frozen = frozenReplayCase.value, identity = authorization, page = route.fullPath
+  const identityEpoch = session.epoch.value
+  if (!snap || !exec || !frozen || replayBusy.value) return
+  const current = () => identityEpoch === session.epoch.value && page === route.fullPath
+  replayBusy.value = true
+  try {
+    const observed: string[] = []
+    let cursor = ''
+    do {
+      const params = new URLSearchParams({ limit: '100' })
+      if (cursor) params.set('cursor', cursor)
+      const result = await evidenceGet<EventPage>(`/executions/${exec.execution_id}/events?${params}`, identity)
+      if (!current()) return
+      for (const { event } of result.items) {
+        const text = event.payload.text
+        if (event.type === 'input.received' && event.execution_id === exec.execution_id
+          && event.attempt === exec.attempt && typeof text === 'string' && text.trim()) observed.push(text)
+      }
+      if (result.has_more && (!result.next_cursor || result.next_cursor === cursor)) {
+        throw new Error('执行轨迹游标不完整，请刷新后重试。')
+      }
+      cursor = result.has_more ? result.next_cursor : ''
+    } while (cursor)
+    const turns = observed.length ? observed : frozen.turns.map(t => t.user)
+    if (!turns.length) throw new Error('当前执行没有可带回的用户输入。')
+    const adapterType = snap.manifest?.adapter_type ?? 'langgraph_booking'
+    const draft = {
+      runId: snap.run_id,
+      executionId: exec.execution_id,
+      caseKey: exec.case_key ?? exec.execution_id.slice(0, 8),
+      adapterType,
+      versionId: snap.manifest?.target_version_id,
+      registeredId: adapterType.startsWith('external_http:') ? adapterType.slice('external_http:'.length) : undefined,
+      turns,
+      source: observed.length ? 'observed' as const : 'frozen' as const,
+    }
+    const id = saveReplayDraft(draft)
+    await router.push(interactiveReplayLocation(draft, id))
+  } catch (e) {
+    if (current()) error.value = (e as Error).message
+  } finally {
+    replayBusy.value = false
+  }
+}
 const pendingExternalReceipt = ref<string>()
 const activeRunStates = ['queued', 'running', 'cancelling']
 const observedActiveRun = ref<string>()
@@ -89,9 +159,41 @@ useGuideSelection(() => snapshot.value && (!route.params.runId || snapshot.value
 const detail = computed(() => facts.value.find(f => f.event.event_id === selected.value) ?? focusedFact.value)
 const references = computed(() => detail.value?.event.evidence_refs ?? [])
 const profile = computed(() => snapshot.value?.manifest?.fault_profile)
-const observedModes = computed(() => [...new Set(snapshot.value?.executions.map(e => e.timing?.gateway_mode).filter(Boolean))].map(m => m === 'offline_test_double' ? '离线受控模型' : m === 'real_provider' ? '真实模型' : m === 'external_http' ? '外部 HTTP 服务' : m === 'hosted_byok' ? '个人模型账户' : '来源待核对').join('、') || '尚未观察执行来源')
+const observedModes = computed(() => {
+  const modes = snapshot.value?.executions.flatMap(item => item.timing?.gateway_mode ? [item.timing.gateway_mode] : [])
+  return observedModesLabel([...new Set(modes)])
+})
 const offlineModel = computed(() => snapshot.value?.executions.some(e => e.timing?.gateway_mode === 'offline_test_double'))
-const injected = computed(() => snapshot.value?.executions.reduce((n,e) => n + (e.timing?.faults?.injected ?? 0), 0) ?? 0)
+const injectionSummary = computed(() => {
+  const rows = snapshot.value?.executions
+  if (!rows?.length) return '暂无注入记录'
+  let total = 0
+  let partial = false
+  for (const row of rows) {
+    const count = row.timing?.faults?.injected
+    if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) total += count
+    else partial = true
+  }
+  if (partial) return total > 0 ? `已记录至少 ${total} 次注入` : '注入次数待核对'
+  return `已注入 ${total} 次`
+})
+const executionStateNames: Record<string, string> = { ...statuses, failed: '未通过', inconclusive: '待核对' }
+const executionSummary = computed(() => {
+  const rows = snapshot.value?.executions ?? []
+  if (!rows.length) return '暂无执行'
+  const counts = new Map<string, number>()
+  for (const row of rows) {
+    const name = executionStateNames[row.status] ?? '状态待核对'
+    counts.set(name, (counts.get(name) ?? 0) + 1)
+  }
+  return [...counts].map(([name, count]) => `${name} ${count}`).join(' · ')
+})
+const faultSummary = computed(() => {
+  if (profile.value) return `${profile.value.config.fault_type} · ${injectionSummary.value}`
+  const extFault = snapshot.value?.manifest?.external_fault
+  const turn = snapshot.value?.manifest?.external_fault_turn
+  return extFault ? `${externalFaultNames[extFault]} · ${turn == null ? '最后一轮' : `第 ${turn} 轮`}` : ''
+})
 const types: Record<string, string> = {
   'run.created': '运行创建', 'run.started': '运行开始', 'run.completed': '运行结束',
   'execution.started': '执行开始', 'execution.waiting_input': '等待输入',
@@ -103,6 +205,8 @@ const types: Record<string, string> = {
   'confirmation.resumed': '确认恢复', 'state.changed': '状态变化',
   'context.compacted': '上下文压缩', 'checkpoint.restored': '检查点恢复', 'input.received': '收到输入',
   'fault.scheduled': '故障触发已登记', 'fault.injected': '故障已注入', 'fault.not_applied': '故障条件未达成',
+  'external.fault.injected': '外部故障已模拟',
+  'hosted.fault.injected': '自建故障已模拟', 'hosted.fault.not_applied': '自建故障未触发',
   'assertion.completed': '断言判定', 'evaluation.completed': '评价完成',
 }
 function viewQuery(value: string) {
@@ -194,17 +298,20 @@ function selectOverviewExecution(id: string) {
 }
 async function selectEvent(id: string) { selected.value = id; pane.value = 'detail'; await nextTick(); detailElement.value?.focus({ preventScroll: true }) }
 async function newEvents() { const last = visible.value.at(-1); if (last) { await selectEvent(last.event.event_id); document.getElementById(`trace-${last.event.event_id}`)?.scrollIntoView({ block: 'nearest' }) } unread.value = 0 }
-async function locate(id: string) {
+async function locate(id: string, fault?: TraceFact, stillSelected?: () => boolean) {
   if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) { error.value = '证据事件标识不合法。'; return }
-  if (activeTab.value !== 'trace') setTab('trace')
-  filter.value = ''; error.value = ''
+  if (!fault && activeTab.value !== 'trace') setTab('trace')
+  error.value = ''
   const ticket = readGeneration, run = snapshot.value?.run_id, context = viewContext, request = ++locateRequest
   if (!run) return
-  const isCurrent = () => ticket === readGeneration && context === viewContext && request === locateRequest
+  const isCurrent = () => ticket === readGeneration && context === viewContext && request === locateRequest && (!stillSelected || stillSelected())
   try {
     const found = facts.value.find(f => f.event.event_id === id) ?? checkedFact(await evidenceGet<TraceFact>(`/runs/${run}/events/${id}`, authorization), run)
     if (!isCurrent()) return
     if (found.event.event_id !== id) throw new Error('证据事件与定位目标不匹配。')
+    if (fault && !matchesFaultRequest(found, fault)) throw new Error('上游事件与该故障的工具请求不匹配。')
+    if (activeTab.value !== 'trace') activeTab.value = 'trace'
+    filter.value = ''
     focusedFact.value = found; selected.value = id
     executionFilter.value = focusedFact.value.event.execution_id ?? ''; pane.value = 'detail'
     void router.replace({ query: { ...viewQuery('trace'), event: id } })
@@ -256,10 +363,14 @@ async function load(fromHead = false) {
     const next = await evidenceGet<RunSnapshot>(`/runs/${runId.value.trim()}/snapshot`, authorization)
     if (ticket !== readGeneration) return
     snapshot.value = next; facts.value = []; selected.value = ''; filter.value = ''; focusedFact.value = undefined
-    const linkedExecution = String(route.query.execution ?? '')
+    const sameRun = route.params.runId === next.run_id
+    const linkedExecution = sameRun ? String(route.query.execution ?? '') : ''
     executionFilter.value = next.executions.find(item => item.execution_id === linkedExecution)?.execution_id ?? next.executions[0]?.execution_id ?? ''; unread.value = 0
     after.value = fromHead ? `v1:${next.run_id}:0:0` : next.tail_cursor
-    await router.replace({ path: `/runs/${next.run_id}`, query: route.query })
+    const path = `/runs/${next.run_id}`
+    if (route.path !== path) {
+      await router.replace({ path })
+    }
     if (ticket !== readGeneration) return
     await page(); if (ticket !== readGeneration) return; state.value = fromHead ? '历史阅读' : '快照已载入'
     if (route.query.event && (!route.query.view || activeTab.value === 'trace') && !fromHead) await locate(String(route.query.event))
@@ -332,9 +443,17 @@ async function download(reference: string) {
 function offline() { if (live.value) { state.value = '网络离线'; controller?.abort('offline') } }
 function online() { if (live.value) { state.value = '等待重连'; error.value = '' } }
 onMounted(() => { window.addEventListener('offline', offline); window.addEventListener('online', online); if (workspace.authorization.value && runId.value) void load() })
-watch(() => route.params.runId, value => { if (value && value !== runId.value) { stop(); runId.value = String(value); snapshot.value = undefined; if (workspace.authorization.value) void load() } })
+watch(() => route.params.runId, value => {
+  runId.value = String(value ?? '')
+  if (runId.value === snapshot.value?.run_id) return
+  if (runId.value && workspace.authorization.value) { void load(); return }
+  stop(); readGeneration++; snapshot.value = undefined; facts.value = []; busy.value = false; error.value = ''; state.value = '未连接'
+})
 watch(workspace.authorization, (value, old) => { if (value !== old) { stop(); readGeneration++; authorization = ''; snapshot.value = undefined; facts.value = []; focusedFact.value = undefined; selected.value = ''; error.value = ''; busy.value = false } })
 watch([() => route.query.view, analysisAllowed, basic], ([value]) => { activeTab.value = allowedTab(value) })
+watch([() => snapshot.value?.run_id, executionFilter, () => currentExecution.value?.attempt], () => {
+  overviewNode.value = undefined
+}, { flush: 'sync' })
 watch([activeTab, executionFilter], () => {
   if (activeTab.value !== 'analysis' || analysisIntent.value !== executionFilter.value) analysisIntent.value = ''
 }, { flush: 'sync' })
@@ -367,13 +486,22 @@ onBeforeUnmount(() => {
         <template v-if="snapshot">
           <RouterLink class="ac-action" :to="`/workbench?source=${snapshot.run_id}&action=copy`">复制并修改</RouterLink>
           <RouterLink class="ac-action" :to="`/workbench?source=${snapshot.run_id}&action=rerun`">按原配置再次运行</RouterLink>
+          <RouterLink v-if="!pairLink" class="ac-action" :to="{ path: '/workbench', query: { source: snapshot.run_id, action: 'copy', pair: '1' } }">复用条件做故障对照</RouterLink>
+          <template v-if="snapshot.manifest?.workflow?.fault_pair && pairLink">
+            <RouterLink class="ac-action" :to="`/runs/${snapshot.manifest.workflow.fault_pair.peer_run_id}`">
+              {{ snapshot.manifest.workflow.fault_pair.role === 'fault' ? '查看配对正常组' : '查看配对故障组' }}
+            </RouterLink>
+            <RouterLink class="ac-action" :to="pairLink">进入故障对照</RouterLink>
+          </template>
+          <button v-if="frozenReplayCase" type="button" class="ac-action" :disabled="replayBusy" @click="openInInteractiveDebug">在交互测试中复现调试 →</button>
         </template>
       </nav>
     </header>
     <div :class="{ 'loaded-run-tools': snapshot }">
       <details class="connection-panel" :open="!snapshot">
         <summary>{{ snapshot ? '切换运行' : '选择运行' }}<span>{{ snapshot?.run_id.slice(0, 8) ?? '载入一个已有运行' }}</span></summary>
-        <form class="evidence-access" @submit.prevent="load()">
+        <form class="evidence-access evidence-run-picker" @submit.prevent="load()">
+          <div class="evidence-run-search"><span>已有运行</span><RunSearchSelect v-model="runId" label="搜索已有运行" :disabled="busy" /></div>
           <label class="run-field">运行 UUID<ElInput v-model="runId" placeholder="粘贴运行标识" aria-label="运行 UUID" /></label>
           <ElButton type="primary" native-type="submit" :loading="busy">载入最近事件</ElButton>
           <small v-if="snapshot">实际来源 {{ observedModes }}</small>
@@ -383,7 +511,9 @@ onBeforeUnmount(() => {
         <dl class="run-context-bar" aria-label="运行快照">
           <div><dt>版本 ID</dt><dd>{{ snapshot.manifest?.target_version_id ?? '未记录' }}</dd></div>
           <div><dt>运行状态</dt><dd>{{ statuses[snapshot.status] ?? snapshot.status }}</dd></div>
-          <div><dt>持久事件</dt><dd>{{ snapshot.event_count }}</dd></div>
+          <div><dt>保存的执行状态</dt><dd>{{ executionSummary }}</dd></div>
+          <div v-if="faultSummary"><dt>故障配置</dt><dd>{{ faultSummary }}</dd></div>
+          <div><dt>轨迹事件</dt><dd>{{ snapshot.event_count }}</dd></div>
           <div><dt>执行数量</dt><dd>{{ snapshot.executions.length }}</dd></div>
           <div v-if="snapshot.pending_model_observations"><dt>待返回模型观察</dt><dd>{{ snapshot.pending_model_observations }}</dd></div>
         </dl>
@@ -409,21 +539,30 @@ onBeforeUnmount(() => {
       <aside v-if="profile && !['diagnosis','overview'].includes(activeTab)" class="evidence-fault-strip" aria-label="冻结故障配置">
         <Lightning aria-hidden="true" />
         <details>
-          <summary>故障 {{ profile.config.fault_type }} · {{ profile.config.trigger_stage }} <span>已注入 {{ injected }} 次</span></summary>
-          <p>{{ profile.config.profile_key }} / 修订 {{ profile.config.revision }}</p>
+          <summary>故障 {{ profile.config.fault_type }} · {{ faultStageLabel(profile.config.trigger_stage) }} <span>{{ injectionSummary }}</span></summary>
+          <p>{{ profile.config.profile_key }} / 修订 {{ profile.config.revision }} · 阶段 {{ profile.config.trigger_stage }}</p>
           <p>目标 {{ profile.config.target_tool }} · 种子 {{ profile.config.seed }} · 每执行最多 {{ profile.config.max_triggers }} 次</p>
           <small>结合断言和实际副作用核对故障是否生效。</small>
         </details>
         <ElButton class="ac-action" @click="setTab('trace'); filter = 'fault.'">只看故障</ElButton>
       </aside>
-      <ExternalRunOverview v-if="external && ['overview','diagnosis'].includes(activeTab)" :snapshot="snapshot" :execution-id="executionFilter" :diagnosis="activeTab === 'diagnosis'" :refresh="refreshSnapshot" :show-analysis="analysisAllowed" @execution="selectOverviewExecution" @assertions="setTab('assertions'); focusView('assertions')" @trace="setTab('trace'); focusView('trace')" @diagnose="openDiagnosis" @analysis="id => openAnalysis(id, true)" @receipt-pending="pendingExternalReceipt = $event" />
-      <HostedRunOverview v-else-if="hosted && ['overview','diagnosis'].includes(activeTab)" :snapshot="snapshot" :execution-id="executionFilter" :diagnosis="activeTab === 'diagnosis'" @execution="selectOverviewExecution" @assertions="setTab('assertions'); focusView('assertions')" @trace="setTab('trace'); focusView('trace')" @diagnose="openDiagnosis" />
-      <RefundRunOverview v-else-if="activeTab === 'overview' && snapshot.manifest?.adapter_type === 'reference_refund'" :snapshot="snapshot" :execution-id="executionFilter" :show-analysis="analysisAllowed" @execution="selectExecution" @assertions="setTab('assertions')" @diagnosis="openDiagnosis" @analysis="id => openAnalysis(id, true)" />
-      <ReliabilityOverview v-else-if="activeTab === 'overview'" :show-analysis="analysisAllowed" :run-id="snapshot.run_id" :authorization="authorization" :execution-id="executionFilter" :revision="`${snapshot.cursor}:${snapshot.status}:${snapshot.executions.map(e=>`${e.status}:${e.timing?.evaluation?.verdict ?? ''}`).join(',')}`" @execution="selectOverviewExecution" @locate="locate" @snapshot="showExecutionSnapshot" @assertion="showAssertion" @diagnosis="openDiagnosis" @analysis="id => openAnalysis(id, true)" />
-      <ChainDiagnostics v-if="activeTab === 'diagnosis' && !external && !hosted" :show-analysis="analysisAllowed" :snapshot="snapshot" :facts="facts" :execution-id="executionFilter" :authorization="authorization" :more="more" :busy="busy" @execution="selectExecution" @locate="locate" @head="load(true)" @next="nextPage(facts.length >= 500)" @assertions="setTab('assertions')" @analysis="openAnalysis(executionFilter)" @download="download" />
+      <ExternalRunOverview :facts="facts" @locate="locate" v-if="external && ['overview','diagnosis'].includes(activeTab)" :snapshot="snapshot" :execution-id="executionFilter" :diagnosis="activeTab === 'diagnosis'" :refresh="refreshSnapshot" :show-analysis="analysisAllowed" @execution="selectOverviewExecution" @assertions="setTab('assertions'); focusView('assertions')" @trace="setTab('trace'); focusView('trace')" @diagnose="openDiagnosis" @analysis="id => openAnalysis(id, true)" @receipt-pending="pendingExternalReceipt = $event" />
+      <HostedRunOverview :facts="facts" @locate="locate" v-else-if="hosted && ['overview','diagnosis'].includes(activeTab)" :snapshot="snapshot" :execution-id="executionFilter" :diagnosis="activeTab === 'diagnosis'" @execution="selectOverviewExecution" @assertions="setTab('assertions'); focusView('assertions')" @trace="setTab('trace'); focusView('trace')" @diagnose="openDiagnosis" />
+      <RefundRunOverview :initial-node="overviewNode" @node="overviewNode = $event" :facts="facts" @locate="locate" v-else-if="activeTab === 'overview' && snapshot.manifest?.adapter_type === 'reference_refund'" :snapshot="snapshot" :execution-id="executionFilter" :show-analysis="analysisAllowed" @execution="selectOverviewExecution" @assertions="setTab('assertions'); focusView('assertions')" @diagnosis="openDiagnosis" @analysis="id => openAnalysis(id, true)" />
+      <ReliabilityOverview :initial-node="overviewNode" @node="overviewNode = $event" :facts="facts" v-else-if="activeTab === 'overview'" :show-analysis="analysisAllowed" :run-id="snapshot.run_id" :authorization="authorization" :execution-id="executionFilter" :revision="`${snapshot.cursor}:${snapshot.status}:${snapshot.executions.map(e=>`${e.status}:${e.timing?.evaluation?.verdict ?? ''}`).join(',')}`" @execution="selectOverviewExecution" @locate="locate" @snapshot="showExecutionSnapshot" @assertion="showAssertion" @diagnosis="openDiagnosis" @analysis="id => openAnalysis(id, true)" />
+      <ChainDiagnostics :initial-node="overviewNode" @node="overviewNode = $event" v-if="activeTab === 'diagnosis' && !external && !hosted" :show-analysis="analysisAllowed" :snapshot="snapshot" :facts="facts" :execution-id="executionFilter" :authorization="authorization" :more="more" :busy="busy" @execution="selectExecution" @locate="locate" @head="load(true)" @next="nextPage(facts.length >= 500)" @assertions="analysisAssertions" @analysis="openAnalysis(executionFilter)" @download="download" />
       <AssertionsPanel v-if="activeTab === 'assertions'" :run-id="snapshot.run_id" :authorization="authorization" :execution-id="executionFilter" :executions="snapshot.executions" :assertion-id="Number(route.query.assertion) || undefined" :evaluator-version="String(route.query.evaluator ?? '')" @locate="locate" @snapshot="showSnapshot" />
       <RelationsPanel v-if="activeTab === 'relations'" :run-id="snapshot.run_id" :authorization="authorization" @locate="locate" @snapshot="showSnapshot" />
       <div v-if="activeTab === 'analysis' && analysisAllowed">
+        <RunBatchJudgeCard
+          v-if="['completed', 'failed', 'cancelled'].includes(snapshot.status)"
+          :run-id="snapshot.run_id"
+        />
+        <RunRetrospectiveCard
+          v-if="['completed', 'failed', 'cancelled'].includes(snapshot.status)"
+          scope="run"
+          :run-id="snapshot.run_id"
+        />
         <div v-if="snapshot.executions.length > 1" class="semantic-execution-picker ac-material-card">
           <div class="semantic-picker-heading"><span class="run-tab-icon"><component :is="moduleIcons.analysis" aria-hidden="true" /></span><div><label for="analysis-execution-select">选择要解读的执行</label><p>按用例、执行标识或状态查找</p></div></div>
           <ElSelect id="analysis-execution-select" :model-value="executionFilter" class="semantic-execution-select" aria-label="选择要解读的执行" placeholder="请选择执行" filterable :filter-method="filterAnalysisExecutions" :fit-input-width="true" popper-class="semantic-execution-dropdown" :no-data-text="analysisQuery ? '未找到匹配的执行' : '暂无可选执行'" no-match-text="未找到匹配的执行" @change="selectOverviewExecution" @visible-change="open => { if (!open) analysisQuery = '' }">
@@ -450,10 +589,10 @@ onBeforeUnmount(() => {
       </div>
       <div class="mobile-panes" role="group" aria-label="工作台分栏"><button :aria-pressed="pane === 'cases'" @click="pane = 'cases'">用例</button><button :aria-pressed="pane === 'trace'" @click="pane = 'trace'">轨迹</button><button :aria-pressed="pane === 'detail'" @click="pane = 'detail'">证据</button></div>
       <div class="evidence-workspace execution-workspace" :data-pane="pane">
-        <aside class="execution-rail" aria-label="运行用例"><div class="evidence-pane-title"><h2>运行用例</h2><span>{{ snapshot.executions.length }}</span></div><button :class="{active: !executionFilter}" :aria-pressed="!executionFilter" @click="selectExecution('')">全部执行</button><button v-for="(item,index) in snapshot.executions" :key="item.execution_id" :class="{active: executionFilter === item.execution_id}" :aria-pressed="executionFilter === item.execution_id" @click="selectExecution(item.execution_id)"><strong>{{ item.case_key ?? `执行 ${index + 1}` }}</strong><span>{{ statuses[item.status] ?? item.status }}</span><small>重复 {{ item.repeat_no ?? 1 }} · attempt {{ item.attempt }}</small></button></aside>
+        <aside class="execution-rail" aria-label="运行用例"><div class="evidence-pane-title"><h2>运行用例</h2><span>{{ snapshot.executions.length }}</span></div><button :class="{active: !executionFilter}" :aria-pressed="!executionFilter" @click="selectExecution('')">全部执行</button><button v-for="(item,index) in snapshot.executions" :key="item.execution_id" :class="{active: executionFilter === item.execution_id}" :aria-pressed="executionFilter === item.execution_id" @click="selectExecution(item.execution_id)"><strong>{{ item.case_key ?? `执行 ${index + 1}` }}</strong><span>{{ statuses[item.status] ?? item.status }}</span><small>{{ executionRoundLabel(item.repeat_no, item.attempt) }}</small></button></aside>
         <section class="event-list" aria-label="持久事件列表">
           <div class="evidence-pane-title"><h2>事件时间线</h2><span>{{ visible.length }} / {{ facts.length }} 条已载入</span></div>
-          <p v-if="!visible.length" class="evidence-empty">{{ facts.length ? '没有匹配的事件。' : '尚无持久事件。' }}</p>
+          <p v-if="!visible.length" class="evidence-empty">{{ facts.length ? '没有匹配的事件。' : '尚无已记录事件。' }}</p>
           <ol>
             <li v-for="fact in visible" :key="fact.event.event_id">
               <button :id="`trace-${fact.event.event_id}`" :class="{ selected: selected === fact.event.event_id }" :aria-pressed="selected === fact.event.event_id"
@@ -461,7 +600,7 @@ onBeforeUnmount(() => {
                 <span class="event-order">{{ String(fact.event.run_seq).padStart(3, '0') }}</span>
                 <span class="event-copy"><strong>{{ types[fact.event.type] ?? fact.event.type }}</strong>
                   <small>{{ fact.event.node ?? (fact.event.scope === 'run' ? '运行' : '执行') }}<template v-if="fact.event.node_visit"> · 第{{ fact.event.node_visit }}次访问</template></small>
-                </span><span class="event-time">{{ new Date(fact.event.timestamp).toLocaleTimeString('zh-CN', { hour12: false }) }}<small v-if="fact.event.attempt">attempt {{ fact.event.attempt }}</small></span>
+                </span><span class="event-time">{{ new Date(fact.event.timestamp).toLocaleTimeString('zh-CN', { hour12: false }) }}<small v-if="fact.event.scope === 'execution'">{{ attemptOnlyLabel(fact.event.attempt) }}</small></span>
               </button>
             </li>
           </ol>
@@ -470,12 +609,15 @@ onBeforeUnmount(() => {
           <div class="evidence-pane-title"><h2>证据详情</h2><span>只读 · 原始记录</span></div>
           <template v-if="detail">
             <h3>{{ detail.event.type }}</h3>
-            <p v-if="focusedFact && !facts.some(f => f.event.event_id === focusedFact!.event.event_id)" class="focused-event-note">已按断言引用定位到持久事件；当前分页和同步游标保持不变。</p>
-            <details class="event-identity"><summary>事件身份与关联</summary>
-            <dl><dt>事件</dt><dd>{{ detail.event.event_id }}</dd>
-              <dt>归属</dt><dd>{{ detail.event.execution_id ?? '运行级事件' }}</dd>
+            <p v-if="types[detail.event.type]" class="evidence-hint">{{ types[detail.event.type] }}</p>
+            <p v-if="focusedFact && !facts.some(f => f.event.event_id === focusedFact!.event.event_id)" class="focused-event-note">已按断言引用定位到对应轨迹事件；当前列表分页和同步游标保持不变。</p>
+            <details class="event-identity"><summary>技术与审计详情（事件身份与序号）</summary>
+            <dl><dt>事件标识</dt><dd>{{ detail.event.event_id }}</dd>
+              <dt>归属执行</dt><dd>{{ detail.event.execution_id ?? '运行级事件' }}</dd>
               <dt>工具调用</dt><dd>{{ detail.event.tool_call_id ?? '—' }}</dd>
-              <dt>父事件</dt><dd><button v-if="detail.event.parent_event_id" class="event-parent" @click="locate(detail!.event.parent_event_id!)">{{ detail.event.parent_event_id }}</button><template v-else>—</template></dd>
+              <dt>父事件</dt><dd><button v-if="detail.event.parent_event_id" class="event-parent ac-action" @click="locate(detail!.event.parent_event_id!)">{{ detail.event.parent_event_id }}</button><template v-else>—</template></dd>
+              <dt>协议版本 (schema)</dt><dd>{{ detail.event.schema_version }}</dd>
+              <dt>运行 / 执行序号</dt><dd>run_seq {{ detail.event.run_seq }} · seq {{ detail.event.seq }}</dd>
             </dl>
             </details>
             <ElButton v-for="reference in references" :key="reference" size="small" @click="download(reference)">下载完整证据与哈希</ElButton>
@@ -485,13 +627,12 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="detail.event.type === 'state.changed'" class="fault-comparison"><div><h4>变更前</h4><pre>{{ JSON.stringify(detail.event.payload.before ?? detail.event.payload.previous ?? '请展开完整事件查看字段来源', null, 2) }}</pre></div><div><h4>变更后</h4><pre>{{ JSON.stringify(detail.event.payload.after ?? detail.event.payload.changes ?? detail.event.payload, null, 2) }}</pre></div></div>
             <details class="event-raw"><summary>原始事件 JSON</summary><pre tabindex="0" aria-label="事件原始数据">{{ JSON.stringify(detail.event.payload, null, 2) }}</pre></details>
-            <small class="evidence-hint">schema {{ detail.event.schema_version }} · run_seq {{ detail.event.run_seq }} · seq {{ detail.event.seq }}</small>
           </template><p v-else class="evidence-empty">选择一条事件，查看调用参数、返回结果和状态差异。</p>
         </section>
       </div>
       </div>
-      <details ref="factsElement" class="evidence-facts"><summary>执行快照与预算</summary><div class="heading-with-info"><h3>{{ external ? '外部执行记录' : '业务查证' }}</h3><InfoHint v-if="!external" label="SQL快照" text="执行时记录的SQL快照；证据不足不能作为确定结论。任务达成与可靠性判定分别核对。" /></div><template v-if="currentExecution && !external"><div class="business-comparison"><section><h4>执行前</h4><pre aria-label="业务执行前快照">{{ JSON.stringify(currentExecution.before, null, 2) }}</pre></section><section><h4>执行后</h4><pre aria-label="业务执行后快照">{{ JSON.stringify(currentExecution.after, null, 2) }}</pre></section></div><ElButton v-for="fact in facts.filter(f => f.event.execution_id === executionFilter && ['execution.completed','execution.error','execution.cancelled'].includes(f.event.type))" :key="fact.event.event_id" size="small" @click="locate(fact.event.event_id)">定位执行结束事件</ElButton></template><details><summary>全部执行、预算与版本指纹</summary><pre>{{ JSON.stringify({ executions: snapshot.executions, budget: snapshot.budget, manifest_hash: snapshot.manifest_hash }, null, 2) }}</pre></details></details>
-      <p v-if="activeTab === 'trace'" class="evidence-hint">每个阅读窗口最多 500 条事件。下一窗口沿当前游标继续读取。</p>
+      <details ref="factsElement" class="evidence-facts"><summary>执行快照与预算</summary><div class="heading-with-info"><h3>{{ external ? '外部执行记录' : '业务查证' }}</h3><InfoHint v-if="!external" label="SQL快照" text="执行时记录的SQL快照；证据不足不能作为确定结论。任务达成与可靠性判定分别核对。" /></div><template v-if="currentExecution && !external"><div class="business-comparison"><section><h4>执行前</h4><pre aria-label="业务执行前快照">{{ JSON.stringify(currentExecution.before, null, 2) }}</pre></section><section><h4>执行后</h4><pre aria-label="业务执行后快照">{{ JSON.stringify(currentExecution.after, null, 2) }}</pre></section></div><ElButton v-for="fact in facts.filter(f => f.event.execution_id === executionFilter && ['execution.completed','execution.error','execution.cancelled'].includes(f.event.type))" :key="fact.event.event_id" size="small" @click="locate(fact.event.event_id)">定位执行结束事件</ElButton></template><details><summary>技术与审计详情（全部执行、预算与版本指纹）</summary><pre>{{ JSON.stringify({ executions: snapshot.executions, budget: snapshot.budget, manifest_hash: snapshot.manifest_hash }, null, 2) }}</pre></details></details>
+      <p v-if="activeTab === 'trace'" class="evidence-hint">每个阅读窗口最多 500 条事件，可继续向后读取其余轨迹。</p>
       </div>
     </template>
     <div v-else class="empty-state"><h3>从一个真实运行开始</h3><p>输入运行标识，使用当前平台身份读取快照和持久事件流。</p></div>
@@ -538,6 +679,12 @@ onBeforeUnmount(() => {
 .loaded-run-tools .connection-panel > summary:hover { background: var(--ac-glass-hover); }
 .loaded-run-tools .connection-panel > summary > span { margin-inline-start: 4px; font: 12px var(--ac-mono); }
 .loaded-run-tools .connection-panel .evidence-access { margin-top: 6px; background: var(--ac-surface); }
+.connection-panel .evidence-run-picker { grid-template-columns: minmax(0, 1fr) auto; }
+.evidence-run-search { display: grid; gap: 7px; grid-column: 1 / -1; color: var(--ac-text); font-size: 13px; }
+.evidence-run-picker .run-field, .evidence-run-picker > .el-button { grid-column: auto; align-self: end; }
+@media (max-width: 540px) {
+  .connection-panel .evidence-run-picker { grid-template-columns: minmax(0, 1fr); }
+}
 .loaded-run-tools .run-context-bar {
   flex: 1;
   gap: 6px clamp(10px, 1.55vw, 23px);
@@ -550,7 +697,7 @@ onBeforeUnmount(() => {
 .run-context-bar > div { display: grid; gap: 2px; }
 .run-context-bar dt { font-size: 11px; color: var(--ac-muted); }
 .run-context-bar dd { margin: 0; font-size: 14px; font-weight: 630; color: var(--ac-ink); }
-.loaded-run-tools :deep(.execution-controls) { margin: 0; justify-content: flex-end; }
+.loaded-run-tools :deep(.execution-controls) { margin: 0; justify-content: flex-end; scroll-margin-block-start: 76px; }
 .run-view-tabs {
   display: grid;
   grid-auto-flow: column;

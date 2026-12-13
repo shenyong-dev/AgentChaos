@@ -39,12 +39,14 @@ def test_open_local_policy_does_not_authorize_other_environments(environment):
 
 def test_policy_requires_explicit_opt_in_matching_authorization_and_model():
     assert authorized(local_settings())
+    assert authorized(local_settings(agent_thinking="enabled", agent_model="deepseek-reasoner"))
     assert limits(local_settings())["session_calls"] is None
     for change in (
         {"interactive_local_unlimited": False},
         {"model_budget_authorization_id": AUTHORIZATION},
         {"allow_paid_model_calls": False},
-        {"agent_thinking": "enabled"},
+        {"agent_model": "invalid model name"},
+        {"agent_max_output_tokens": 4097},
     ):
         assert not authorized(local_settings(**change))
 

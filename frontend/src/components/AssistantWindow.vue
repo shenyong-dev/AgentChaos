@@ -51,7 +51,7 @@ watch([currentCue, assistantOpen, guideOpen], ([current, open, guide]) => {
 
 const adminHelp = [
   { title: '排查登录问题', text: '在登录日志中筛选账号、结果和时间，再打开对应的登录明细。' },
-  { title: '核对模型调用权限', text: '全局与账号的真实模型调用开关都开启后，相关测试才能发起新调用。' },
+  { title: '核对模型配置', text: '平台模型由服务端配置，个人模型可在顶部工具栏连接厂商 API Key。' },
   { title: '查看运行进度', text: '在全站运行中打开执行明细，核对每条用例的状态和尝试次数。' },
 ]
 const dwellTips: Partial<Record<PageID, string>> = {

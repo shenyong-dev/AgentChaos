@@ -14,8 +14,10 @@ from test_external_agents import remote, send_data  # noqa: F401
 from test_reports import lab  # noqa: F401
 
 from app.agents.errors import AgentError
+from app.evaluation.service import EvaluationService
 from app.executors.control import database_now
 from app.executors.runner import run_execution
+from app.executors.service import RunService
 from app.external.cases import CaseFile
 from app.external.receipts import cancel_remote, reconcile
 from app.external.runner import Calls
@@ -83,7 +85,7 @@ def start(lab, values, *, approve=True):
     return runs, run_id, execution
 
 
-def test_registration_review_run_evidence_and_three_format_export(lab, remote):
+def test_registration_review_run_evidence_and_three_format_export(lab, remote, tmp_path):
     values = setup(lab, remote)
     engine, redis, settings, service, registered, imported, _ = values
     with pytest.raises(AgentError):
@@ -107,14 +109,46 @@ def test_registration_review_run_evidence_and_three_format_export(lab, remote):
     )
     with pytest.raises(AgentError):
         runs.read(999999, run_id)
-    report = ReportService(engine, settings).read(1, run_id)
+    reports = ReportService(engine, settings)
+    report = reports.read(1, run_id)
     assert report["knowledge"] == []
     assert {r["metric"] for r in report["executions"][0]["assertions"]} == {
         "evidence_complete",
         "reply_literals",
     }
-    exports = ReportService(engine, settings).export(1, run_id, ExportReport(request_id=uuid4()))
+    comparison = reports.comparison(1, run_id, run_id)
+    assert comparison["conditions_match"], comparison["checks"]
+    assert comparison["reliability_rate_delta"] == 0.0
+    exports = reports.export(1, run_id, ExportReport(request_id=uuid4()))
     assert len(exports["items"]) == 3
+
+    with Session(engine) as db, db.begin():
+        db.get(Target, registered["target_id"]).archived_at = database_now(db)
+    archived = settings.model_copy(
+        update={"external_agent_registry_path": str(tmp_path / "absent.agent")}
+    )
+    historical = ReportService(engine, archived)
+    assert historical.read(1, run_id)["executions"] == report["executions"]
+    assert historical.comparison(1, run_id, run_id)["conditions_match"]
+    assert EvaluationService(engine, archived).evaluate(1, execution)["verdict"] == "passed"
+    assert not RunService(engine, archived).can_consume(execution)
+
+
+def test_registered_native_agent_sandbox_uses_prepare_and_continues(lab, remote):
+    _, _, _, service, *_ = setup(lab, remote)
+    operations = remote[2]["operations"]
+    offset = len(operations)
+    first_id = str(uuid4())
+    first = service.sandbox_turn(1, "example", request_id=first_id, text_input="你好")
+    assert first["status"] == "received" and first["assistant_text"] == "收到：你好"
+    assert service.sandbox_turn(1, "example", request_id=first_id, text_input="你好") == first
+    second = service.sandbox_turn(
+        1, "example", request_id=str(uuid4()), text_input="谢谢", session_id=first["session_id"],
+        revision=1,
+    )
+    assert second["status"] == "received" and second["assistant_text"] == "收到：谢谢"
+    assert second["session_id"] == first["session_id"]
+    assert operations[offset:] == ["prepare", "execute", "execute"]
 
 
 def test_unknown_receipt_is_reconciled_without_recovery_or_second_execute(lab, remote):

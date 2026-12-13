@@ -9,7 +9,8 @@ from app.agents.errors import AgentError
 from app.auth.admin import AdminService
 from app.auth.login_events import RETENTION_DAYS, list_login_events
 from app.auth.service import SessionService, get_session_service
-from app.core.roles import AccountRole
+from app.core.passwords import ACCOUNT_PASSWORD_MAX_LENGTH, ACCOUNT_PASSWORD_MIN_LENGTH
+from app.core.roles import ACCOUNT_USERNAME_PATTERN, AccountRole
 from app.executors.service import RunService
 from app.schemas.common import Envelope
 
@@ -20,8 +21,10 @@ log = logging.getLogger("agentchaos.admin")
 
 class CreateAccount(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    username: str = Field(pattern=r"^[a-z][a-z0-9_-]{2,31}$")
-    password: SecretStr = Field(min_length=12, max_length=128)
+    username: str = Field(pattern=ACCOUNT_USERNAME_PATTERN)
+    password: SecretStr = Field(
+        min_length=ACCOUNT_PASSWORD_MIN_LENGTH, max_length=ACCOUNT_PASSWORD_MAX_LENGTH
+    )
     role: AccountRole = "user"
 
 
@@ -29,18 +32,15 @@ class UpdateAccount(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: AccountRole | None = None
     enabled: bool | None = Field(default=None, strict=True)
-    password: SecretStr | None = Field(default=None, min_length=12, max_length=128)
+    password: SecretStr | None = Field(
+        default=None, min_length=ACCOUNT_PASSWORD_MIN_LENGTH, max_length=ACCOUNT_PASSWORD_MAX_LENGTH
+    )
 
     @model_validator(mode="after")
     def requested(self):
         if self.role is None and self.enabled is None and self.password is None:
             raise ValueError("No account changes")
         return self
-
-
-class ModelCalls(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    enabled: bool = Field(strict=True)
 
 
 def administrator(request: Request, auth: Auth):
@@ -58,25 +58,6 @@ Cursor = Annotated[int, Query(ge=0, le=18446744073709551615)]
 def summary(request: Request, context: Admin):
     _, service = context
     return Envelope(data=service.summary(), request_id=request.state.request_id)
-
-
-@router.patch("/model-calls")
-def model_calls(body: ModelCalls, request: Request, context: Admin):
-    actor, service = context
-    return Envelope(
-        data=service.change_model_calls(actor, body.enabled), request_id=request.state.request_id
-    )
-
-
-@router.patch("/accounts/{target}/model-calls")
-def account_model_calls(
-    body: ModelCalls, request: Request, context: Admin, target: Annotated[int, Path(gt=0)]
-):
-    actor, service = context
-    return Envelope(
-        data=service.change_model_calls(actor, body.enabled, target),
-        request_id=request.state.request_id,
-    )
 
 
 @router.get("/accounts")

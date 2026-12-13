@@ -8,7 +8,9 @@ from fastapi import APIRouter, Depends, Query, Request
 from redis import Redis
 
 from app.api.booking import booking_identity, get_booking_engine
+from app.api.cases import Identity as CaseIdentity
 from app.core.config import get_settings
+from app.interactive.cases import SaveBookingInteractiveCase, save_interactive_case
 from app.interactive.service import InteractionService
 from app.schemas.agent import DemoMessage, DemoResume, DemoRetry
 from app.schemas.common import Envelope, ErrorEnvelope
@@ -143,5 +145,18 @@ def retry(
 ) -> Envelope[dict]:
     return Envelope(
         data=service.act(user, str(session_id), body.model_dump(mode="json"), "retry"),
+        request_id=request.state.request_id,
+    )
+
+
+@router.post("/cases", status_code=201)
+def save_case(
+    body: SaveBookingInteractiveCase, request: Request, user: CaseIdentity, service: Service
+) -> Envelope[dict]:
+    return Envelope(
+        data=save_interactive_case(
+            service.engine, service.settings, user, "booking", body,
+            source_clock=service.capture_clock,
+        ),
         request_id=request.state.request_id,
     )

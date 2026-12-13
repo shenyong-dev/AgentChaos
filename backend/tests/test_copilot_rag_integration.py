@@ -132,10 +132,10 @@ def test_missing_index_keeps_readable_status_without_fabricating_knowledge(lab):
     assert not any(s["content"].get("kind") == "knowledge" for s in result["sources"])
 
 
-def test_context_budget_drops_optional_knowledge_but_keeps_original_source_hash(lab):
+def test_context_budget_compacts_optional_knowledge_but_keeps_original_source_hash(lab):
     class LargeTools(SourceTools):
         def read_guide(self):
-            return self.add("read_guide", "机械大指南", {"body": "x" * 20000}, limit=22000)
+            return self.add("read_guide", "机械大指南", {"body": "x" * 56_000}, limit=58_000)
 
     class LargeRag(ControlledRag):
         def retrieve(self, *args):
@@ -157,8 +157,9 @@ def test_context_budget_drops_optional_knowledge_but_keeps_original_source_hash(
     result = ask(service, create(lab, service=service), "机械字节预算控制")
     assert result["status"] == "completed", result
     assert result["knowledge_context_truncated"] is True
+    assert any(s.get("_context_compacted") for s in gateway.payload["source"])
     assert (
         len(next(s for s in result["sources"] if s["tool"] == "read_guide")["content"]["body"])
-        == 20000
+        == 56_000
     )
     assert all(s["content_hash"] == canonical_hash(s["content"]) for s in result["sources"])

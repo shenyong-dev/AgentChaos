@@ -2,6 +2,7 @@
 
 import json
 from collections import OrderedDict
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from threading import RLock
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -16,20 +17,33 @@ from app.agents.versions import canonical_hash
 from app.core.config import PROJECT_ROOT
 from app.core.deployment import source_fingerprint
 from app.core.model_access import denied_call, guard_model_call
+from app.core.model_routing import dev_ledger_key
+from app.core.model_sources import (
+    model_options,
+    normalize_saved_route,
+    resolve_model_route,
+    route_request_from_saved,
+    verify_continuation_route,
+)
 from app.db.fixtures import initialize_fixture
 from app.interactive.budget import (
     AUTHORIZATION,
-    CALL_LIMIT,
     LOCAL_AUTHORIZATION,
     InteractionBudget,
-    authorized,
     limits,
-    local_unlimited,
 )
 from app.models import Booking, BookingDraft, TargetVersion
 from app.services.booking import utc_now
 
 PREFIX = "ac:t17d:session"
+
+
+def _local_budget_history(session_id):
+    return [
+        f"ac:t17d:budget:{AUTHORIZATION}:agent:session:{session_id}",
+        f"ac:local:interactive:budget:{LOCAL_AUTHORIZATION}:agent:session:{session_id}",
+        f"{dev_ledger_key('agent')}:session:{session_id}",
+    ]
 
 
 class InteractionService:
@@ -103,41 +117,36 @@ class InteractionService:
             with Session(self.engine) as db:
                 denied = denied_call(db, user_id)
         budget = InteractionBudget(self.redis, self.settings, "access")
-        raw = self.redis.hgetall(budget.key) if not denied and authorized(self.settings) else {}
-        values = {(k.decode() if isinstance(k, bytes) else k): int(v) for k, v in raw.items()}
-        available = (
-            authorized(self.settings)
-            and bool(values)
-            and (
-                values.get("limit") == -1
-                if local_unlimited(self.settings)
-                else values.get("limit", 0) > 0
-                and values.get("charged_estimate", 0) + values.get("held_upper", 0)
-                < values["limit"]
-                and values.get("calls_started", 0) < CALL_LIMIT
-            )
-            and all(
-                values.get(k, 0) >= 0 for k in ("charged_estimate", "held_upper", "calls_started")
-            )
-            and not values.get("protocol_overrun")
-            and bool(self.settings.deepseek_api_key.get_secret_value())
-        )
-        return {
-            "version_id": runtime.version_id,
-            "environment_id": self.binding[:12],
-            "config_hash": runtime.manifest["config_hash"],
-            "model_actions_available": bool(available or self.gateway_factory),
-            "mode": "offline_control" if self.gateway_factory else "real_provider",
-            "reason": denied[1]
+        available = not denied and budget.available()
+        budget_limits = limits(self.settings)
+        reason = (
+            denied[1]
             if denied
             else "当前源码尚未登记，不可创建会话。"
             if runtime.version_id is None
             else "真实调用需匹配交互授权、密钥和持久账本；读历史不调用模型。"
             if not available and not self.gateway_factory
             else "按需调用，无累计次数与金额上限；单次限制与逐次记账保留。"
-            if local_unlimited(self.settings)
-            else "请求仍按会话/总预算逐次预留。",
-            "limits": limits(self.settings),
+            if budget_limits["local_unlimited"]
+            else "请求仍按会话/总预算逐次预留。"
+        )
+        platform_available = bool(runtime.version_id and (available or self.gateway_factory))
+        return {
+            "version_id": runtime.version_id,
+            "environment_id": self.binding[:12],
+            "config_hash": runtime.manifest["config_hash"],
+            "model_actions_available": bool(available or self.gateway_factory),
+            "mode": "offline_control" if self.gateway_factory else "real_provider",
+            "reason": reason,
+            "limits": budget_limits,
+            "model_options": model_options(
+                self.engine,
+                self.settings,
+                user_id,
+                role="agent",
+                platform_available=platform_available,
+                platform_reason="" if platform_available else reason,
+            ),
         }
 
     def create(self, user_id, body):
@@ -152,26 +161,54 @@ class InteractionService:
             raise AgentError(
                 "interactive_version_mismatch", "所选版本与当前源码不匹配，请重新读取环境。", 409
             )
+        creation_body = {
+            k: v
+            for k, v in body.items()
+            if k != "request_id"
+            and not (
+                k == "model_route"
+                and (v is None or (isinstance(v, dict) and v.get("source") == "platform"))
+            )
+        }
+        creation_hash = canonical_hash(creation_body)
         scope = "test:interactive:" + UUID(session_id).hex
         lock = self.redis.lock(f"{self.prefix}:create:{session_id}", timeout=30, blocking_timeout=0)
         if not lock.acquire(blocking=False):
             raise AgentError("session_busy", "原创建请求正在处理，请按相同标识重试。", 409)
         try:
             key = runtime._key(session_id)
-            if self.redis.exists(key):
+            if existing_raw := self.redis.get(key):
+                existing = json.loads(existing_raw)
+                if existing.get("creation_hash") and existing["creation_hash"] != creation_hash:
+                    raise AgentError("session_request_conflict", "原创建标识内容不一致。", 409)
                 return self.view(user_id, session_id)
+            resolved_route = resolve_model_route(
+                self.engine, self.settings, user_id, body.get("model_route"), role="agent"
+            )
             with Session(self.engine) as session, session.begin():
                 initialize_fixture(session, scope)
             runtime.create(user_id, scope_id=scope, session_id=session_id)
+            meta = runtime._metadata(user_id, session_id)
+            meta["creation_hash"] = creation_hash
+            meta["model_route"] = resolved_route.continuation_record()
+            self.redis.set(key, json.dumps(meta, ensure_ascii=False), xx=True, keepttl=True)
             return self.view(user_id, session_id)
         finally:
             if lock.owned():
                 lock.release()
 
+    def capture_clock(self, user_id, session_id):
+        runtime = self.runtime(session_id)
+        return runtime._metadata(user_id, session_id, read_previous_version=True)["reference_clock"]
+
     def view(self, user_id, session_id):
         runtime = self.runtime(session_id)
-        result = runtime.view(user_id, session_id, read_previous_version=True)
-        metadata, state, _ = runtime.snapshot(user_id, session_id, read_previous_version=True)
+        metadata, state, snapshot = runtime.snapshot(
+            user_id, session_id, read_previous_version=True
+        )
+        result = runtime.view_from_snapshot(metadata, state, snapshot)
+        # Detect a concurrent turn without deserializing the entire conversation a second time.
+        current = runtime._metadata(user_id, session_id, read_previous_version=True)
         result.update(
             {
                 "kind": "booking_agent",
@@ -182,8 +219,21 @@ class InteractionService:
                 "observed_at": datetime.now(UTC).isoformat(),
                 "processing": bool(self.redis.exists(runtime._key(session_id) + ":lock"))
                 or bool(self.redis.exists(runtime._key(session_id) + ":operation"))
-                or result["revision"] != metadata["revision"],
+                or result["revision"] != current["revision"],
                 "mode": "offline_control" if self.gateway_factory else "real_provider",
+                "model_route": normalize_saved_route(
+                    metadata.get("model_route"), self.settings, "agent"
+                ),
+                "tool_chain_route": (
+                    normalize_saved_route(metadata["tool_chain_route"], self.settings, "agent")
+                    if metadata.get("tool_chain_route")
+                    else None
+                ),
+                "personal_calls": sum(
+                    1
+                    for item in state.get("audit", [])
+                    if item.get("type") == "model" and item.get("model_source") == "personal"
+                ),
                 "usage": InteractionBudget(self.redis, self.settings, session_id).snapshot(),
                 "pending_request": (
                     self.redis.get(runtime._key(session_id) + ":pending") or b""
@@ -194,14 +244,7 @@ class InteractionService:
         result["usage_available"] = True
         if result["read_only"]:
             # Source changes do not migrate a session to today's authorized ledger.
-            # Read both historically supported ledgers by the exact owned session ID.
-            rows = [
-                self.redis.hgetall(f"{namespace}:budget:{authorization}:agent:session:{session_id}")
-                for namespace, authorization in (
-                    ("ac:t17d", AUTHORIZATION),
-                    ("ac:local:interactive", LOCAL_AUTHORIZATION),
-                )
-            ]
+            rows = [self.redis.hgetall(key) for key in _local_budget_history(session_id)]
             if self.settings.cloud_deployment_id:
                 rows.append(
                     self.redis.hgetall(
@@ -298,15 +341,9 @@ class InteractionService:
             if metadata["revision"] != body["expected_revision"]:
                 raise AgentError("session_revision_conflict", "会话已变化，请重新读取。")
             current_budget = InteractionBudget(self.redis, self.settings, session_id)
-            legacy_keys = [
-                f"{namespace}:budget:{authorization}:agent:session:{session_id}"
-                for namespace, authorization in (
-                    ("ac:t17d", AUTHORIZATION),
-                    ("ac:local:interactive", LOCAL_AUTHORIZATION),
-                )
-            ]
             if any(
-                key != current_budget.session_key and self.redis.exists(key) for key in legacy_keys
+                key != current_budget.session_key and self.redis.exists(key)
+                for key in _local_budget_history(session_id)
             ):
                 raise AgentError(
                     "session_budget_binding_changed",
@@ -441,12 +478,20 @@ class InteractionService:
         key = runtime._key(session_id)
         request_id = str(body["request_id"])
         receipt_key = key + ":receipt:" + request_id
-        fingerprint = canonical_hash({"kind": kind, **body})
+        fingerprint_body = {
+            k: v
+            for k, v in body.items()
+            if not (
+                k == "model_route"
+                and (v is None or (isinstance(v, dict) and v.get("source") == "platform"))
+            )
+        }
+        fingerprint = canonical_hash({"kind": kind, **fingerprint_body})
         lock = self.redis.lock(key + ":operation", timeout=300, blocking_timeout=0)
         if not lock.acquire(blocking=False):
             raise AgentError("session_busy", "该会话仍有请求在处理，请先读取原回执。", 409)
         try:
-            runtime._metadata(user_id, session_id)
+            metadata = runtime._metadata(user_id, session_id)
             old = self.redis.get(receipt_key)
             old = json.loads(old) if old else None
             if old and old["payload_hash"] != fingerprint:
@@ -472,9 +517,37 @@ class InteractionService:
                         "存在未决请求，请先查证原回执，不插入新输入。",
                         409,
                     )
+            requested_route = body.get("model_route")
+            _, _, action_snapshot = runtime.snapshot(user_id, session_id)
+            if kind in ("resume", "retry") or action_snapshot.interrupts:
+                expected_req, expected_gen, expected_base = verify_continuation_route(
+                    metadata.get("tool_chain_route") or metadata.get("model_route"),
+                    requested_route,
+                )
+                resolved_route = resolve_model_route(
+                    self.engine,
+                    self.settings,
+                    user_id,
+                    expected_req,
+                    role="agent",
+                    expected_generation=expected_gen,
+                    expected_base_url=expected_base,
+                )
+            else:
+                if requested_route is None:
+                    inherited_req, _, _ = route_request_from_saved(metadata.get("model_route"))
+                    resolved_route = resolve_model_route(
+                        self.engine, self.settings, user_id, inherited_req, role="agent"
+                    )
+                else:
+                    resolved_route = resolve_model_route(
+                        self.engine, self.settings, user_id, requested_route, role="agent"
+                    )
             if not self.gateway_factory:
                 guard_model_call(self.engine, user_id)
-                if not self.access()["model_actions_available"]:
+                if resolved_route.source == "platform" and not self.access(user_id)[
+                    "model_actions_available"
+                ]:
                     raise AgentError(
                         "interactive_not_authorized",
                         "当前交互调用条件不具备，原会话仍可读取。",
@@ -485,6 +558,7 @@ class InteractionService:
                 "kind": kind,
                 "payload_hash": fingerprint,
                 "expected_revision": body["expected_revision"],
+                "model_route": resolved_route.public_summary(),
                 "status": "processing",
                 "accepted_at": datetime.now(UTC).isoformat(),
             }
@@ -492,8 +566,17 @@ class InteractionService:
                 pipe.set(receipt_key, json.dumps(receipt))
                 pipe.set(key + ":pending", request_id)
                 pipe.execute()
+            route_ctx = (
+                runtime.gateway.use_route(resolved_route)
+                if hasattr(runtime.gateway, "use_route")
+                else nullcontext()
+            )
             try:
-                runtime.act(user_id, session_id, body, kind=kind)
+                with route_ctx:
+                    runtime.act(
+                        user_id, session_id, body, kind=kind,
+                        bound_model_route=resolved_route.continuation_record(),
+                    )
                 receipt["status"] = "completed"
             except AgentError as exc:
                 receipt.update(
@@ -542,6 +625,9 @@ class InteractionService:
             receipt["status"] = "failed" if cached.get("error") else "completed"
             if cached.get("error"):
                 receipt["error"] = cached["error"]
+        receipt["model_route"] = normalize_saved_route(
+            receipt.get("model_route"), self.settings, "agent"
+        )
         receipt["observed_at"] = datetime.now(UTC).isoformat()
         return receipt
 

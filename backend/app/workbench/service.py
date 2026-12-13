@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, literal, literal_column, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.agents.errors import AgentError
@@ -14,11 +14,14 @@ from app.core.member_targets import (
     reference_target_filter,
 )
 from app.datasets.service import DatasetService
+from app.executors.budget import executor_policy
 from app.executors.service import RunService, frozen_case
 from app.external.cases import personal_case, personal_case_query
 from app.external.registry import is_external
+from app.external.schema import PREFIX as EXTERNAL_PREFIX
 from app.hosted import CASE_PREFIX, is_hosted
 from app.hosted import FIXTURE as HOSTED_FIXTURE
+from app.hosted import PREFIX as HOSTED_PREFIX
 from app.hosted import personal_case as hosted_case
 from app.hosted import personal_case_query as hosted_case_query
 from app.models import Artifact, Target, TargetVersion, TestCase, TestExecution, TestRun, User
@@ -56,6 +59,39 @@ def reading_summary(row):
             "risk": "无法验证该修订的内容。",
             "status": "unavailable",
         }
+
+
+def json_text(column, path):
+    value = func.json_extract(column, path)
+    return case((func.json_type(value) == "STRING", func.json_unquote(value)))
+
+
+def version_target_name():
+    name = case(
+        (
+            Target.adapter_type.startswith(HOSTED_PREFIX, autoescape=True),
+            json_text(TargetVersion.model_config_json, "$.hosted.name"),
+        ),
+        (
+            Target.adapter_type.startswith(EXTERNAL_PREFIX, autoescape=True),
+            json_text(TargetVersion.model_config_json, "$.external.card.name"),
+        ),
+    )
+    return func.coalesce(func.nullif(name, ""), Target.name)
+
+
+def run_case_summary(manifest, executed_cases):
+    cases = manifest.get("cases")
+    keys = []
+    if isinstance(cases, list):
+        for item in cases:
+            content = item.get("content") if isinstance(item, dict) else None
+            key = content.get("case_key") if isinstance(content, dict) else None
+            if isinstance(key, str) and key:
+                keys.append(key)
+        if keys and len(keys) == len(cases):
+            return list(dict.fromkeys(keys))[:3], len(keys)
+    return list(dict.fromkeys(executed_cases.values()))[:3], len(executed_cases) or None
 
 
 class WorkbenchService:
@@ -206,7 +242,7 @@ class WorkbenchService:
             },
             "executor": {
                 "observed_gateway_modes": sorted(m for m in modes if m),
-                "paid_calls_enabled": self.settings.executor_allow_paid_model_calls,
+                "paid_calls_enabled": executor_policy(self.settings)["enabled"],
                 "worker_liveness": "not_probed",
                 "concurrency": self.settings.run_concurrency,
                 "boundary": "Queue acceptance does not prove a live Worker or model execution.",
@@ -228,7 +264,7 @@ class WorkbenchService:
             )
             hashes = {"langgraph_booking": current, "reference_refund": refund_current}
             query = (
-                select(TargetVersion, Target)
+                select(TargetVersion, Target, version_target_name())
                 .join(Target)
                 .where(scope)
                 .order_by(TargetVersion.id.desc())
@@ -247,7 +283,7 @@ class WorkbenchService:
             if cursor:
                 query = query.where(TargetVersion.id < cursor)
             rows = session.execute(query.limit(limit + 1)).all()
-            for _, target in rows:
+            for _, target, _ in rows:
                 if target.adapter_type not in hashes:
                     try:
                         hashes[target.adapter_type] = (
@@ -264,8 +300,7 @@ class WorkbenchService:
                     {
                         "id": v.id,
                         "version_no": v.version_no,
-                        "target": v.model_config_json["hosted"]["name"]
-                        if is_hosted(t.adapter_type) else t.name,
+                        "target": name,
                         "target_id": t.id,
                         "adapter_type": t.adapter_type,
                         "config_hash": v.config_hash,
@@ -273,7 +308,10 @@ class WorkbenchService:
                         "graph_revision": v.graph_revision,
                         "adapter_revision": v.adapter_revision,
                         "model": v.model_config_json.get("model_requested"),
-                        "capabilities": t.capabilities_json,
+                        "capabilities": v.model_config_json.get(
+                            "capabilities", t.capabilities_json
+                        ) if (is_external(t.adapter_type) or is_hosted(t.adapter_type))
+                        else t.capabilities_json,
                         "compatible": t.archived_at is None and (
                             v.config_hash == hashes.get(t.adapter_type) or is_hosted(t.adapter_type)
                         ),
@@ -281,7 +319,7 @@ class WorkbenchService:
                         if v.config_hash == hashes.get(t.adapter_type) or is_hosted(t.adapter_type)
                         else "historical_source_required",
                     }
-                    for v, t in rows[:limit]
+                    for v, t, name in rows[:limit]
                 ],
                 "has_more": len(rows) > limit,
                 "next_cursor": rows[limit - 1][0].id if len(rows) > limit else None,
@@ -349,71 +387,130 @@ class WorkbenchService:
             snapshot = frozen_case(row)
             return {**snapshot, "guidance": case_guide(snapshot)}
 
-    def runs(self, owner, *, cursor=0, limit=20, status=None, result=None, query=""):
+    def runs(
+        self, owner, *, cursor=0, limit=20, status=None, result=None, query="",
+        target_version_id=None, terminal=False,
+    ):
         with Session(self.engine) as session:
             self._identity(session, owner)
             evaluated = completed_run_result()
             completed = TestRun.status.collate("utf8mb4_bin") == "completed"
             display = case((completed, evaluated), else_=TestRun.status)
-            statement = select(TestRun, display).where(TestRun.created_by == owner)
+            target_name = version_target_name()
+            internal_fault = json_text(TestRun.manifest_json, "$.fault_profile.config.fault_type")
+            external_fault = json_text(TestRun.manifest_json, "$.external_fault")
+            fault = func.coalesce(external_fault, internal_fault)
+            statement = (
+                select(TestRun, display, target_name, TargetVersion.version_no, fault)
+                .join(TargetVersion, TargetVersion.id == TestRun.target_version_id)
+                .join(Target, Target.id == TargetVersion.target_id)
+                .where(TestRun.created_by == owner)
+            )
             if cursor:
                 statement = statement.where(TestRun.id < cursor)
             if status:
                 statement = statement.where(TestRun.status == status)
+            if terminal:
+                statement = statement.where(
+                    TestRun.status.in_(("completed", "failed", "cancelled"))
+                )
+            if target_version_id is not None:
+                statement = statement.where(TestRun.target_version_id == target_version_id)
             if result:
                 statement = statement.where(completed, evaluated == result)
-            if query:
-                statement = statement.where(TestRun.run_uuid.startswith(query, autoescape=True))
-            rows = session.execute(statement.order_by(TestRun.id.desc()).limit(limit + 1)).all()
-            ids = [r.id for r, _ in rows[:limit]]
-            executions = (
-                dict(
-                    session.execute(
-                        select(TestExecution.run_id, func.count())
-                        .where(TestExecution.run_id.in_(ids))
-                        .group_by(TestExecution.run_id)
-                    ).all()
+            term = query.strip() if isinstance(query, str) else ""
+            if term:
+                execution_case_match = (
+                    select(1)
+                    .select_from(TestExecution)
+                    .join(TestCase, TestExecution.case_revision_id == TestCase.id)
+                    .where(
+                        TestExecution.run_id == TestRun.id,
+                        TestCase.case_key.icontains(term, autoescape=True),
+                    )
+                    .exists()
                 )
-                if ids
-                else {}
-            )
-            modes, execution_counts = {}, {}
+                # Old imports can have frozen case keys without execution rows.
+                escaped = term.replace("/", "//").replace("%", "/%").replace("_", "/_")
+                frozen_case_match = func.json_search(
+                    TestRun.manifest_json,
+                    "one",
+                    literal(f"%{escaped}%").collate("utf8mb4_0900_ai_ci"),
+                    literal_column("'/'"),
+                    "$.cases[*].content.case_key",
+                ).is_not(None)
+                fault_aliases = [
+                    code
+                    for code, label in (
+                        ("response_timeout", "回执超时"), ("tool_error", "测试工具失败")
+                    )
+                    if term in label
+                ]
+                statement = statement.where(
+                    or_(
+                        TestRun.run_uuid.startswith(term.lower(), autoescape=True),
+                        target_name.icontains(term, autoescape=True),
+                        execution_case_match,
+                        frozen_case_match,
+                        fault.icontains(term, autoescape=True),
+                        external_fault.in_(fault_aliases) if fault_aliases else False,
+                    )
+                )
+            rows = session.execute(statement.order_by(TestRun.id.desc()).limit(limit + 1)).all()
+            ids = [row[0].id for row in rows[:limit]]
+            modes, execution_counts, recorded_cases = {}, {}, {}
             if ids:
-                for run_id, timing, status in session.execute(
+                for run_id, timing, exec_status, revision_id, key in session.execute(
                     select(
-                        TestExecution.run_id, TestExecution.timing_json, TestExecution.status
-                    ).where(TestExecution.run_id.in_(ids))
+                        TestExecution.run_id,
+                        TestExecution.timing_json,
+                        TestExecution.status,
+                        TestExecution.case_revision_id,
+                        TestCase.case_key,
+                    )
+                    .join(TestCase, TestExecution.case_revision_id == TestCase.id)
+                    .where(TestExecution.run_id.in_(ids))
+                    .order_by(TestExecution.id)
                 ):
                     counts = execution_counts.setdefault(run_id, {})
-                    counts[status] = counts.get(status, 0) + 1
+                    counts[exec_status] = counts.get(exec_status, 0) + 1
+                    recorded_cases.setdefault(run_id, {})[revision_id] = key
                     value = (timing or {}).get("gateway_mode")
                     if isinstance(value, str):
                         modes.setdefault(run_id, set()).add(value)
-            return {
-                "items": [
+
+            items = []
+            for run, display_status, name, version_no, fault_code in rows[:limit]:
+                manifest = run.manifest_json if isinstance(run.manifest_json, dict) else {}
+                case_keys, case_count = run_case_summary(manifest, recorded_cases.get(run.id, {}))
+                counts = execution_counts.get(run.id, {})
+                workflow = manifest.get("workflow")
+                items.append(
                     {
-                        "id": r.id,
-                        "run_id": r.run_uuid,
-                        "status": r.status,
+                        "id": run.id,
+                        "run_id": run.run_uuid,
+                        "status": run.status,
                         "display_status": display_status,
-                        "target_version_id": r.target_version_id,
-                        "adapter_type": r.manifest_json.get("adapter_type", "langgraph_booking"),
-                        "created_at": r.created_at.isoformat(),
-                        "executions": executions.get(r.id, 0),
-                        "execution_counts": execution_counts.get(r.id, {}),
-                        "summary": r.summary_json,
-                        "event_count": r.event_seq,
-                        "manifest_hash": r.manifest_hash,
-                        "observed_modes": sorted(modes.get(r.id, set())),
-                        "declared_gateway_mode": (r.manifest_json.get("workflow") or {}).get(
-                            "declared_gateway_mode"
-                        ),
-                        "fault": (r.manifest_json.get("external_fault") or
-                                  (r.manifest_json.get("fault_profile") or {})
-                                  .get("config", {}).get("fault_type")),
+                        "target_version_id": run.target_version_id,
+                        "target_name": name,
+                        "version_no": version_no,
+                        "case_keys": case_keys,
+                        "case_count": case_count,
+                        "adapter_type": manifest.get("adapter_type", "langgraph_booking"),
+                        "created_at": run.created_at.isoformat(),
+                        "executions": sum(counts.values()),
+                        "execution_counts": counts,
+                        "summary": run.summary_json,
+                        "event_count": run.event_seq,
+                        "manifest_hash": run.manifest_hash,
+                        "observed_modes": sorted(modes.get(run.id, set())),
+                        "declared_gateway_mode": workflow.get("declared_gateway_mode")
+                        if isinstance(workflow, dict) else None,
+                        "fault": fault_code,
                     }
-                    for r, display_status in rows[:limit]
-                ],
+                )
+            return {
+                "items": items,
                 "has_more": len(rows) > limit,
                 "next_cursor": rows[limit - 1][0].id if len(rows) > limit else None,
             }

@@ -24,7 +24,7 @@ async function setup(page: Page, mode = 'version') {
   await page.getByRole('button', { name: '核对比较条件', exact: true }).click()
   return { writes, checks }
 }
-for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) test(`modal comparison does not expand table, ${width} ${theme}`, async ({ page }) => {
+for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) test(`modal comparison does not expand table, ${width} ${theme}`, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: 900 })
   await page.addInitScript(t => localStorage.setItem('agentchaos.theme', t), theme)
   const { writes, checks } = await setup(page)
@@ -47,7 +47,7 @@ for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) test(`mo
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await actual.focus(); await actual.press('PageDown')
   await expect.poll(() => actual.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
-  await page.screenshot({ path: `../.local/comparison-dialog-20261110/modal-${width}.png`, animations: 'disabled' })
+  await page.screenshot({ path: testInfo.outputPath(`modal-${width}.png`), animations: 'disabled' })
   await page.keyboard.press('Escape'); await expect(dialog).not.toBeVisible(); await expect(button).toBeFocused()
   expect((await row.boundingBox())!.height).toBe(before!.height)
   expect(writes).toEqual([])

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { resolve } from 'node:path'
 
 test.beforeEach(() => test.skip(process.env.AC_ASSISTANT_USABILITY_UI !== '1', 'Explicit offline transport only'))
 
@@ -50,6 +51,7 @@ for (const [width, theme] of [[1440, 'light'], [390, 'dark']] as const) {
     await expect(panel.getByRole('button', { name: '查看引用：用例原文控制', exact: true }).first()).toBeFocused()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     expect(modelSends).toBe(1); expect(errors).toEqual([])
-    await page.screenshot({ path: `../.local/assistant-usability-20261110/assistant-${width}.png` })
+    const output = process.env.AC_E2E_EVIDENCE_DIR ?? '../.local/assistant-usability-20261110'
+    await page.screenshot({ path: resolve(output, `assistant-${width}.png`) })
   })
 }

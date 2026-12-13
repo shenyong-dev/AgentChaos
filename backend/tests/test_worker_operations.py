@@ -157,3 +157,42 @@ def test_public_status_does_not_echo_configuration_secrets(tmp_path):
     w.write_json(tmp_path / "state.json", record)
     result = json.dumps(w.status(tmp_path, FakeDocker(record)))
     assert "must-never-appear" not in result and "private-config" not in result
+
+
+def test_worker_snapshot_preserves_judge_policy_for_async_batch(tmp_path):
+    from app.core.config import Settings
+
+    settings = Settings(
+        _env_file=None,
+        casegen_allow_paid_model_calls=True,
+        judge_allow_paid_model_calls=True,
+    )
+    _, env_file = w.snapshot(tmp_path, settings)
+    worker_settings = Settings(_env_file=env_file)
+    assert worker_settings.casegen_allow_paid_model_calls is False
+    assert worker_settings.judge_allow_paid_model_calls is True
+
+
+@pytest.mark.parametrize(
+    ("profile", "role", "control", "shared"),
+    [
+        ("main", "worker", False, True),
+        ("main", "dispatcher", False, False),
+        ("main", "worker", True, False),
+        ("t17h-test", "worker", False, False),
+    ],
+)
+def test_only_daily_worker_shares_api_judging_receipts(
+    tmp_path, monkeypatch, profile, role, control, shared,
+):
+    record = {**state(), "profile": profile, "control": control}
+    docker = FakeDocker(record)
+    docker.present = False
+    monkeypatch.setattr(w, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(w, "folder_path", lambda _: tmp_path / profile)
+
+    w.create_container(docker, role, record, tmp_path, tmp_path / "runtime.env", "image")
+    path = tmp_path / ".local" / "judging"
+    mount = f"type=bind,source={path},target=/workspace/AgentChaos/.local/judging"
+    assert (mount in docker.commands[0]) is shared
+    assert path.is_dir() is shared

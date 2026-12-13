@@ -5,6 +5,7 @@ import { ElTooltip } from 'element-plus'
 import 'element-plus/es/components/tooltip/style/css'
 import { Close } from '@element-plus/icons-vue'
 import { session } from '../api/session'
+import { sectionLink } from '../sectionMemory'
 import { navigationPath, groupsFor } from '../navigation'
 
 defineProps<{ collapsed?: boolean; drawer?: boolean }>()
@@ -29,7 +30,7 @@ const brandIcon = `${import.meta.env.BASE_URL}favicon.svg?v=ac2`
       <section v-for="group in groups" :key="group.label" class="side-nav-group" :aria-label="group.label">
         <h2>{{ group.label }}</h2>
         <ElTooltip v-for="item in group.items" :key="item.path" :content="item.label" :disabled="!collapsed || drawer" placement="right" :show-after="150">
-          <RouterLink :to="item.path" class="side-nav-link" :class="{ 'is-current': active === item.path }" :aria-label="item.label" :aria-current="active === item.path ? 'page' : undefined" @click="emit('navigate')">
+          <RouterLink :to="sectionLink(item.path, route.path)" class="side-nav-link" :class="{ 'is-current': active === item.path }" :aria-label="item.label" :aria-current="active === item.path ? 'page' : undefined" @click="emit('navigate')">
             <span class="side-nav-tile" aria-hidden="true"><component :is="item.icon" class="side-nav-icon" /></span>
             <span class="side-nav-label">{{ item.label }}</span>
             <span v-if="active === item.path" class="side-nav-current-mark" aria-hidden="true"></span>

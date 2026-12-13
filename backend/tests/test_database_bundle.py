@@ -12,7 +12,8 @@ from test_database import TEST_PASSWORD, disposable_database
 
 from app.core.config import Settings
 from app.core.passwords import verify_password
-from app.db.seeds import seed_database
+from app.db.seeds import SeedConflict, ensure_admin_account, seed_database
+from app.executors.control import advisory
 from app.models import User
 from scripts.database_bundle import (
     DIRECTORY,
@@ -60,8 +61,11 @@ def test_real_sql_import_matches_migrations_seed_and_actual_workbench():
     with disposable_database("T17J") as engine:
         import_schema(engine)
         tables = inspect(engine).get_table_names()
-        assert len(tables) == 21
-        assert {"ac_login_events", "ac_hosted_model_connections", "ac_hosted_conversations"} <= set(
+        assert len(tables) == 23
+        assert {
+            "ac_login_events", "ac_hosted_model_connections", "ac_hosted_conversations",
+            "ac_copilot_sessions", "ac_copilot_turns",
+        } <= set(
             tables
         )
         with pytest.raises(ValueError, match="not empty"):
@@ -83,6 +87,8 @@ def test_real_sql_import_matches_migrations_seed_and_actual_workbench():
             prepare_demo(engine, settings)
         assert finalize_demo(engine, settings) == report
         assert verify_demo(engine, settings) == report
+        assert ensure_admin_account(engine, "synthetic-independent-admin-password")["created"]
+        assert verify_demo(engine, settings) == report
         with engine.connect() as connection:
             assert connection.scalar(text("SELECT COUNT(*) FROM ac_test_runs")) == 0
             assert connection.scalar(text("SELECT COUNT(*) FROM ac_trace_events")) == 0
@@ -93,6 +99,21 @@ def test_real_sql_import_matches_migrations_seed_and_actual_workbench():
                 )
             )
             assert trigger_count >= 20
+
+
+@pytest.mark.skipif(os.getenv("AC_INTEGRATION") != "1", reason="disposable MySQL")
+def test_demo_seed_and_admin_bootstrap_share_lock_and_separate_passwords():
+    isolated_password = "synthetic-admin-before-demo-fixture"
+    with disposable_database("T17J") as engine:
+        import_schema(engine)
+        with advisory(engine, "admin-account-change"):
+            with pytest.raises(SeedConflict, match="Seed lock is busy"):
+                seed_database(engine, TEST_PASSWORD)
+        assert ensure_admin_account(engine, isolated_password)["created"]
+        with pytest.raises(SeedConflict, match="administrator passwords"):
+            seed_database(engine, isolated_password)
+        assert seed_database(engine, TEST_PASSWORD)["users"] == 2
+        assert ensure_admin_account(engine, isolated_password)["created"] is False
 
 
 @pytest.mark.skipif(os.getenv("AC_INTEGRATION") != "1", reason="disposable MySQL")
@@ -129,6 +150,15 @@ def test_mysql_client_manual_path_and_actual_cli_checks():
                 check=False,
             )
             assert result.returncode == 0, f"mysql client failed to import {file}"
+        verified = subprocess.run(
+            command,
+            input=(DIRECTORY / "verify.sql").read_bytes(),
+            env=environment,
+            capture_output=True,
+            timeout=45,
+            check=False,
+        )
+        assert verified.returncode == 0 and b"copilot_turns" in verified.stdout
         assert finalize_demo(engine, settings)["development_cases"] == 12
         cli_environment = {
             **os.environ,

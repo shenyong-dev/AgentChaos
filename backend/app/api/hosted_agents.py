@@ -67,6 +67,11 @@ def publish(body: PublishVersion, request: Request, owner: Identity, service: Se
     return envelope(request, service.publish(owner, body))
 
 
+@router.delete("/targets/{target_id}")
+def archive_target(target_id: int, request: Request, owner: Identity, service: Service):
+    return envelope(request, service.archive_target(owner, target_id))
+
+
 @router.post("/quick-test")
 def quick_test(body: QuickTestVersion, request: Request, owner: Identity, service: Service):
     return envelope(request, service.quick_test(owner, body))

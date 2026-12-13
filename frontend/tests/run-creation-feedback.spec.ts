@@ -80,13 +80,23 @@ test('partial counts never count as all passed and live lifecycle takes preceden
 })
 
 
-test('actual main overview and picker show saved errors and newest choices without writes',async({page})=>{
+test('actual main overview and picker show saved results and newest choices without writes',async({page})=>{
  test.skip(process.env.AC_RUN_CREATION_LIVE!=='1','Read-only main UI check')
  const writes:string[]=[],errors:string[]=[]
  page.on('pageerror',e=>errors.push(e.message))
  await page.route('**/api/v1/**',r=>{if(r.request().method()!=='GET'){writes.push(r.request().url());return r.abort()}return r.continue()})
+ const recent=page.waitForResponse(r=>r.url().endsWith('/workbench/runs?limit=5'))
  await page.goto('/workspace')
- await expect(page.locator('.run-row .run-state[data-status=error]').first()).toBeVisible()
+ const response=await recent
+ expect(response.ok()).toBe(true)
+ const rows:RunRow[]=(await response.json()).data.items
+ expect(rows.length).toBeGreaterThan(0)
+ await expect(page.locator('.run-row')).toHaveCount(rows.length)
+ for(const row of rows){
+  const state=page.locator(`.run-row[href="/runs/${row.run_id}"] .run-state`)
+  await expect(state).toHaveAttribute('data-status',runState(row))
+  await expect(state).toHaveText(runLabel(row))
+ }
  await page.getByRole('button',{name:'新建运行',exact:true}).first().click()
  const dialog=page.getByRole('dialog',{name:'新建运行',exact:true})
  await expect(dialog.locator('.run-case-picker input').first()).toBeVisible()

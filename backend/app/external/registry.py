@@ -11,12 +11,43 @@ from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
 from app.external.schema import PREFIX, Entry, Registry, unique_json
 
+PRIVATE_DEV_NETWORKS = tuple(
+    ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+
 
 def is_external(kind):
     return isinstance(kind, str) and kind.startswith(PREFIX)
 
 
+def dev_direct_enabled(settings):
+    return settings.app_env in {"development", "test"}
+
+
+def dev_direct_ip(host):
+    if host == "localhost":
+        return ipaddress.IPv4Address("127.0.0.1")
+    try:
+        ip = ipaddress.IPv4Address(host)
+    except ValueError:
+        return None
+    if ip.is_loopback or any(ip in network for network in PRIVATE_DEV_NETWORKS):
+        return ip
+    return None
+
+
+def entry_configuration(entry):
+    config = entry.model_dump()
+    if entry.auth_type == "bearer":
+        # The original registry and stored connection hashes implicitly used Bearer.
+        del config["auth_type"]
+        del config["auth_header"]
+    return config
+
+
 def address(entry, settings):
+    from app.external.self_service import KEY_ID
+
     try:
         url = urlsplit(entry.endpoint)
         ip = ipaddress.ip_address(entry.pinned_ip)
@@ -36,12 +67,17 @@ def address(entry, settings):
             raise ValueError("Endpoint not allowed")
         port = url.port or (443 if url.scheme == "https" else 80)
         if entry.network_zone == "public":
-            if not ip.is_global or url.scheme != "https":
+            if not ip.is_global or ip.is_reserved or url.scheme != "https":
                 raise ValueError("Public targets require HTTPS and public pinned IP")
-        elif url.scheme != "https" and not (
-            url.scheme == "http" and ip.is_loopback and settings.app_env in {"development", "test"}
-        ):
-            raise ValueError("Private targets require HTTPS, except explicit local development")
+        elif url.scheme == "http" or KEY_ID.fullmatch(entry.id):
+            if not (
+                url.scheme in {"http", "https"}
+                and dev_direct_enabled(settings)
+                and ip == dev_direct_ip(url.hostname)
+            ):
+                raise ValueError("Development direct connection requires a matching IPv4 address")
+        elif url.scheme != "https":
+            raise ValueError("Server-approved private targets require HTTPS")
         return url.hostname, port, str(ip)
     except ValueError:
         raise AgentError(
@@ -110,7 +146,9 @@ def credential(entry, settings, *, owner=None):
 
 
 def fingerprint(settings):
-    return canonical_hash({kind: entry.model_dump() for kind, entry in entries(settings).items()})
+    return canonical_hash({
+        kind: entry_configuration(entry) for kind, entry in entries(settings).items()
+    })
 
 
 def supported(settings, kind, *, owner=None):

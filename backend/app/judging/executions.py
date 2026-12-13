@@ -202,6 +202,7 @@ class ExecutionJudgeService:
                     judge_messages(protocol, payload),
                     [],
                     deadline=time.monotonic() + 45,
+                    **({} if self.gateway_factory else {"max_attempts": 1}),
                 )
                 record("provider", raw)
                 try:

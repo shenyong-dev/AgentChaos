@@ -12,6 +12,7 @@ from app.db.engine import read_session
 from app.evaluation.service import EvaluationService, load_evidence
 from app.executors.control import TERMINAL
 from app.external.transport import saved_diagnostic
+from app.hosted import BUSINESS_SNAPSHOT_REASON
 from app.models import AssertionResult
 from app.reliability.service import booking_count
 
@@ -109,6 +110,14 @@ def saved_rules(session, execution_id):
     }
 
 
+def hosted_snapshot_valid(value):
+    return (
+        isinstance(value, dict)
+        and value.get("status") == "not_applicable"
+        and value.get("reason") == BUSINESS_SNAPSHOT_REASON
+    )
+
+
 def refund_count(value):
     if not isinstance(value, list) or any(
         record(row).get("status") != "posted"
@@ -204,11 +213,41 @@ def execution_evidence(engine, owner, run_id, execution_id):
         definitions = expectation.get("assertions")
         if not isinstance(definitions, list):
             raise AgentError("copilot_expectation_missing", "冻结用例缺少测试预期。", 409)
+        from app.adapters import domain_of
+
         adapter = manifest.get("adapter_type", "langgraph_booking")
+        domain = domain_of(adapter)
         gaps = {gap.split(":", 1)[0] for gap in bundle.issues + bundle.integrity_errors}
-        if adapter.startswith("external_http:"):
+        if domain == "external":
             business = {"kind": "external", **external_receipts(execution, bundle.output)}
-        elif adapter == "reference_refund":
+        elif domain == "hosted":
+            receipt = record(bundle.output).get("hosted_receipt")
+            turns = record(receipt).get("turns")
+            statuses = (
+                [record(item).get("status") for item in turns] if isinstance(turns, list) else []
+            )
+            business = {
+                "kind": "hosted",
+                "status": "not_applicable",
+                "turns": None,
+                "received": None,
+                "unknown": None,
+            }
+            if statuses and all(
+                status in ("received", "pending", "unknown", "failed") for status in statuses
+            ):
+                business.update(
+                    turns=len(statuses),
+                    received=statuses.count("received"),
+                    unknown=statuses.count("pending") + statuses.count("unknown"),
+                )
+            else:
+                gaps.add("hosted_receipt_missing" if receipt is None else "hosted_receipt_invalid")
+            if bundle.before is not None and not hosted_snapshot_valid(bundle.before):
+                gaps.add("business_before_snapshot_invalid")
+            if bundle.after is not None and not hosted_snapshot_valid(bundle.after):
+                gaps.add("business_after_snapshot_invalid")
+        elif domain == "refund":
             business = {
                 "kind": "refund",
                 "before": refund_count(bundle.before),
@@ -220,7 +259,7 @@ def execution_evidence(engine, owner, run_id, execution_id):
                 "before": booking_count(bundle.before),
                 "after": booking_count(bundle.after),
             }
-        if business["kind"] != "external":
+        if business["kind"] not in {"external", "hosted"}:
             if bundle.before is not None and business["before"] is None:
                 gaps.add("business_before_snapshot_invalid")
             if bundle.after is not None and business["after"] is None:

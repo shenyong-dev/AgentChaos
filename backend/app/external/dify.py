@@ -9,7 +9,10 @@ INPUT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 GUIDED_TYPES = {"text-input", "paragraph", "number", "select", "checkbox"}
 
 
-def input_form(parameters):
+TEXT_INPUTS = {"text-input", "paragraph"}
+
+
+def input_form(parameters, *, workflow=False):
     """Return only metadata the onboarding form can reliably use."""
     rows = parameters.get("user_input_form")
     invalid = {"status": "unavailable", "reason": "invalid_form"}
@@ -32,7 +35,9 @@ def input_form(parameters):
         ):
             return invalid
         seen.add(key)
-        if not spec["required"]:
+        if not spec["required"] and (
+            not workflow or kind not in TEXT_INPUTS or spec.get("hide", False) is not False
+        ):
             continue
         if kind not in GUIDED_TYPES or spec.get("hide", False) is not False:
             return unsupported
@@ -44,7 +49,9 @@ def input_form(parameters):
             else key,
             "type": kind,
         }
-        if kind in {"text-input", "paragraph"}:
+        if not spec["required"]:
+            field["required"] = False
+        if kind in TEXT_INPUTS:
             limit = spec.get("max_length")
             if limit is not None and (type(limit) is not int or limit < 0):
                 return invalid
@@ -71,12 +78,25 @@ def input_form(parameters):
     return {"status": "available", "fields": fields}
 
 
-def validate_inputs(schema, inputs):
+def validate_inputs(schema, inputs, *, message_field=None, message=None):
     if schema["status"] != "available":
         return
+    if message_field is not None and not any(
+        field["variable"] == message_field and field["type"] in TEXT_INPUTS
+        for field in schema["fields"]
+    ):
+        raise AgentError(
+            "external_dify_inputs_invalid", "Workflow 消息变量须是 Dify 中已声明的文本字段。", 400,
+        )
     for field in schema["fields"]:
         key, kind = field["variable"], field["type"]
         value = inputs.get(key)
+        if key == message_field:
+            if message is None:
+                continue
+            value = message
+        elif field.get("required") is False and key not in inputs:
+            continue
         if kind == "select":
             valid = isinstance(value, str) and value in field["options"]
         elif kind == "number":
@@ -157,3 +177,42 @@ def chat_result(chunks):
             answer = replacement if replacement is not None else "".join(messages or agent_messages)
             return {"answer": answer, "conversation_id": conversation, "metadata": metadata}
     raise ValueError("Dify stream ended before a completion event")
+
+
+def workflow_receipt(event):
+    data = event.get("data", event) if isinstance(event, dict) else None
+    if not isinstance(data, dict) or data.get("status") != "succeeded":
+        raise ValueError("Dify workflow did not succeed")
+    outputs = data.get("outputs")
+    if not isinstance(outputs, dict):
+        raise ValueError("Dify workflow is missing final outputs")
+    run_id = event.get("workflow_run_id")
+    if not isinstance(run_id, str) or not 0 < len(run_id) <= 200:
+        raise ValueError("Dify workflow is missing its run identifier")
+    answer = next(
+        (
+            outputs[key] for key in ("answer", "text", "output", "result", "reply")
+            if isinstance(outputs.get(key), str) and outputs[key].strip()
+        ),
+        None,
+    )
+    if answer is None:
+        answer = next((v for v in outputs.values() if isinstance(v, str) and v.strip()), None)
+    return {"answer": answer, "workflow_run_id": run_id, "outputs": outputs}
+
+
+def workflow_result(chunks):
+    """Only the successful terminal event supplies the Workflow's final output."""
+    run_id = None
+    for event in _events(chunks):
+        kind = event.get("event")
+        current_id = event.get("workflow_run_id")
+        if isinstance(current_id, str) and current_id:
+            if run_id is not None and current_id != run_id:
+                raise ValueError("Dify workflow changed inside response")
+            run_id = current_id
+        if kind in ("error", "workflow_paused", "human_input_required"):
+            raise ValueError("Dify workflow did not complete")
+        if kind == "workflow_finished":
+            return workflow_receipt(event)
+    raise ValueError("Dify workflow stream ended before workflow_finished")

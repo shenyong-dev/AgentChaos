@@ -40,7 +40,7 @@ async function selectRefund(page: Page) {
   await page.getByRole('option', { name: '模拟订单与退款', exact: true }).click()
   await expect(page.getByRole('heading', { name: '退款候选控制', exact: true })).toBeVisible()
 }
-for (const width of [1440, 390]) test('object selection, six risks and domain expectations ' + width, async ({ page }) => {
+for (const width of [1440, 390]) test('object selection, six risks and domain expectations ' + width, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: 900 })
   const { writes, queries } = await setup(page)
   await selectRefund(page)
@@ -51,7 +51,7 @@ for (const width of [1440, 390]) test('object selection, six risks and domain ex
   expect(queries.some(q => new URL(q).searchParams.get('target') === 'refund')).toBe(true)
   expect(writes).toEqual([])
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-  await page.screenshot({ path: `../.local/refund-casegen-20261110/refund-${width}.png`, fullPage: true })
+  await page.screenshot({ path: testInfo.outputPath('refund.png'), fullPage: true })
 })
 test('generation carries selected target and at most three same-domain risks', async ({ page }) => {
   const { writes } = await setup(page); await selectRefund(page)

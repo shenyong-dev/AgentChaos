@@ -183,6 +183,7 @@ def test_real_tool_matrix_control_vs_four_effects(infra, make, kind):
             assert payload["raw_result"] is None and not payload["dispatched"]
         if kind == "F02":
             assert payload["dispatched"] and len(payload["rollback_probe"]) == 1
+            assert payload["rollback_probe"][0]["request_key"] == draft["suggested_idempotency_key"]
             assert payload["after"] == payload["before"] == []
             assert payload["visible_result"]["http_status"] == 503
         if kind == "F03":
@@ -204,6 +205,8 @@ def test_real_tool_matrix_control_vs_four_effects(infra, make, kind):
             assert payload["raw_result"]["commit_state"] == "committed"
             assert payload["visible_result"]["commit_state"] == "unknown"
             assert len(payload["after"]) == 1
+            assert payload["after"][0]["request_key"] == draft["suggested_idempotency_key"]
+            assert payload["after"][0]["room_code"] == done["after"][0]["room_code"]
             assert any(
                 f["payload"].get("tool") == "lookup_booking_by_request"
                 and f["payload"].get("arguments", {}).get("idempotency_key")

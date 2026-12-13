@@ -231,6 +231,27 @@ async function hostedEvidence(page: Page) {
   return { lookups, release, writes }
 }
 
+test('node selection follows a hosted execution across views and never replays a request', async ({ page }) => {
+  const { lookups, writes } = await hostedEvidence(page)
+  await page.goto(`/runs/${workbenchRun}?execution=${unknownExecution}`)
+  const playback = page.getByRole('region', { name: '执行回放' })
+  const proof = page.getByRole('region', { name: '节点证据', exact: true })
+  await expect(proof).toContainText('第 2 轮模型请求 · 回执未知')
+  await playback.getByRole('button', { name: '上一个节点' }).press('Enter')
+  await expect(proof).toContainText('测试回答 1')
+  await page.getByRole('button', { name: '前往链路诊断' }).click()
+  await expect(proof).toContainText('测试回答 1')
+  await page.getByRole('button', { name: /只看需核对/ }).click()
+  await expect(proof).toContainText('回执未知')
+  await expect(page.locator('.journey-rail li')).toHaveCount(1)
+  await page.getByRole('button', { name: '下一条执行' }).click()
+  await expect(page.locator('.journey-rail li')).toHaveCount(7)
+  await expect(proof).toContainText('测试回答 7')
+  await expect(page.getByLabel('查看执行', { exact: true })).toHaveValue(completeExecution)
+  expect(lookups).toEqual([])
+  expect(writes).toEqual([])
+})
+
 test('hosted workbench shows the saved verdict separately from the model request timeline', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 920 })
   const { lookups, writes } = await hostedEvidence(page)
@@ -239,7 +260,7 @@ test('hosted workbench shows the saved verdict separately from the model request
   await expect(overview.getByText('运行失败', { exact: true })).toBeVisible()
   await expect(overview.getByText('规则未通过', { exact: true })).toBeVisible()
   await expect(overview.getByText('7 / 7 轮', { exact: true })).toBeVisible()
-  const fullReply = overview.locator('.agent-run-reply-text')
+  const fullReply = overview.locator('.agent-run-reply .agent-run-reply-text')
   await expect(fullReply).toBeHidden()
   await overview.locator('summary').filter({ hasText: '查看完整回答' }).press('Enter')
   await expect(fullReply).toBeVisible()

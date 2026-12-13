@@ -40,26 +40,41 @@ def test_authorization_accepts_cloud_but_not_old_open_approval_for_t17b(policy):
         authorization(settings.model_copy(update={"cloud_approval_sha256": "0" * 64}), "T17B")
 
 
-def prior_manifests(current):
-    reviewed = json.loads(
+def reviewed_maintenance():
+    return json.loads(
         (module.PROJECT_ROOT / "docs/fixtures/T17B/maintenance-20261119-accounts.json").read_bytes()
     )
+
+
+def reviewed_manifest(settings):
+    current = manifest(settings)
+    current.pop("base_url")
+    reviewed = reviewed_maintenance()["current"]
+    return {
+        **current,
+        "gateway_hash": reviewed["gateway_hash"],
+        "sources": {**current["sources"], **reviewed["sources"]},
+    }
+
+
+def prior_manifests(current):
     return [
         {
             **current,
             "gateway_hash": prior["gateway_hash"],
             "sources": {**current["sources"], **prior["sources"]},
         }
-        for prior in reviewed["prior"]
+        for prior in reviewed_maintenance()["prior"]
     ]
 
 
 def test_compatibility_is_exact_and_never_accepts_prompt_model_or_unlisted_source_changes(policy):
     settings, _ = policy
     svc = JudgeService(None, None, settings)
-    current = manifest(settings)
+    current = reviewed_manifest(settings)
     for previous in prior_manifests(current):
         assert svc._protocol_compatible(previous, current)
+        assert not svc._protocol_compatible(previous, manifest(settings))
     for field in ("model", "prompt_hash", "schema_hash", "gateway_hash", "max_output_tokens"):
         changed = {**previous, field: "changed"}
         assert not svc._protocol_compatible(changed, current)
@@ -92,10 +107,9 @@ def owned(lab, policy, monkeypatch):
 
 
 def sealed(svc, monkeypatch, previous=False):
-    current = manifest(svc.settings)
     with monkeypatch.context() as patch:
         if previous:
-            old = prior_manifests(current)[0]
+            old = prior_manifests(reviewed_manifest(svc.settings))[0]
             patch.setattr(module, "manifest", lambda _: old)
         batch = svc.create(1, RequestID(request_id=uuid4()))
         label_all(svc, batch)
@@ -114,6 +128,10 @@ def sealed(svc, monkeypatch, previous=False):
 def test_readiness_is_read_only_and_compatibility_preserves_originals(owned, monkeypatch):
     svc, gateway = owned
     bid = sealed(svc, monkeypatch, previous=True)
+    assert svc.read(1, bid)["evaluation_access"]["code"] == "judge_version_changed"
+    assert not gateway.calls
+    reviewed = reviewed_manifest(svc.settings)
+    monkeypatch.setattr(module, "manifest", lambda _: reviewed)
     before = svc.read(1, bid)
     root = cloud.root_key(svc.settings, "judge")
     ledger = svc.redis.hgetall(root)
@@ -127,7 +145,7 @@ def test_readiness_is_read_only_and_compatibility_preserves_originals(owned, mon
     request = RequestID(request_id=uuid4())
     result = svc.evaluate(1, bid, "B001", request)
     assert result["manifest_hash"] == canonical_hash(before["seal"]["manifest"])
-    assert result["implementation_manifest_hash"] == canonical_hash(manifest(svc.settings))
+    assert result["implementation_manifest_hash"] == canonical_hash(reviewed)
     assert len(gateway.calls) == 1
     assert svc.evaluate(1, bid, "B001", request) == result
     after = svc.read(1, bid)

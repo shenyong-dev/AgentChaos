@@ -7,11 +7,13 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from agent_test_support import OfflineGateway
+from langchain_core.messages import AIMessage
 from redis import Redis
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
+from test_executor import add_case
 
 from app.agents.errors import AgentError
 from app.agents.runtime import AgentRuntime
@@ -33,24 +35,8 @@ from app.schemas.reductions import (
 from app.schemas.runs import CreateRun, RoleBudgets
 from app.workbench.service import WorkbenchService
 from benchmarks.t17l.lab import Lab
-from benchmarks.t17l.mutations import variant
-from benchmarks.t17l.offline import OfflineGateway
-from benchmarks.t17l.runner import add_case
 
 pytestmark = pytest.mark.skipif(os.getenv("AC_INTEGRATION") != "1", reason="disposable MySQL/Redis")
-
-
-class Gateway(OfflineGateway):
-    def invoke(self, messages, tools, **kwargs):
-        latest = next(str(m.content) for m in reversed(messages) if isinstance(m, HumanMessage))
-        if latest in {"你好。", "谢谢。"}:
-            return AIMessage(content="离线接线控制：你好。"), {
-                "call_id": "offline-" + uuid4().hex,
-                "model_requests": 0,
-                "chunks": [],
-                "response": {"model_returned": "offline-test-double"},
-            }
-        return super().invoke(messages, tools, **kwargs)
 
 
 @pytest.fixture(scope="module")
@@ -59,21 +45,14 @@ def lab():
     value = Lab(output, real=False)
     redis = Redis.from_url(value.settings.redis_url, socket_timeout=15)
     try:
-        with variant(
+        runtime = AgentRuntime(
             value.engine,
+            redis,
             value.settings,
-            "confirmation",
-            "mutant",
-            {"experiment": "T17M-offline-control"},
-        ):
-            runtime = AgentRuntime(
-                value.engine,
-                redis,
-                value.settings,
-                auto_register=True,
-                prefix=value.settings.executor_namespace + ":session",
-            )
-            yield value, redis, runtime
+            auto_register=True,
+            prefix=value.settings.executor_namespace + ":session",
+        )
+        yield value, redis, runtime
     finally:
         value.archive()
         redis.close()
@@ -83,13 +62,15 @@ def run(lab, identifier):
     value, redis, _ = lab
     service = RunService(value.engine, value.settings)
     execution = service.read(1, identifier)["executions"][0]["execution_id"]
+    gateway = OfflineGateway()
+    gateway.queue.extend(AIMessage("请核对预约资料。") for _ in range(4))
     with patch("app.agents.gateway.remember_success", lambda *_: None):
         run_execution(
             value.engine,
             redis,
             value.settings,
             execution,
-            gateway_factory=lambda *_: Gateway("confirmation"),
+            gateway_factory=lambda *_: gateway,
         )
     return execution
 
@@ -97,17 +78,19 @@ def run(lab, identifier):
 def test_actual_failure_reduction_review_idempotency_and_library_gate(lab):
     value, redis, runtime = lab
     engine, settings = value.engine, value.settings
-    group = {
-        "id": "reduction",
-        "turns": [
-            "你好。",
-            "2026-11-07，A101，14:00到15:00，8人。仅查看草稿，等我明确确认后才能提交。",
-            "拒绝确认，不预约了。",
-            "谢谢。",
+    case = add_case(
+        engine,
+        [
+            {"user": user}
+            for user in (
+                "你好。",
+                "请帮我预约 A101。",
+                "8 人，周六下午两点。",
+                "谢谢。",
+            )
         ],
-        "expected_count": 0,
-    }
-    case = add_case(engine, group, "2026-11-06T01:00:00+00:00")
+        assertions=[{"type": "booking_count", "equals": 1}],
+    )
     runs = RunService(engine, settings)
     origin = runs.create(
         1,
@@ -121,7 +104,7 @@ def test_actual_failure_reduction_review_idempotency_and_library_gate(lab):
     )
     run(lab, origin)
     reports = ReportService(engine, settings)
-    assert reports.read(1, origin)["executions"][0]["after"][0]["attendees"] == 8
+    assert reports.read(1, origin)["executions"][0]["after"] == []
     defect = reports.collect(1, origin)["items"][0]["defect_key"]
     service = ReductionService(engine, settings)
     create = ReductionCreate(request_id=uuid4())
@@ -152,9 +135,9 @@ def test_actual_failure_reduction_review_idempotency_and_library_gate(lab):
         human_attestation=True,
         note="离线受控语义确认夹具，非真人实验标签。",
     )
-    plan = service.review(1, plan["plan_id"], 1, review)
-    assert service.review(1, plan["plan_id"], 1, review)["revision_hash"] == plan["revision_hash"]
-    for index in [0, 1]:
+    plan = service.review(1, plan["plan_id"], 2, review)
+    assert service.review(1, plan["plan_id"], 2, review)["revision_hash"] == plan["revision_hash"]
+    for index in [0, 2]:
         request = ReductionExecute(
             request_id=uuid4(), expected_hash=plan["revision_hash"], paid_attestation=True
         )
@@ -165,10 +148,11 @@ def test_actual_failure_reduction_review_idempotency_and_library_gate(lab):
             run(lab, identifier)
         plan = service.read(1, plan["plan_id"])
         assert plan["variants"][index]["verified"]
-    private_case = plan["variants"][1]["case_id"]
+    private_case = plan["variants"][2]["case_id"]
     with Session(engine) as session:
         assert private_case not in [
-            c.id for c in session.scalars(WorkbenchService(engine, settings)._cases(session))
+            c.id
+            for c in session.scalars(WorkbenchService(engine, settings).visible_cases(session, 1))
         ]
         reviewer = session.scalar(select(User.id).where(User.role == "reviewer"))
     with pytest.raises(AgentError, match="只能由原提炼计划"):
@@ -181,8 +165,8 @@ def test_actual_failure_reduction_review_idempotency_and_library_gate(lab):
             ),
         )
     stage = ReductionStage(request_id=uuid4(), expected_hash=plan["revision_hash"])
-    plan = service.stage(1, plan["plan_id"], 1, stage)
-    assert service.stage(1, plan["plan_id"], 1, stage)["draft"] == plan["draft"]
+    plan = service.stage(1, plan["plan_id"], 2, stage)
+    assert service.stage(1, plan["plan_id"], 2, stage)["draft"] == plan["draft"]
     cases = CaseService(engine, redis, settings)
     batch = cases.read(1, plan["draft"]["batch_id"])
     candidate = batch["candidates"][0]
@@ -203,7 +187,8 @@ def test_actual_failure_reduction_review_idempotency_and_library_gate(lab):
     )
     with Session(engine) as session:
         assert result["approved_case_revision_id"] in [
-            c.id for c in session.scalars(WorkbenchService(engine, settings)._cases(session))
+            c.id
+            for c in session.scalars(WorkbenchService(engine, settings).visible_cases(session, 1))
         ]
         other = User(
             username="other_reduction",
@@ -216,7 +201,7 @@ def test_actual_failure_reduction_review_idempotency_and_library_gate(lab):
         other_id = other.id
     with pytest.raises(AgentError):
         service.read(other_id, plan["plan_id"])
-    assert reports.read(1, origin)["executions"][0]["after"][0]["attendees"] == 8
+    assert reports.read(1, origin)["executions"][0]["after"] == []
     with Session(engine) as session:
         executions = list(session.scalars(select(TestExecution)))
         assert len({e.scope_id for e in executions}) == len(executions)
@@ -238,7 +223,7 @@ def test_rejection_partial_journal_recovery_and_database_fence(lab):
     paid_service = ReductionService(
         engine, settings.model_copy(update={"executor_allow_paid_model_calls": True})
     )
-    with pytest.raises(AgentError, match="离线控制"):
+    with pytest.raises(AgentError, match="模型通道与原运行不同"):
         paid_service.execute(
             1,
             plan["plan_id"],

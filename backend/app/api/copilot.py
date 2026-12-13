@@ -1,10 +1,15 @@
 """Assistant advice, owned chat receipts and explicitly requested platform test tasks."""
 
+import asyncio
+import json
 from functools import lru_cache
+from threading import BoundedSemaphore
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from redis import Redis
 
 from app.agents.errors import AgentError
@@ -26,6 +31,7 @@ router = APIRouter(
     tags=["platform-copilot"],
     responses={code: {"model": ErrorEnvelope} for code in (400, 401, 403, 404, 409, 429, 503, 504)},
 )
+_stream_slots = BoundedSemaphore(8)
 
 
 @lru_cache
@@ -60,11 +66,21 @@ def check_browser_session(request):
 @router.get("/access")
 def access(request: Request, owner: Identity, service: Service) -> Envelope[dict]:
     data = service.access(owner)
-    if service.settings.copilot_official_references_enabled and getattr(
-        request.state, "browser_session", False
+    if (
+        service.settings.copilot_official_references_enabled
+        and getattr(request.state, "browser_session", False)
+        and getattr(request.state, "browser_role", None) != "user"
     ):
         data["official_references"] = list(official_references.TOPICS.values())
     return Envelope(data=data, request_id=request.state.request_id)
+
+
+@router.get("/alerts")
+def proactive_alerts(request: Request, owner: Identity, service: Service) -> Envelope[dict]:
+    return Envelope(
+        data=service.proactive_alerts(owner),
+        request_id=request.state.request_id,
+    )
 
 
 @router.post("/official-references")
@@ -117,6 +133,19 @@ def analyze_execution(
     )
 
 
+@router.get("/sessions")
+def list_sessions(
+    request: Request,
+    owner: Identity,
+    service: Service,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> Envelope[dict]:
+    return Envelope(
+        data=service.list_sessions(owner, limit=limit),
+        request_id=request.state.request_id,
+    )
+
+
 @router.post("/sessions", status_code=201)
 def create(
     body: CopilotCreate, request: Request, owner: Identity, service: Service
@@ -148,6 +177,93 @@ def ask(
             check=lambda: check_browser_session(request),
         ),
         request_id=request.state.request_id,
+    )
+
+
+@router.post(
+    "/sessions/{session_id}/messages/stream",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+)
+async def ask_stream(
+    session_id: UUID, body: CopilotAsk, request: Request, owner: Identity, service: Service
+) -> StreamingResponse:
+    binding_id = binding(request, owner)
+    req_id = request.state.request_id
+    await run_in_threadpool(
+        service.load, owner, binding_id, session_id, discussion=body.context is not None
+    )
+    if not _stream_slots.acquire(blocking=False):
+        raise AgentError("copilot_stream_busy", "小狐狸正在处理较多问题，请稍后发送。", 429)
+
+    loop = asyncio.get_running_loop()
+    events = asyncio.Queue(maxsize=32)
+    detached = False
+
+    def enqueue(event_type, payload):
+        if detached:
+            return
+        if events.full():
+            if event_type not in ("done", "error"):
+                return
+            events.get_nowait()
+        events.put_nowait((event_type, payload))
+
+    def emit(event_type, payload):
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(enqueue, event_type, payload)
+
+    def worker():
+        try:
+            turn = service.ask(
+                owner,
+                binding_id,
+                session_id,
+                body,
+                check=lambda: check_browser_session(request),
+                progress=emit,
+            )
+            emit("done", {"data": turn, "request_id": req_id})
+        except AgentError as exc:
+            emit("error", {"code": exc.code, "message": exc.message, "status": exc.status_code})
+        except Exception:
+            emit("error", {
+                "code": "copilot_stream_error",
+                "message": "助手暂不可用，请保留原请求并核对回执。",
+                "status": 503,
+            })
+        finally:
+            _stream_slots.release()
+
+    # A disconnected browser stops receiving progress. An accepted turn keeps its receipt.
+    try:
+        loop.run_in_executor(None, worker)
+    except RuntimeError:
+        _stream_slots.release()
+        raise AgentError(
+            "copilot_stream_busy", "小狐狸暂时无法接收问题，请稍后发送。", 503
+        ) from None
+
+    async def stream_events():
+        nonlocal detached
+        try:
+            while True:
+                try:
+                    event_type, payload = await asyncio.wait_for(events.get(), timeout=5)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                serialized = json.dumps(payload, ensure_ascii=False, default=str)
+                yield f"event: {event_type}\ndata: {serialized}\n\n"
+                if event_type in ("done", "error"):
+                    return
+        finally:
+            detached = True
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 

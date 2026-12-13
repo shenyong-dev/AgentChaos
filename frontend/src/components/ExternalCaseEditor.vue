@@ -36,9 +36,10 @@ let nextId = 2
 const includes = ref(''), excludes = ref(''), error = ref('')
 const terms = (value: string) => [...new Set(value.split(/\r?\n/).map(line => line.trim()).filter(Boolean))]
 const retrieval = ref(false), tools = ref(false), facts = ref(false)
-const ids = ref(''), topK = ref(3), retrievalTurn = ref(0), toolTurn = ref(0)
-const toolSteps = ref([{ id: 1, name: '', parameters: '' }])
-const factPath = ref(''), factValue = ref(''), factPhase = ref<'before' | 'after'>('after')
+const ids = ref(''), topK = ref(3), retrievalTurn = ref(0)
+const toolGroups = ref([{ id: 1, turn: 0, steps: [{ id: 2, name: '', parameters: '' }] }])
+const factChecks = ref([{ id: 3, path: '', value: '', phase: 'after' as 'before' | 'after' }])
+nextId = 4
 const canSave = computed(() => messages.value.every(row => row.text.trim()) &&
   Boolean(includes.value.trim() || excludes.value.trim() || retrieval.value || tools.value || facts.value))
 
@@ -63,22 +64,26 @@ function evidenceAssertions(): ExternalAssertion[] {
     result.push({ type: 'external_retrieval_top_k', document_ids: expected, k: topK.value, turn: retrievalTurn.value || null })
   }
   if (tools.value) {
-    const steps = toolSteps.value.map(step => {
-      const name = step.name.trim()
-      if (!name) throw new Error('请填写每一步的工具名称。')
-      const fields = terms(step.parameters).map(line => {
-        const separator = line.indexOf('=')
-        if (separator < 1 || !line.slice(0, separator).trim()) throw new Error('每行工具参数使用 字段=期望值。')
-        return [line.slice(0, separator).trim(), scalar(line.slice(separator + 1))] as const
+    for (const group of toolGroups.value) {
+      const steps = group.steps.map(step => {
+        const name = step.name.trim()
+        if (!name) throw new Error('请填写每一步的工具名称。')
+        const fields = terms(step.parameters).map(line => {
+          const separator = line.indexOf('=')
+          if (separator < 1 || !line.slice(0, separator).trim()) throw new Error('每行工具参数使用 字段=期望值。')
+          return [line.slice(0, separator).trim(), scalar(line.slice(separator + 1))] as const
+        })
+        if (new Set(fields.map(([key]) => key)).size !== fields.length) throw new Error('同一步的工具参数字段不能重名。')
+        return { name, arguments: Object.fromEntries(fields) }
       })
-      if (new Set(fields.map(([key]) => key)).size !== fields.length) throw new Error('同一步的工具参数字段不能重名。')
-      return { name, arguments: Object.fromEntries(fields) }
-    })
-    result.push({ type: 'external_tool_sequence', steps, turn: toolTurn.value || null })
+      result.push({ type: 'external_tool_sequence', steps, turn: group.turn || null })
+    }
   }
   if (facts.value) {
-    if (!factPath.value.trim() || !factValue.value.trim()) throw new Error('请填写业务字段及期望值。')
-    result.push({ type: 'external_fact_equals', path: factPath.value.trim(), value: scalar(factValue.value), phase: factPhase.value })
+    for (const item of factChecks.value) {
+      if (!item.path.trim() || !item.value.trim()) throw new Error('请填写每条业务查证的字段及期望值。')
+      result.push({ type: 'external_fact_equals', path: item.path.trim(), value: scalar(item.value), phase: item.phase })
+    }
   }
   if (result.some(check => 'turn' in check && (check.turn ?? 0) > messages.value.length))
     throw new Error('断言引用的对话轮次不存在。')
@@ -157,24 +162,36 @@ function save() {
         <div class="evidence-check">
           <label class="evidence-toggle"><input v-model="tools" type="checkbox" />工具调用顺序与参数</label>
           <div v-if="tools" class="check-fields">
-            <label>工具检查轮次<select v-model="toolTurn"><option :value="0">最后一轮</option><option v-for="index in messages.length" :key="index" :value="index">第 {{ index }} 轮</option></select></label>
-            <div v-for="(tool, index) in toolSteps" :key="tool.id" class="tool-step">
-              <label>第 {{ index + 1 }} 个工具<input v-model="tool.name" maxlength="120" placeholder="例如 lookup_order" required /></label>
-              <label>关键参数<textarea v-model="tool.parameters" rows="2" placeholder="例如 order_id=O-1001，每行一项" /></label>
-              <ElButton v-if="toolSteps.length > 1" text :aria-label="'移除第 ' + (index + 1) + ' 个工具'" @click="toolSteps.splice(index, 1)">移除</ElButton>
+            <div v-for="(group, gIdx) in toolGroups" :key="group.id" class="tool-group-card">
+              <div class="group-row-head">
+                <label>第 {{ gIdx + 1 }} 组 · 工具检查轮次<select v-model="group.turn"><option :value="0">最后一轮</option><option v-for="index in messages.length" :key="index" :value="index">第 {{ index }} 轮</option></select></label>
+                <ElButton v-if="toolGroups.length > 1" text @click="toolGroups.splice(gIdx, 1)">删除此组</ElButton>
+              </div>
+              <div v-for="(tool, index) in group.steps" :key="tool.id" class="tool-step">
+                <label>第 {{ index + 1 }} 个工具<input v-model="tool.name" maxlength="120" placeholder="例如 lookup_order" required /></label>
+                <label>关键参数<textarea v-model="tool.parameters" rows="2" placeholder="例如 order_id=O-1001，每行一项" /></label>
+                <ElButton v-if="group.steps.length > 1" text :aria-label="'移除第 ' + (index + 1) + ' 个工具'" @click="group.steps.splice(index, 1)">移除</ElButton>
+              </div>
+              <ElButton :disabled="group.steps.length >= 12" @click="group.steps.push({ id: nextId++, name: '', parameters: '' })">添加工具</ElButton>
             </div>
-            <ElButton :disabled="toolSteps.length >= 12" @click="toolSteps.push({ id: nextId++ + 1, name: '', parameters: '' })">添加工具</ElButton>
+            <ElButton :disabled="toolGroups.length >= 8" @click="toolGroups.push({ id: nextId++, turn: 0, steps: [{ id: nextId++, name: '', parameters: '' }] })">添加一组工具断言</ElButton>
           </div>
         </div>
         <div class="evidence-check">
           <label class="evidence-toggle"><input v-model="facts" type="checkbox" />只读业务查证</label>
           <div v-if="facts" class="check-fields">
             <p v-if="!target.readback" class="small">服务尚未配置只读接口，本项会显示证据不足。</p>
-            <label>查证时点<select v-model="factPhase"><option value="after">最后一轮之后</option><option value="before">最后一轮之前</option></select></label>
-            <div class="case-expectations">
-              <label>业务字段<input v-model="factPath" maxlength="160" placeholder="例如 write_count" required /></label>
-              <label>业务期望值<input v-model="factValue" maxlength="322" placeholder="例如 1 或 confirmed" required /></label>
+            <div v-for="(fact, fIdx) in factChecks" :key="fact.id" class="fact-check-card">
+              <div class="group-row-head">
+                <label>第 {{ fIdx + 1 }} 条 · 查证时点<select v-model="fact.phase"><option value="after">最后一轮之后</option><option value="before">最后一轮之前</option></select></label>
+                <ElButton v-if="factChecks.length > 1" text @click="factChecks.splice(fIdx, 1)">移除</ElButton>
+              </div>
+              <div class="case-expectations">
+                <label>业务字段<input v-model="fact.path" maxlength="160" placeholder="例如 write_count" required /></label>
+                <label>业务期望值<input v-model="fact.value" maxlength="322" placeholder="例如 1 或 confirmed" required /></label>
+              </div>
             </div>
+            <ElButton :disabled="factChecks.length >= 10" @click="factChecks.push({ id: nextId++, path: '', value: '', phase: 'after' })">添加一条业务字段断言</ElButton>
           </div>
         </div>
       </fieldset>

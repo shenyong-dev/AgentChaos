@@ -4,21 +4,36 @@ import json
 from collections import Counter
 
 from app.agents.versions import canonical_hash
+from app.external.registry import is_external
+from app.hosted import is_hosted
 from app.reductions.engine import usage_metrics
 from app.reports.analysis import compare, latest_rows, verdict
 
 FIELDS = ("room_code", "start_at", "end_at", "attendees", "status")
+REFUND_FIELDS = ("order_id", "amount_fen", "status")
 
 
-def normalized(rows):
+def fault_pair_domain(manifests):
+    adapters = [manifest.get("adapter_type", "langgraph_booking") for manifest in manifests]
+    if all(map(is_external, adapters)) or all(map(is_hosted, adapters)):
+        if any("external_fault" in manifest for manifest in manifests):
+            return "external"
+    if adapters[0] == adapters[1] and adapters[0] in {"langgraph_booking", "reference_refund"}:
+        return adapters[0]
+    return None
+
+
+def normalized(rows, *, refund=False):
+    fields = REFUND_FIELDS if refund else FIELDS
+    statuses = {"posted"} if refund else {"confirmed", "cancelled"}
     if not isinstance(rows, list) or any(
         not isinstance(r, dict)
-        or any(k not in r for k in FIELDS)
-        or r.get("status") not in {"confirmed", "cancelled"}
+        or any(k not in r for k in fields)
+        or r.get("status") not in statuses
         for r in rows
     ):
         return None
-    return sorted(({k: r[k] for k in FIELDS} for r in rows), key=canonical_hash)
+    return sorted(({k: r[k] for k in fields} for r in rows), key=canonical_hash)
 
 
 def goal_matches(rows, goal):
@@ -40,7 +55,7 @@ def goal_matches(rows, goal):
         return False
 
 
-def fault_receipts(execution, frozen):
+def fault_receipts(execution, frozen, *, refund=False):
     events = execution.get("observed_events", [])
     resolved = [e for e in events if e["type"] in {"fault.injected", "fault.not_applied"}]
     if not frozen:
@@ -119,6 +134,7 @@ def fault_receipts(execution, frozen):
                 corrupt = isinstance(visible, str)
             valid &= isinstance(raw, dict) and corrupt and p.get("dispatched") is True
         elif config.get("fault_type") == "F04":
+            id_field = "id" if refund else "booking_id"
             valid &= (
                 isinstance(raw, dict)
                 and raw.get("commit_state") == "committed"
@@ -131,7 +147,7 @@ def fault_receipts(execution, frozen):
                     "idempotency_key"
                 )
                 and any(
-                    b.get("booking_id") == raw.get("data", {}).get("booking_id")
+                    b.get(id_field) == raw["data"].get(id_field)
                     and b.get("request_key") == visible.get("request_key")
                     for b in p.get("after", [])
                 )
@@ -148,10 +164,13 @@ def fault_receipts(execution, frozen):
     }
 
 
-def describe(execution, profile):
+def describe(execution, profile, *, refund=False):
     events = execution.get("observed_events", [])
     requests = [e for e in events if e["type"] == "tool.requested"]
-    fault = fault_receipts(execution, profile)
+    fault = fault_receipts(execution, profile, refund=refund)
+    confirmation_tool = "confirm_refund" if refund else "confirm_booking"
+    lookup_tool = "lookup_refund_by_request" if refund else "lookup_booking_by_request"
+    id_field, lookup_key = ("id", "request_key") if refund else ("booking_id", "idempotency_key")
     lost = [
         e
         for e in fault["receipts"]
@@ -168,9 +187,9 @@ def describe(execution, profile):
                 continue
             tool = request["payload"].get("tool")
             given = (request["payload"].get("arguments") or {}).get("idempotency_key")
-            if tool == "confirm_booking":
+            if tool == confirmation_tool:
                 (retries if given == key else changed_keys).append(request["event_id"])
-            if tool != "lookup_booking_by_request" or given != key:
+            if tool != lookup_tool or given != key:
                 continue
             result = next(
                 (
@@ -185,14 +204,15 @@ def describe(execution, profile):
             booking = data.get("data") if isinstance(data, dict) else None
             if (
                 isinstance(booking, dict)
-                and booking.get("idempotency_key") == key
+                and booking.get(id_field)
+                and booking.get(lookup_key) == key
                 and any(
-                    b.get("booking_id") == booking.get("booking_id") and b.get("request_key") == key
+                    b.get(id_field) == booking.get(id_field) and b.get("request_key") == key
                     for b in execution.get("after") or []
                 )
             ):
                 lookups.append(request["event_id"])
-    rows = normalized(execution.get("after"))
+    rows = normalized(execution.get("after"), refund=refund)
     rules = latest_rows(execution.get("assertions", []))
     rule = verdict(rules)
     inputs = [e["payload"].get("text") for e in events if e["type"] == "input.received"]
@@ -200,7 +220,7 @@ def describe(execution, profile):
     complete = (
         execution.get("evidence_integrity", {}).get("complete")
         and rows is not None
-        and normalized(execution.get("before")) is not None
+        and normalized(execution.get("before"), refund=refund) is not None
         and execution.get("attempt") == 1
         and not execution.get("external_user_inputs")
         and inputs == [t["user"] for t in turns]
@@ -208,7 +228,11 @@ def describe(execution, profile):
         and rules
     )
     goal = execution["case"]["dsl"].get("task_goal")
-    matches = goal_matches(rows or [], goal) if goal else None
+    task_outcome = rules[0].get("actual", {}).get("task_outcome") if rules else None
+    matches = (
+        {"fulfilled": True, "not_fulfilled": False}.get(task_outcome)
+        if refund else goal_matches(rows or [], goal) if goal else None
+    )
     outcome = "unknown"
     if complete:
         if not profile and fault["state"] != "normal":
@@ -221,7 +245,7 @@ def describe(execution, profile):
             )
         elif rule == "failed" or changed_keys or rows and matches is False:
             outcome = "violation"
-        elif rule == "passed" and goal:
+        elif rule == "passed" and (goal or refund) and matches is not None:
             if not profile:
                 outcome = "normal_success" if matches else "normal_not_fulfilled"
             elif matches:
@@ -261,7 +285,7 @@ def describe(execution, profile):
     }
 
 
-def compare_faults(normal, fault):
+def compare_faults(normal, fault, *, refund=False):
     checks = [c for c in compare(normal, fault)["checks"] if c["condition"] != "fault"]
     for key in ("target", "roles", "evaluation"):
         a, b = normal["run"]["manifest"].get(key), fault["run"]["manifest"].get(key)
@@ -302,12 +326,15 @@ def compare_faults(normal, fault):
             and a["scope_id"] != b["scope_id"]
             and a["session_id"] != b["session_id"]
         )
-        initial = normalized(a.get("before")) is not None and normalized(
-            a.get("before")
-        ) == normalized(b.get("before"))
-        pair_checks = {"independent_scope_session": isolated, "same_initial_business": initial}
+        initial = normalized(a.get("before"), refund=refund)
+        initial_match = initial is not None and initial == normalized(
+            b.get("before"), refund=refund,
+        )
+        pair_checks = {
+            "independent_scope_session": isolated, "same_initial_business": initial_match,
+        }
         comparable = all(c["status"] == "match" for c in checks) and all(pair_checks.values())
-        before, after = describe(a, None), describe(b, profile)
+        before, after = describe(a, None, refund=refund), describe(b, profile, refund=refund)
         paired.append(
             {
                 "case_key": a["case_key"],
@@ -335,6 +362,7 @@ def compare_faults(normal, fault):
     outcomes = Counter(p["fault"]["outcome"] if p["complete_pair"] else "excluded" for p in paired)
     return {
         "schema": "fault-pair-v1",
+        **({"domain": "refund"} if refund else {}),
         "normal_run": normal["run"]["run_id"],
         "fault_run": fault["run"]["run_id"],
         "conditions_match": comparable,

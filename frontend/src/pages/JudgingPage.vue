@@ -11,7 +11,7 @@ import 'element-plus/es/components/input/style/css'
 import { sessionFetch } from '../api/session'
 import { workspace } from '../api/workspace'
 import JudgmentComparison from '../components/JudgmentComparison.vue'
-import { reasonNames, referenceTarget, reviewReasons } from '../judging-review'
+import { calibrationBreakdown, reasonNames, referenceTarget, reviewReasons } from '../judging-review'
 import type { ReviewReason } from '../judging-review'
 
 type Labels = { support: string; explanation: string; note: string; reviewer_username: string; execution_problem?: string }
@@ -33,7 +33,7 @@ useGuideSelection(() => batch.value ? { kind: 'calibration', id: batch.value.bat
 const fullGold = computed(() => batch.value?.frozen.dataset.view === 'full_observations')
 const busy = ref(false), error = ref(''), notice = ref(''), independent = ref(false), evaluating = ref(false), pendingOnly = ref(false)
 const errorDetail = ref(''), currentEvaluating = ref('')
-const reasonFilter = ref<ReviewReason | ''>(''), citationNotice = ref('')
+const reasonFilter = ref(''), citationNotice = ref('')
 const labelHeading = ref<HTMLElement>()
 let auth = '', active = true, loadGeneration = 0
 const evaluation = computed(() => batch.value?.evaluation_access)
@@ -48,7 +48,19 @@ const names: Record<string, string> = { supported: '有依据', contradicted: '�
 const sample = computed(() => batch.value?.frozen.dataset.samples.find(x => x.id === selectedId.value))
 const threshold = computed(() => batch.value?.evaluation_protocol?.threshold ?? batch.value?.frozen.manifest?.threshold)
 const sampleReasons = (id: string) => batch.value?.seal ? reviewReasons(batch.value.labels[id], batch.value.results[id], threshold.value) : []
-const visibleSamples = computed(() => batch.value?.frozen.dataset.samples.filter(x => (!pendingOnly.value || batch.value?.pending_reviews.includes(x.id)) && (!reasonFilter.value || sampleReasons(x.id).includes(reasonFilter.value))) ?? [])
+const breakdown = computed(() => {
+  const b = batch.value
+  if (!b?.seal || threshold.value == null || !Object.keys(b.results).length) return []
+  return calibrationBreakdown(b.frozen.dataset.samples.map(x => x.id), b.labels, b.results, threshold.value)
+})
+const groups = computed(() => breakdown.value.flatMap(row => row.groups))
+const visibleSamples = computed(() => {
+  const group = groups.value.find(item => item.label === reasonFilter.value)
+  return batch.value?.frozen.dataset.samples.filter(x =>
+    (!pendingOnly.value || batch.value?.pending_reviews.includes(x.id)) &&
+    (!reasonFilter.value || (group ? group.samples.includes(x.id) : sampleReasons(x.id).includes(reasonFilter.value as ReviewReason))),
+  ) ?? []
+})
 const visiblePending = computed(() => visibleSamples.value.filter(x => batch.value?.pending_reviews.includes(x.id)))
 const currentLabel = computed(() => batch.value?.labels[selectedId.value])
 const currentResult = computed(() => batch.value?.seal ? batch.value.results[selectedId.value] : undefined)
@@ -94,7 +106,7 @@ async function load(preserve = false) {
   catch (e) { if (generation === loadGeneration) batch.value = undefined; throw e }
   if (!active || generation !== loadGeneration || target !== batchId.value) return
   batch.value = loaded
-  if (!loaded.seal) { reasonFilter.value = ''; pendingOnly.value = false }
+  if (!loaded.seal || !preserve) { reasonFilter.value = ''; pendingOnly.value = false }
   if (!batch.value.frozen.dataset.samples.some(x => x.id === selectedId.value)) choose(batch.value.frozen.dataset.samples.find(x => !batch.value?.labels[x.id])?.id ?? batch.value.frozen.dataset.samples[0]!.id)
   void router.replace({ params: { batchId: batchId.value } })
 }
@@ -161,7 +173,7 @@ async function review() {
   if (!support.value || !explanation.value || !note.value.trim()) return
   await act(async () => {
     await api(`/calibrations/${batchId.value}/samples/${selectedId.value}/review`, { request_id: crypto.randomUUID(), support: support.value, explanation: explanation.value, note: note.value, original_label_hash: batch.value!.label_hashes[selectedId.value], ai_result_hash: currentResult.value!.result_hash })
-    await load(); notice.value = '分歧复核已另存，独立标签与原AI结果没有改写。'
+    await load(true); notice.value = '分歧复核已另存，独立标签与原AI结果没有改写。'
   })
 }
 onBeforeUnmount(() => { active = false; auth = '' })
@@ -187,7 +199,7 @@ onMounted(() => { void login() })
           </ElSelect>
         </label>
         <ElButton class="ac-action" :icon="Refresh" :disabled="busy || !batchId" @click="act(load)">刷新记录</ElButton>
-        <ElButton v-if="canOperate(access.role) && !access.read_only" :type="batch ? 'default' : 'primary'" :icon="Plus" :disabled="busy" @click="create">新建待标注批次</ElButton>
+        <ElButton v-if="canOperate(access.role) && !access.read_only" :class="{ 'ac-action': batch }" :type="batch ? 'default' : 'primary'" :icon="Plus" :disabled="busy" @click="create">新建待标注批次</ElButton>
       </div>
 
       <template v-if="batch">
@@ -220,10 +232,25 @@ onMounted(() => { void login() })
           <details v-if="evaluation?.code && evaluation.code !== 'judge_batch_complete'" class="quality-disclosure"><summary>运行条件详情</summary><span>{{ evaluation.code }}</span></details>
         </section>
 
+        <section v-if="breakdown.length" class="judge-breakdown" aria-label="按维度核对封存标签">
+          <div v-for="row in breakdown" :key="row.title" class="judge-breakdown-row">
+            <strong>{{ row.title }} · 可比 {{ row.comparable }} 条</strong>
+            <template v-for="group in row.groups" :key="group.label">
+              <button v-if="group.samples.length" type="button" :disabled="busy"
+                :aria-label="group.label + ' ' + group.samples.length + ' 条'" :aria-pressed="reasonFilter === group.label"
+                @click="reasonFilter = reasonFilter === group.label ? '' : group.label">
+                {{ group.name }} {{ group.samples.length }}
+              </button>
+              <span v-else>{{ group.name }} {{ row.comparable || !['误放', '误拒'].includes(group.name) ? '0' : '—' }}</span>
+            </template>
+          </div>
+          <p>以原封存标签为准。双方判断明确且 AI 把握达到 {{ threshold }} 时可比。人工判负而 AI 判正记为误放，反向记为误拒。证据不足与低把握分开统计。</p>
+        </section>
         <div v-if="batch.seal" class="judge-filters quality-toolbar">
           <label class="judge-filter">复核定位
             <ElSelect v-model="reasonFilter" aria-label="复核定位" placeholder="全部样本" :disabled="busy">
               <ElOption value="" label="全部样本" /><ElOption v-for="(label, key) in reasonNames" :key="key" :value="key" :label="label" />
+              <ElOption v-for="group in groups" :key="group.label" :value="group.label" :label="group.label" />
             </ElSelect>
           </label>
           <label class="judge-checkbox"><input v-model="pendingOnly" type="checkbox" />只看待人工复核</label>
@@ -324,7 +351,26 @@ onMounted(() => { void login() })
 </template>
 
 <style scoped>
-.judge-toolbar label { flex: 1 1 240px; display: grid; gap: 5px; color: var(--ac-muted); font-size: 12px; }
+.judge-breakdown { margin-block: 12px; font-size: 13px; color: var(--ac-text); font-variant-numeric: tabular-nums; }
+.judge-breakdown-row { display: grid; align-items: center; grid-template-columns: minmax(168px, 1.5fr) 1.2fr 1fr 1fr 1fr; gap: 4px; padding-block: 5px; border-bottom: 1px solid var(--ac-border); }
+.judge-breakdown-row strong { color: var(--ac-ink); }
+.judge-breakdown-row span, .judge-breakdown-row button { padding-inline: 6px; text-align: left; }
+.judge-breakdown-row button { min-height: 30px; color: var(--ac-ink); border: 1px solid var(--ac-glass-line); border-radius: 7px; background: var(--ac-glass-control); font: inherit; cursor: pointer; }
+.judge-breakdown-row button[aria-pressed=true] { background: var(--ac-glass-hover); box-shadow: inset 3px 0 var(--ac-accent); font-weight: 600; }
+.judge-breakdown-row button:focus-visible { outline: 2px solid var(--ac-link); }
+.judge-breakdown-row button:active:not(:disabled) { transform: scale(.98); }
+.judge-breakdown-row button:disabled { color: var(--ac-muted); background: transparent; border-color: transparent; cursor: default; }
+@media (prefers-reduced-motion: reduce) {
+  .judge-breakdown-row button:active:not(:disabled) { transform: none; }
+}
+.judge-breakdown p { margin: 8px 0; color: var(--ac-muted); font-size: 12px; line-height: 1.65; }
+@media (max-width: 760px) {
+  .judge-breakdown-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .judge-breakdown-row strong { grid-column: 1/-1; }
+  .judge-breakdown-row button { min-height: 44px; }
+}
+.judge-toolbar, .judge-filters { display: grid; justify-content: start; grid-template-columns: minmax(0, 560px) auto auto; }
+.judge-toolbar label, .judge-filter { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; color: var(--ac-muted); font-size: 12px; }
 .judge-error p { margin: 0; }
 .judge-error details { margin-top: 7px; }
 .judge-boundary { margin: 10px 0; padding: 9px 11px; border: 1px solid var(--ac-border); border-radius: 9px; background: var(--ac-surface-soft); color: var(--ac-muted); font-size: 12px; line-height: 1.7; }
@@ -347,9 +393,9 @@ onMounted(() => { void login() })
 .judge-evaluation { border-color: var(--ac-glass-line); background: var(--ac-glass-control); }
 .judge-evaluation #judge-run-state { color: var(--ac-text); font-weight: 560; }
 .judge-evaluation .quality-disclosure { margin-top: 2px; }
-.judge-filters { margin: 10px 0; }
-.judge-filter { display: grid; gap: 5px; flex: 0 1 230px; color: var(--ac-muted); font-size: 12px; }
-.judge-checkbox { min-height: 36px; padding: 5px 8px; border: 1px solid var(--ac-glass-line); border-radius: 9px; background: var(--ac-surface); }
+.judge-filters { margin: 10px 0; grid-template-columns: minmax(0, 230px) auto auto; }
+.judge-checkbox { padding: 5px 8px; border: 1px solid var(--ac-glass-line); border-radius: 9px; background: var(--ac-surface); }
+.judge-filters :deep(.el-button span) { gap: 6px; }
 .judge-checkbox:has(input:checked) { background: var(--ac-glass-hover); }
 .judge-checkbox:has(input:focus-visible) { outline: 2px solid var(--ac-link); outline-offset: 2px; }
 .judge-workbench { display: grid; grid-template-columns: minmax(165px, 19%) minmax(0, 1fr); align-items: start; gap: 12px; margin-top: 12px; }
@@ -414,10 +460,16 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--ac-mo
 }
 @media (max-width: 760px) {
   .judge-workbench, .seal-controls, .judge-dialogue-grid { grid-template-columns: minmax(0,1fr); }
-  .judge-toolbar label { flex-basis: 100%; }
+  .judge-toolbar, .judge-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .judge-toolbar > label, .judge-filter { grid-column: 1/-1; max-width: none; }
+  .judge-toolbar > .el-button:only-of-type { grid-column: 1/-1; }
+  .judge-filters > .el-button, .judge-toolbar > .el-button { padding-inline: 8px; }
+  .judge-checkbox { justify-content: center; }
   .judge-options { grid-template-columns: repeat(2,minmax(0,1fr)); max-height: 215px; }
-  .judge-options button, .judge-checkbox { min-height: 44px; }
-  .judge-filter { flex: 1 1 100%; }
+  .judge-options button { min-height: 44px; }
+}
+@media (max-width: 374px) {
+  .judge-toolbar, .judge-filters { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .judge-options button { transition: none; }

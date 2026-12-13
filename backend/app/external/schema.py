@@ -35,15 +35,58 @@ class Card(Strict):
         return value
 
 
+AuthType = Literal["bearer", "x-api-key", "basic"]
+FORBIDDEN_AUTH_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "content-type",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "trailer",
+        "te",
+        "expect",
+        "forwarded",
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "user-agent",
+        "x-request-id",
+        "idempotency-key",
+        "traceparent",
+        "tracestate",
+        "baggage",
+    }
+)
+
+
+def validate_auth_header(auth_type, auth_header):
+    if auth_header is None:
+        return
+    if auth_type != "x-api-key":
+        raise ValueError("auth_header is only supported for x-api-key auth")
+    name = auth_header.lower()
+    if name in FORBIDDEN_AUTH_HEADERS or name.startswith(
+        ("x-agentchaos-", "x-forwarded-", "proxy-")
+    ):
+        raise ValueError("Forbidden auth_header name")
+
+
 class Entry(Strict):
     id: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,40}$")
     endpoint: str = Field(min_length=1, max_length=500)
     pinned_ip: str = Field(min_length=1, max_length=64)
     network_zone: Literal["public", "approved_private"] = "public"
     credential_env: str = Field(pattern=r"^AGENTCHAOS_EXTERNAL_[A-Z0-9_]{1,64}$")
+    auth_type: AuthType = "bearer"
+    auth_header: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
     card: Card
     enabled: bool = False
-    timeout_seconds: int = Field(default=20, ge=1, le=45)
+    timeout_seconds: int = Field(default=20, ge=1, le=60)
     cost_upper_microusd: int = Field(default=0, ge=0, le=100_000)
     token_upper: int = Field(default=8192, ge=1, le=131072)
     author_relation: Literal["project_example", "external_developer"]
@@ -52,6 +95,7 @@ class Entry(Strict):
     def billing_consistent(self):
         if (self.card.billing == "free") != (self.cost_upper_microusd == 0):
             raise ValueError("Explicit billing and request upper allowance required")
+        validate_auth_header(self.auth_type, self.auth_header)
         return self
 
 
@@ -62,8 +106,8 @@ InputField = Annotated[str, Field(max_length=64, pattern=r"^[A-Za-z_][A-Za-z0-9_
 ServicePath = Annotated[
     str, Field(max_length=240, pattern=r"^/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*/?$")
 ]
-HttpProtocol = Literal["http-json", "dify"]
-ConnectProtocol = Literal["agentchaos-http-1", "http-json", "dify"]
+HttpProtocol = Literal["http-json", "dify", "dify-workflow"]
+ConnectProtocol = Literal["agentchaos-http-1", "http-json", "dify", "dify-workflow"]
 
 
 class HttpProfile(Strict):
@@ -153,7 +197,7 @@ class Limits(Strict):
     max_model_calls: int = Field(ge=1, le=1)
     max_tokens: int = Field(ge=1, le=131072)
     max_cost_microusd: int = Field(ge=0, le=100_000)
-    timeout_seconds: int = Field(ge=1, le=45)
+    timeout_seconds: int = Field(ge=1, le=60)
 
 
 class Send(Strict):

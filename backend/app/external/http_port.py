@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
 from app.evidence.recorder import redact
-from app.external.dify import chat_result, input_form
+from app.external.dify import chat_result, input_form, workflow_receipt, workflow_result
 from app.external.transport import Client, HttpReceiptError, unknown
 
 MISSING = object()
@@ -44,9 +44,14 @@ class HttpPort:
 
     def verify(self):
         # Dify's authenticated parameters endpoint reads app configuration without sending a turn.
-        if self.entry.card.protocol != "dify":
+        if self.entry.card.protocol not in ("dify", "dify-workflow"):
             return None
-        path = urlsplit(self.entry.endpoint).path.removesuffix("/chat-messages") + "/parameters"
+        path = (
+            urlsplit(self.entry.endpoint)
+            .path.removesuffix("/chat-messages")
+            .removesuffix("/workflows/run")
+            + "/parameters"
+        )
         result = self.client.json("GET", path=path, response_limit=262144)
         if (
             not isinstance(result, dict)
@@ -59,24 +64,48 @@ class HttpPort:
             )
         ):
             raise AgentError("external_dify_parameters", "Dify 应用参数接口返回格式异常。", 409)
-        return input_form(result)
+        return input_form(result, workflow=self.entry.card.protocol == "dify-workflow")
 
-    def send(self, request, conversation, history, traceparent, *, deadline, tool_fault=False):
+    def send(
+        self,
+        request,
+        conversation,
+        history,
+        traceparent,
+        *,
+        deadline,
+        tool_fault=False,
+        include_raw=False,
+    ):
         profile = self.profile
         request_id, binding, data = request["request_id"], request["binding"], request["data"]
         body = dict(profile.body_fields)
-        if profile.message_field:
-            body[profile.message_field] = data["text"]
-        if profile.session_field:
-            body[profile.session_field] = conversation or ""
-        if profile.history_field:
-            body[profile.history_field] = [*history, {"role": "user", "content": data["text"]}]
         event_reader = None
-        if self.entry.card.protocol == "dify":
+        workflow = self.entry.card.protocol == "dify-workflow"
+        if workflow:
+            inputs_map = dict(body.get("inputs") or {})
+            if profile.message_field:
+                inputs_map[profile.message_field] = data["text"]
+            body["inputs"] = inputs_map
             body["user"] = "ac-" + canonical_hash([binding["tenant"], binding["session_id"]])[:36]
             body.setdefault("response_mode", "streaming")
             if body["response_mode"] == "streaming":
-                event_reader = chat_result
+                event_reader = workflow_result
+        else:
+            if profile.message_field:
+                body[profile.message_field] = data["text"]
+            if profile.session_field:
+                body[profile.session_field] = conversation or ""
+            if profile.history_field:
+                body[profile.history_field] = [*history, {"role": "user", "content": data["text"]}]
+            if self.entry.card.protocol == "dify":
+                body["user"] = (
+                    "ac-" + canonical_hash([binding["tenant"], binding["session_id"]])[:36]
+                )
+                body.setdefault("response_mode", "streaming")
+                body.setdefault("auto_generate_name", False)
+                if body["response_mode"] == "streaming":
+                    event_reader = chat_result
         headers = {
             "X-Request-ID": request_id,
             "Idempotency-Key": request_id,
@@ -95,9 +124,16 @@ class HttpPort:
             event_reader=event_reader,
             include_media_type=True,
         )
+        if workflow and response_type == "application/json":
+            try:
+                raw = workflow_receipt(raw)
+            except ValueError:
+                raise HttpReceiptError(
+                    "invalid_response", http_status=200, content_type=response_type
+                ) from None
         # Decoded responses are HTTP 200; use the observed JSON or SSE media type.
         answer = at(raw, profile.answer_path)
-        if not isinstance(answer, str) or len(answer) > 16000:
+        if not isinstance(answer, str) or len(answer) > 16000 or (workflow and not answer.strip()):
             raise HttpReceiptError("answer_mapping", http_status=200, content_type=response_type)
         next_session = at(raw, profile.session_path) if profile.session_path else None
         if profile.session_field and (
@@ -112,16 +148,21 @@ class HttpPort:
             if profile.retrieval_path
             else None
         )
-        return redact(
-            {
-                "state": "completed",
-                "revision": data["expected_revision"] + 1,
-                "assistant_text": answer,
-                "conversation_id": next_session,
-                "retrieved_documents": ids,
-            },
-            self.settings,
-        )
+        result = {
+            "state": "completed",
+            "revision": data["expected_revision"] + 1,
+            "assistant_text": answer,
+            "conversation_id": next_session,
+            "retrieved_documents": ids,
+        }
+        if include_raw:
+            import json
+
+            preview = json.dumps(redact(raw, self.settings), ensure_ascii=False, default=str)
+            result["raw_preview"] = preview if len(preview) <= 3000 else preview[:3000] + "…"
+            result["http_status"] = 200
+            result["content_type"] = response_type
+        return redact(result, self.settings)
 
     def readback(self, request_id, session_id, *, deadline=None):
         if not self.profile.readback_path:

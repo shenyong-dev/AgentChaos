@@ -2,6 +2,7 @@
 import { ref, watch } from 'vue'
 import { ElButton, ElDialog } from 'element-plus'
 import { View } from '@element-plus/icons-vue'
+import StructuredDiff from './StructuredDiff.vue'
 
 const props = withDefaults(defineProps<{
   label: string; left: unknown; right: unknown
@@ -15,6 +16,7 @@ watch(() => [props.label, props.leftRun, props.rightRun, props.left, props.right
 <template>
   <button type="button" class="ac-action" :aria-label="`查看${label}实际值`" @click="open = true"><View aria-hidden="true" />实际值</button>
   <ElDialog v-model="open" :title="`${label} · 实际值`" class="execution-control-dialog ac-inspect-dialog comparison-values-dialog" modal-class="ac-inspect-overlay" width="min(1040px,94vw)" append-to-body destroy-on-close>
+    <StructuredDiff :left="left" :right="right" :left-title="leftTitle" :right-title="rightTitle" :label="`${label} · 字段差异`" />
     <div class="comparison-value-columns">
       <section v-for="side in (['left', 'right'] as const)" :key="side" :aria-label="side === 'left' ? leftTitle : rightTitle">
         <header><h3>{{ side === 'left' ? leftTitle : rightTitle }}</h3><span>{{ side === 'left' ? leftRun : rightRun }}</span></header>

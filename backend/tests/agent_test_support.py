@@ -1,12 +1,27 @@
 """Explicit offline model double for infrastructure tests; no provider requests."""
 
 from collections import deque
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage
+from redis import Redis
 
 REFERENCE = datetime(2026, 10, 25, 1, tzinfo=UTC)
+
+
+@contextmanager
+def isolated_judge_ledger(settings, monkeypatch):
+    """Use a fresh ledger for both initialization and reservation, even in shared test Redis."""
+    key = f"ac:test:{uuid4().hex}:budget:judge"
+    monkeypatch.setattr("app.judging.budget.dev_ledger_key", lambda _: key)
+    monkeypatch.setattr("app.core.model_routing.dev_ledger_key", lambda _: key)
+    with Redis.from_url(settings.redis_url) as redis:
+        try:
+            yield redis, key
+        finally:
+            redis.unlink(key, *redis.scan_iter(match=f"{key}:batch:*"))
 
 
 def tool(name, args):

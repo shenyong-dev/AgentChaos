@@ -1,4 +1,131 @@
 {
+  "$defs": {
+    "CopilotContext": {
+      "additionalProperties": false,
+      "properties": {
+        "page": {
+          "enum": [
+            "workspace",
+            "targets",
+            "external-agents",
+            "library",
+            "workbench",
+            "runs",
+            "interactive",
+            "cases",
+            "judging",
+            "semantic",
+            "reports",
+            "environment"
+          ],
+          "title": "Page",
+          "type": "string"
+        },
+        "catalog_hash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Catalog Hash",
+          "type": "string"
+        },
+        "object_kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "case",
+                "run",
+                "execution",
+                "version",
+                "generation",
+                "calibration",
+                "interaction"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Object Kind"
+        },
+        "object_id": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Object Id"
+        },
+        "comparison_run_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Comparison Run Id"
+        }
+      },
+      "required": [
+        "page",
+        "catalog_hash"
+      ],
+      "title": "CopilotContext",
+      "type": "object"
+    },
+    "ModelRouteRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "default": "platform",
+          "enum": [
+            "platform",
+            "personal"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_-]{1,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        }
+      },
+      "title": "ModelRouteRequest",
+      "type": "object"
+    }
+  },
   "additionalProperties": false,
   "properties": {
     "request_id": {
@@ -16,6 +143,54 @@
       "minLength": 1,
       "title": "Question",
       "type": "string"
+    },
+    "hosted_session_id": {
+      "anyOf": [
+        {
+          "format": "uuid",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Hosted Session Id"
+    },
+    "confirmation_id": {
+      "anyOf": [
+        {
+          "format": "uuid",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Confirmation Id"
+    },
+    "context": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CopilotContext"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "model_route": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ModelRouteRequest"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "required": [

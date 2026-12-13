@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.core.model_sources import ModelRouteRequest
 from app.schemas.guidance import GuideContext, PageID
 
 
@@ -28,7 +29,9 @@ class CopilotAsk(BaseModel):
     context_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     question: str = Field(min_length=1, max_length=1500)
     hosted_session_id: UUID | None = None
+    confirmation_id: UUID | None = None
     context: CopilotContext | None = None
+    model_route: ModelRouteRequest | None = None
 
 
 class OfficialReferenceRequest(BaseModel):

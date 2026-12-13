@@ -16,8 +16,10 @@ class HostedConnection(Base):
     owner_id: Mapped[int] = mapped_column(
         BIGINT(unsigned=True), ForeignKey("ac_users.id"), primary_key=True, autoincrement=False
     )
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True, default="deepseek")
     generation: Mapped[int] = mapped_column(Integer)
-    provider: Mapped[str] = mapped_column(String(32), default="deepseek")
+    base_url: Mapped[str | None] = mapped_column(String(255))
+    label: Mapped[str | None] = mapped_column(String(64))
     ciphertext: Mapped[str | None] = mapped_column(Text)
     key_suffix: Mapped[str | None] = mapped_column(String(4))
     models_json: Mapped[list[str]] = mapped_column(SnapshotJSON)

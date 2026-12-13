@@ -108,6 +108,29 @@ class FaultPayload(Payload):
     reason: str | None = None
 
 
+class ExternalFaultPayload(Payload):
+    kind: Literal["external.fault.injected"]
+    fault_type: Literal["response_timeout", "truncated_response", "latency_spike", "http_429",
+                        "http_503"]
+    turn: int = Field(ge=1, le=50)
+    request_id: UUID
+    source: Literal["platform_before_send", "platform_after_receipt"]
+    simulated_http_status: Literal[429, 503] | None = None
+    delay_ms: int | None = Field(default=None, ge=0, le=2000)
+
+
+class HostedFaultPayload(Payload):
+    kind: Literal["hosted.fault.injected", "hosted.fault.not_applied"]
+    fault_type: Literal[
+        "response_timeout", "truncated_response", "latency_spike", "http_429", "http_503",
+        "tool_error",
+    ]
+    turn: int = Field(ge=1, le=12)
+    request_id: UUID
+    source: Literal["platform_before_send", "platform_after_receipt", "mock_tool"]
+    delay_ms: int | None = Field(default=None, ge=1, le=2000)
+
+
 class RetrievalPayload(Payload):
     kind: Literal["retrieval.completed", "retrieval.error"]
     query: str
@@ -180,6 +203,8 @@ EventPayload = Annotated[
     | InputPayload
     | BudgetPayload
     | FaultPayload
+    | ExternalFaultPayload
+    | HostedFaultPayload
     | AssertionPayload
     | EvaluationPayload,
     Field(discriminator="kind"),

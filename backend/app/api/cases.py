@@ -1,7 +1,7 @@
 """Authenticated generator requests and reviewer decisions; no imported approval flags."""
 
 from functools import lru_cache
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -12,7 +12,7 @@ from app.agents.errors import AgentError
 from app.api.booking import get_booking_engine, security
 from app.cases.service import CaseService
 from app.core.config import get_settings
-from app.schemas.cases import CandidateReview, GenerateCandidates
+from app.schemas.cases import CandidateReview, GenerateCandidates, TargetKind
 from app.schemas.common import Envelope, ErrorEnvelope
 
 router = APIRouter(
@@ -62,23 +62,32 @@ def page(
     service: Service,
     after: Annotated[int, Query(alias="cursor", ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    target: Literal["booking", "refund"] | None = None,
+    target: TargetKind | None = None,
+    target_id: Annotated[int | None, Query(ge=1)] = None,
 ) -> Envelope[dict]:
     return Envelope(
-        data=service.page(owner, after, limit, target), request_id=request.state.request_id
+        data=service.page(owner, after, limit, target, target_id),
+        request_id=request.state.request_id,
     )
+
+
+@router.get("/targets")
+def targets(request: Request, owner: Identity, service: Service) -> Envelope[dict]:
+    return Envelope(data=service.targets(owner), request_id=request.state.request_id)
 
 
 @router.get("/access")
 def access(request: Request, owner: Identity, service: Service) -> Envelope[dict]:
     from sqlalchemy.orm import Session
 
+    from app.cases.budget import casegen_policy
+
     with Session(service.engine) as session:
         user = service.role(session, owner)
         data = {
             "username": user.username,
             "role": user.role,
-            "generation_enabled": service.settings.casegen_allow_paid_model_calls,
+            "generation_enabled": casegen_policy(service.settings)["enabled"],
             "limits": {"max_profiles": 3, "calls": 2, "seconds": 90},
         }
     return Envelope(data=data, request_id=request.state.request_id)

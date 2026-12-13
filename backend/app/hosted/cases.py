@@ -38,7 +38,8 @@ def save_case(engine, settings, owner, body):
         db.get(User, owner, with_for_update=True)
         actor(db, owner)
         version, target = owned_version(db, owner, body.version_id)
-        current = connection(db, owner)
+        ver_provider = (version.model_config_json or {}).get("provider", "deepseek")
+        current = connection(db, owner, provider_id=ver_provider)
         key = key_for(settings, current) if current and current.ciphertext else None
         title = clean_text(settings, body.title, key, reject=True)
         turns = [{"user": clean_text(settings, t, key, reject=True)} for t in body.turns]

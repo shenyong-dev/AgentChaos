@@ -1,5 +1,6 @@
 """Run the mapped HTTP adapter under the existing execution lease and budget ledger."""
 
+import time
 from copy import deepcopy
 from uuid import UUID, uuid5
 
@@ -10,6 +11,8 @@ from app.external import otel
 from app.external.http_port import HttpPort
 from app.external.runner import Calls, execution_state, request
 from app.external.transport import call_diagnostic, receipt_diagnostic, saved_diagnostic
+
+LOCAL_FAULTS = {"http_429": "simulated_429", "http_503": "simulated_503"}
 
 
 def trace_context(redis, settings, owner, entry, identifier, names):
@@ -44,6 +47,9 @@ def execute(engine, redis, settings, claim, control, recorder, adapter):
         "transport": {"status": "unknown", "reason": "等待 HTTP 回执。"},
     }
     turns = spec["turns"]
+    target_fault_turn = claim["manifest"].get("external_fault_turn") or total
+    # Existing manifests may contain a round beyond the case length.
+    target_fault_turn = min(target_fault_turn, total)
     conversation = timing.get("external_conversation")
     history = []
     if entry.http.history_field:
@@ -60,9 +66,13 @@ def execute(engine, redis, settings, claim, control, recorder, adapter):
         original = request(
             entry, binding, "execute", identifier, {"text": message, "expected_revision": index}
         )
+        fault = claim["manifest"].get("external_fault") if turn == target_fault_turn else None
+        local_diagnostic = (
+            receipt_diagnostic(identifier, LOCAL_FAULTS[fault]) if fault in LOCAL_FAULTS else None
+        )
         control.step("external.http")
-        intent = calls.reserve(original)
-        if last and intent["_fresh"]:
+        intent = calls.reserve(original, local_diagnostic=local_diagnostic)
+        if last and intent["_fresh"] and local_diagnostic is None:
             control.check()
             evidence["business"]["before"] = capture_fact(
                 port, binding, identifier, deadline, recorder, "before"
@@ -95,12 +105,12 @@ def execute(engine, redis, settings, claim, control, recorder, adapter):
             conversation,
             history,
             deadline,
-            fault=claim["manifest"].get("external_fault") if last else None,
+            fault=fault,
         )
         evidence["rounds"].append(output["round"])
         evidence["transport"] = output["transport"]
         save_after = last or output["response"] is None
-        if last:
+        if last and local_diagnostic is None:
             control.check()
             evidence["business"]["after"] = capture_fact(
                 port, binding, identifier, deadline, recorder, "after"
@@ -159,7 +169,11 @@ def perform(
         and (a.get("turn") or total) == turn
     ]
     arguments = {key for a in required for step in a.get("steps", []) for key in step["arguments"]}
-    trace_id, traceparent = trace_context(redis, settings, owner, entry, identifier, arguments)
+    local_fault = LOCAL_FAULTS.get(fault)
+    trace_id, traceparent = (
+        (None, None) if local_fault
+        else trace_context(redis, settings, owner, entry, identifier, arguments)
+    )
     recorder.emit(
         "input.received",
         request_id=identifier,
@@ -169,26 +183,53 @@ def perform(
     )
     response = intent["response"] if intent["state"] == "received" else None
     transport = {"status": "received", "request_id": identifier, "reason": "已收到 HTTP 回执。"}
-    if intent["_fresh"]:
+    injection = None
+    if local_fault:
+        transport = receipt_diagnostic(identifier, local_fault)
+        injection = {"fault_type": fault, "source": "platform_before_send"}
+        if intent["_fresh"]:
+            recorder.emit(
+                "external.fault.injected", **injection, turn=turn, request_id=identifier,
+                simulated_http_status=transport["simulated_http_status"],
+            )
+    elif intent["_fresh"]:
         control.check()
+        send_deadline = min(deadline, time.monotonic() + entry.timeout_seconds)
+        if fault == "latency_spike":
+            delay = min(2.0, max(0.0, send_deadline - time.monotonic() - 0.25))
+            if delay > 0:
+                time.sleep(delay)
+                control.check()
+                injection = {
+                    "fault_type": fault, "source": "platform_before_send",
+                    "delay_ms": int(delay * 1000),
+                }
+                recorder.emit(
+                    "external.fault.injected", **injection, turn=turn, request_id=identifier
+                )
         try:
             response = port.send(
                 original,
                 conversation,
                 history,
                 traceparent,
-                deadline=deadline,
+                deadline=send_deadline,
                 tool_fault=fault == "tool_error",
             )
         except AgentError as exc:
             transport = call_diagnostic(exc, identifier)
             calls.record(original, transport_error=transport)
         else:
-            if fault == "response_timeout":
-                # The response is deliberately discarded at the client boundary. Keep the
-                # original ID, settle the observed send, and never send another POST.
-                transport = receipt_diagnostic(identifier, "simulated_timeout")
+            if fault in ("response_timeout", "truncated_response"):
+                kind = "simulated_timeout" if fault == "response_timeout" else "simulated_truncated"
+                injection = {"fault_type": fault, "source": "platform_after_receipt"}
+                transport = receipt_diagnostic(
+                    identifier, kind, http_status=200 if fault == "truncated_response" else None,
+                )
                 calls.record(original, transport_received=True, transport_error=transport)
+                recorder.emit(
+                    "external.fault.injected", **injection, turn=turn, request_id=identifier
+                )
                 response = None
             else:
                 calls.record(original, response)
@@ -198,16 +239,20 @@ def perform(
             "request_id": identifier,
             "reason": "检测到已保存的原请求，等待只读查证。",
         }
+        if transport.get("error_kind") in ("simulated_timeout", "simulated_truncated"):
+            injection = {"fault_type": fault, "source": "platform_after_receipt"}
     control.check()
-    trace = otel.collect(
-        redis,
-        settings,
-        trace_id,
-        deadline,
-        wait=fault == "tool_error"
-        or any(a["type"] == "external_tool_sequence" for a in required)
-        or bool(required and not (response and response["retrieved_documents"] is not None)),
-    )
+    trace = None
+    if trace_id is not None:
+        trace = otel.collect(
+            redis,
+            settings,
+            trace_id,
+            deadline,
+            wait=fault == "tool_error"
+            or any(a["type"] == "external_tool_sequence" for a in required)
+            or bool(required and not (response and response["retrieved_documents"] is not None)),
+        )
     docs = response["retrieved_documents"] if response else None
     origin = "agent_response" if docs is not None else None
     if docs is None and trace and trace["complete"] and trace["documents"] is not None:
@@ -226,6 +271,10 @@ def perform(
             and trace["complete"]
             and any(tool["status"] == "error" for tool in trace["tools"])
         )
+        if transport["tool_fault_observed"]:
+            injection = {"fault_type": fault, "source": "observed_tool_trace"}
+    if injection:
+        round_view["fault"] = injection
     event = recorder.emit(
         "state.changed",
         summary={"kind": "external_http_evidence", **transport, **round_view},

@@ -4,8 +4,9 @@ import json
 import re
 from functools import lru_cache
 from typing import Annotated, Literal
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from redis import Redis
 from redis.exceptions import RedisError
@@ -47,6 +48,29 @@ class Review(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
     decision: Literal["approved", "rejected"]
+
+
+class ExternalSandboxTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    registered_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,40}$")
+    request_id: UUID
+    text: str = Field(min_length=1, max_length=4000)
+    session_id: UUID | None = None
+    expected_revision: int = Field(default=0, ge=0, le=11, strict=True)
+
+
+class SelfServiceTestTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    connect: Connect
+    request_id: UUID
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class UpdateSelfService(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool | None = None
+    timeout_seconds: int | None = Field(default=None, ge=1, le=60)
+    name: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class RegisterConnection(BaseModel):
@@ -114,6 +138,69 @@ def self_connect(body: Connect, request: Request, user: Identity, service: Servi
 def self_dify_inputs(body: Connect, request: Request, user: Identity, service: Service):
     return Envelope(
         data=service.discover_dify_inputs(user, body), request_id=request.state.request_id
+    )
+
+
+@router.post("/self-service/test-turn")
+def self_service_test_turn(
+    body: SelfServiceTestTurn, request: Request, user: Identity, service: Service
+):
+    return Envelope(
+        data=service.self_service_test_turn(
+            user, body.connect, text_input=body.text, request_id=str(body.request_id)
+        ),
+        request_id=request.state.request_id,
+    )
+
+
+SelfId = Annotated[str, Path(pattern=r"^user-[0-9a-f]{32}$")]
+
+
+@router.patch("/self-service/{registered_id}")
+def update_self_service(
+    registered_id: SelfId,
+    body: UpdateSelfService,
+    request: Request,
+    user: Identity,
+    service: Service,
+):
+    return Envelope(
+        data=service.update_self_service(
+            user,
+            registered_id,
+            enabled=body.enabled,
+            timeout_seconds=body.timeout_seconds,
+            name=body.name,
+        ),
+        request_id=request.state.request_id,
+    )
+
+
+@router.delete("/self-service/{registered_id}")
+def archive_self_service(
+    registered_id: SelfId,
+    request: Request,
+    user: Identity,
+    service: Service,
+):
+    return Envelope(
+        data=service.archive_self_service(user, registered_id),
+        request_id=request.state.request_id,
+    )
+
+
+@router.post("/sandbox/turn")
+def sandbox_turn(body: ExternalSandboxTurn, request: Request, user: Identity, service: Service):
+    return Envelope(
+        data=service.sandbox_turn(
+            user,
+            body.registered_id,
+            request_id=str(body.request_id),
+            text_input=body.text,
+            session_id=str(body.session_id) if body.session_id else None,
+            revision=body.expected_revision,
+        ),
+        request_id=request.state.request_id,
     )
 
 

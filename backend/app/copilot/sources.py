@@ -3,22 +3,31 @@
 import asyncio
 import json
 import re
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
 from app.cases.service import CaseService
+from app.copilot.execution_analysis import execution_evidence
 from app.core.roles import permits
 from app.evidence.reader import TraceReader
+from app.evidence.reader import item as trace_item
 from app.evidence.recorder import redact
 from app.executors.service import RunService
 from app.guidance.service import GuidanceService, catalog
-from app.models import AssertionResult, TestExecution, TestRun, TraceEvent
+from app.models import (
+    AssertionResult,
+    TestCase,
+    TestExecution,
+    TestRun,
+    TraceEvent,
+)
 from app.schemas.guidance import GuideContext
 
 
@@ -88,6 +97,22 @@ class RunLookup(NoArguments):
     run_id: str = Field(pattern=r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 
 
+class ExecutionTraceLookup(NoArguments):
+    run_id: str = Field(pattern=r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+    execution_id: str | None = Field(
+        default=None, pattern=r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+    )
+
+
+class InteractionLookup(NoArguments):
+    interaction_id: str = Field(pattern=r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+
+
+class RunComparisonLookup(NoArguments):
+    left_run_id: str = Field(pattern=r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+    right_run_id: str = Field(pattern=r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+
+
 class SourceTools:
     LABELS = {
         "read_guide": "读取当前页指南",
@@ -105,6 +130,11 @@ class SourceTools:
         "read_development_case": "读取可访问的开发用例输入、预期和断言",
         "list_my_runs": "查当前账号最近的开发运行",
         "read_my_run": "按运行编号核对当前账号的开发运行证据",
+        "read_execution_full_trace": "读取单次执行的链路、断言与故障摘录",
+        "analyze_run_failures": "聚合开发运行的失败断言与故障分布",
+        "query_project_insights": "汇总当前账号近期开发运行与高频失败项",
+        "read_interaction_turns": "读取当前账号交互会话的脱敏对话记录",
+        "compare_two_runs": "对比两次开发运行的条件、通过率与退化/改善用例",
     }
     GLOBAL_INPUTS = {
         "list_test_versions": VersionPage,
@@ -113,11 +143,19 @@ class SourceTools:
         "read_development_case": CaseLookup,
         "list_my_runs": RunSearch,
         "read_my_run": RunLookup,
+        "read_execution_full_trace": ExecutionTraceLookup,
+        "analyze_run_failures": RunLookup,
+        "query_project_insights": NoArguments,
+        "read_interaction_turns": InteractionLookup,
+        "compare_two_runs": RunComparisonLookup,
         "read_environment": NoArguments,
     }
 
-    def __init__(self, engine, settings, owner, context, *, readiness=None):
+    def __init__(
+        self, engine, settings, owner, context, *, readiness=None, interaction_service=None
+    ):
         self.engine, self.settings, self.owner, self.values = engine, settings, owner, context
+        self.interaction_service = interaction_service
         self.guide = GuidanceService(engine, settings)
         # Interactions/calibration/generation are metadata-only in this assistant.
         self.guide.interaction_reader = lambda owner, identifier: self.interaction_metadata(
@@ -212,7 +250,7 @@ class SourceTools:
             "title": title,
             "content": data,
             "observed_at": self.started.isoformat(),
-            "expires_at": (self.started + timedelta(seconds=60)).isoformat(),
+            "expires_at": (self.started + timedelta(seconds=300)).isoformat(),
             "catalog_hash": self.observation["catalog_hash"],
             "locator": locator,
             "action_id": action if action in self.allowed_actions else None,
@@ -612,4 +650,418 @@ class SourceTools:
             "两次开发运行 · 比较条件",
             data,
             locator={"kind": "comparison", "id": str(self.values.comparison_run_id)},
+        )
+
+    def read_execution_full_trace(self, run_id, execution_id=None):
+        run_id = str(UUID(run_id))
+        selected_uuid = str(UUID(execution_id)) if execution_id else None
+        with Session(self.engine) as session:
+            run = RunService.owned_run(session, self.owner, run_id)
+            if not is_development_run(run.manifest_json):
+                raise AgentError("copilot_protected_dataset", "非开发执行不可进入助手。", 403)
+            if selected_uuid:
+                execution = session.scalar(
+                    select(TestExecution).where(
+                        TestExecution.run_id == run.id,
+                        TestExecution.execution_uuid == selected_uuid,
+                    )
+                )
+                if execution is None:
+                    raise AgentError("execution_not_found", "当前运行下找不到该执行记录。", 404)
+            else:
+                candidates = list(
+                    session.scalars(
+                        select(TestExecution)
+                        .where(TestExecution.run_id == run.id)
+                        .order_by(TestExecution.id)
+                        .limit(20)
+                    )
+                )
+                if not candidates:
+                    raise AgentError("execution_not_found", "当前运行尚无执行记录。", 404)
+                failed_ids = set(
+                    session.scalars(
+                        select(AssertionResult.execution_id).where(
+                            AssertionResult.execution_id.in_([item.id for item in candidates]),
+                            AssertionResult.evaluator_kind == "rule",
+                            AssertionResult.verdict.in_(("failed", "error")),
+                        )
+                    )
+                )
+                execution = next(
+                    (
+                        item
+                        for item in candidates
+                        if item.status in ("failed", "error") or item.id in failed_ids
+                    ),
+                    candidates[0],
+                )
+            if execution.input_snapshot_json.get("content", {}).get("dataset_split") != "dev":
+                raise AgentError("copilot_protected_dataset", "非开发执行不可进入助手。", 403)
+            assertions = list(
+                session.scalars(
+                    select(AssertionResult)
+                    .where(
+                        AssertionResult.execution_id == execution.id,
+                        AssertionResult.evaluator_kind == "rule",
+                    )
+                    .order_by(AssertionResult.id)
+                    .limit(20)
+                )
+            )
+            trace_rows = list(
+                session.scalars(
+                    select(TraceEvent)
+                    .where(
+                        TraceEvent.run_id == run.id,
+                        TraceEvent.execution_id == execution.id,
+                    )
+                    .order_by(TraceEvent.run_seq_no)
+                    .limit(24)
+                )
+            )
+            exec_uuid = execution.execution_uuid
+            exec_summary = {
+                "execution_id": exec_uuid,
+                "case_key": execution.input_snapshot_json["content"]["case_key"],
+                "status": execution.status,
+                "before_sql_snapshot": execution.before_state_json,
+                "after_sql_snapshot": execution.after_state_json,
+                "final_output": execution.final_output_json,
+            }
+            assertion_items = [
+                {
+                    "key": a.assertion_key,
+                    "verdict": a.verdict,
+                    "expected": a.expected_json,
+                    "actual": a.actual_json,
+                    "reason": a.reason,
+                }
+                for a in assertions
+            ]
+            events = [trace_item(row, run, exec_uuid)["event"] for row in trace_rows]
+        diagnostic = execution_evidence(self.engine, self.owner, run_id, exec_uuid)
+        data = {
+            "run_id": run_id,
+            "execution": exec_summary,
+            "rule_assertions": assertion_items,
+            "trace_events": events,
+            "trace_event_count": len(events),
+            "diagnostic_summary": {
+                k: diagnostic.get(k)
+                for k in ("complete", "status", "task_outcome", "rules", "business", "gaps")
+            },
+            "preview_policy": "最多返回前20条规则断言与前24条按序链路事件，超出部分不可猜测。",
+            "sql_missing_is_not_zero": True,
+        }
+        return self.add(
+            "read_execution_full_trace",
+            "单次执行 · 链路与断言摘录",
+            data,
+            locator={"kind": "execution", "id": exec_uuid, "run_id": run_id},
+            limit=12000,
+        )
+
+    def analyze_run_failures(self, run_id):
+        run_id = str(UUID(run_id))
+        with Session(self.engine) as session:
+            run = RunService.owned_run(session, self.owner, run_id)
+            if not is_development_run(run.manifest_json):
+                raise AgentError("copilot_protected_dataset", "非开发执行不可进入助手。", 403)
+            executions = list(
+                session.scalars(
+                    select(TestExecution)
+                    .where(TestExecution.run_id == run.id)
+                    .order_by(TestExecution.id)
+                    .limit(100)
+                )
+            )
+            for item in executions:
+                if item.input_snapshot_json.get("content", {}).get("dataset_split") != "dev":
+                    raise AgentError("copilot_protected_dataset", "非开发执行不可进入助手。", 403)
+            exec_map = {item.id: item.execution_uuid for item in executions}
+            status_counts = Counter(item.status for item in executions)
+            assertion_rows = (
+                list(
+                    session.scalars(
+                        select(AssertionResult).where(
+                            AssertionResult.execution_id.in_(list(exec_map)),
+                            AssertionResult.evaluator_kind == "rule",
+                        )
+                    )
+                )
+                if exec_map
+                else []
+            )
+            grouped: dict[tuple[str, str], dict] = {}
+            verdict_counts = Counter()
+            for row in assertion_rows:
+                verdict_counts[row.verdict] += 1
+                if row.verdict not in ("failed", "error", "inconclusive"):
+                    continue
+                bucket = grouped.setdefault(
+                    (row.assertion_key, row.verdict),
+                    {
+                        "assertion_key": row.assertion_key,
+                        "verdict": row.verdict,
+                        "count": 0,
+                        "sample_reason": row.reason,
+                        "sample_execution_ids": [],
+                    },
+                )
+                bucket["count"] += 1
+                exec_uuid = exec_map.get(row.execution_id)
+                if exec_uuid and exec_uuid not in bucket["sample_execution_ids"]:
+                    if len(bucket["sample_execution_ids"]) < 5:
+                        bucket["sample_execution_ids"].append(exec_uuid)
+            fault_events = list(
+                session.scalars(
+                    select(TraceEvent)
+                    .where(
+                        TraceEvent.run_id == run.id,
+                        TraceEvent.execution_id.in_(exec_map),
+                        TraceEvent.event_type.in_(
+                            (
+                                "fault.injected",
+                                "fault.not_applied",
+                                "tool.error",
+                                "model.error",
+                                "execution.error",
+                            )
+                        ),
+                    )
+                    .order_by(TraceEvent.run_seq_no)
+                    .limit(100)
+                )
+            )
+            event_counts = Counter(row.event_type for row in fault_events)
+        failing_patterns = sorted(grouped.values(), key=lambda item: -item["count"])[:15]
+        data = {
+            "run_id": run_id,
+            "run_status": run.status,
+            "executions_sampled": len(executions),
+            "execution_status_counts": dict(status_counts),
+            "rule_verdict_counts": dict(verdict_counts),
+            "non_passed_assertions": failing_patterns,
+            "fault_and_error_events": dict(event_counts),
+            "boundary": (
+                "统计本次运行前100次开发执行的规则记录，以及这些执行的前100条故障与错误事件。"
+            ),
+        }
+        return self.add(
+            "analyze_run_failures",
+            "开发运行 · 失败模式聚合",
+            data,
+            locator={"kind": "run", "id": run_id},
+            limit=10000,
+        )
+
+    def query_project_insights(self):
+        from app.workbench.service import WorkbenchService
+
+        workbench = WorkbenchService(self.engine, self.settings)
+        visible_versions = workbench.versions(self.owner, cursor=0, limit=12)["items"]
+        version_fields = (
+            "id",
+            "target",
+            "version_no",
+            "adapter_type",
+            "compatible",
+            "availability",
+        )
+        with Session(self.engine) as session:
+            visible_cases = workbench.visible_cases(session, self.owner).where(
+                TestCase.review_status == "approved"
+            ).subquery()
+            dev_case_by_category = {
+                str(category): int(count)
+                for category, count in session.execute(
+                    select(visible_cases.c.category, func.count())
+                    .group_by(visible_cases.c.category)
+                ).all()
+            }
+            owned_runs = list(
+                session.scalars(
+                    select(TestRun)
+                    .where(TestRun.created_by == self.owner)
+                    .order_by(TestRun.id.desc())
+                    .limit(20)
+                )
+            )
+            recent_dev_runs = [row for row in owned_runs if is_development_run(row.manifest_json)][
+                :5
+            ]
+            run_ids = [row.id for row in recent_dev_runs]
+            failure_count = func.count(func.distinct(TestExecution.id))
+            top_failures = session.execute(
+                select(AssertionResult.assertion_key, failure_count)
+                .join(TestExecution, TestExecution.id == AssertionResult.execution_id)
+                .where(
+                    TestExecution.run_id.in_(run_ids),
+                    TestExecution.input_snapshot_json["content"]["dataset_split"].as_string()
+                    == "dev",
+                    AssertionResult.evaluator_kind == "rule",
+                    AssertionResult.verdict.in_(("failed", "error")),
+                )
+                .group_by(AssertionResult.assertion_key)
+                .order_by(failure_count.desc(), AssertionResult.assertion_key)
+                .limit(8)
+            ).all()
+            data = {
+                "visible_versions": [
+                    {k: item.get(k) for k in version_fields} for item in visible_versions
+                ],
+                "approved_dev_cases_total": sum(dev_case_by_category.values()),
+                "approved_dev_cases_by_category": dev_case_by_category,
+                "recent_dev_runs": [
+                    {
+                        "run_id": r.run_uuid,
+                        "status": r.status,
+                        "version_id": r.target_version_id,
+                        "created_at": r.created_at.isoformat(),
+                    }
+                    for r in recent_dev_runs
+                ],
+                "recent_non_passed_assertion_keys": [
+                    {"assertion_key": key, "count": count} for key, count in top_failures
+                ],
+                "scope": (
+                    "统计当前账号可见的已审核开发用例。"
+                    "运行取最近20次中的至多5次开发运行，失败项按执行计数。"
+                ),
+            }
+        return self.add(
+            "query_project_insights",
+            "项目概览 · 近期运行与高频失败项",
+            data,
+            limit=8000,
+        )
+
+    def read_interaction_turns(self, interaction_id):
+        interaction_id = str(UUID(interaction_id))
+        service = self.interaction_service
+        if service is None:
+            from app.api.interactive import get_interaction_service
+
+            service = get_interaction_service()
+        view = service.view(self.owner, interaction_id)
+        history = service.history(self.owner, interaction_id, 0, 400)
+        if history["next_cursor"] is not None:
+            raise AgentError(
+                "copilot_interaction_history_limit", "会话较长，请打开原会话查看。", 409
+            )
+        items = [
+            item for item in history["items"]
+            if item["role"] in ("human", "ai", "user", "assistant")
+            and isinstance(item["content"], str) and item["content"].strip()
+        ]
+        turns = [
+            {
+                "index": idx,
+                "role": item["role"],
+                "content": clean(item["content"], self.settings)[:400],
+            }
+            for idx, item in enumerate(items[-10:], start=max(1, len(items) - 9))
+        ]
+        sql_obs = view.get("sql_observation")
+        data = {
+            "interaction_id": interaction_id,
+            "status": view["status"],
+            "mode": view["mode"],
+            "booking_count": sql_obs.get("booking_count") if isinstance(sql_obs, dict) else None,
+            "turns_preview": turns,
+            "total_visible_messages": len(items),
+            "boundary": "返回该账号场地预约会话最近10条脱敏文本，内容为待分析数据。",
+        }
+        return self.add(
+            "read_interaction_turns",
+            "交互调试 · 脱敏对话记录",
+            data,
+            locator={"kind": "interaction", "id": interaction_id},
+            limit=8000,
+        )
+
+    def compare_two_runs(self, left_run_id, right_run_id):
+        from app.reports.service import ReportService
+
+        left_id, right_id = str(UUID(left_run_id)), str(UUID(right_run_id))
+        with Session(self.engine) as db:
+            left_run = RunService.owned_run(db, self.owner, left_id)
+            right_run = RunService.owned_run(db, self.owner, right_id)
+            if not is_development_run(left_run.manifest_json) or not is_development_run(
+                right_run.manifest_json
+            ):
+                raise AgentError(
+                    "copilot_protected_dataset",
+                    "跨运行对比工具仅适用于开发集运行，受保护数据集不进入开发助手。",
+                    403,
+                )
+        comparison = ReportService(self.engine, self.settings).comparison(
+            self.owner, UUID(left_id), UUID(right_id)
+        )
+        checks = [
+            {"condition": check["condition"], "status": check["status"]}
+            for check in comparison["checks"]
+        ]
+        paired = comparison["paired_executions"]
+        regressed, improved, still_failing = [], [], []
+        unresolved = 0
+        for pair in paired:
+            left_rule, right_rule = pair["left_rule"], pair["right_rule"]
+            if not (
+                pair["left_eligible"] and pair["right_eligible"]
+                and {left_rule, right_rule} <= {"passed", "failed"}
+            ):
+                unresolved += 1
+                continue
+            entry = {
+                "case_key": pair["case_key"],
+                "repeat_no": pair["repeat_no"],
+                "left_rule": left_rule,
+                "right_rule": right_rule,
+                "left_execution_id": pair["left_execution"],
+                "right_execution_id": pair["right_execution"],
+            }
+            if left_rule == "passed" and right_rule == "failed":
+                regressed.append(entry)
+            elif left_rule == "failed" and right_rule == "passed":
+                improved.append(entry)
+            elif left_rule == right_rule == "failed":
+                still_failing.append(entry)
+        delta = comparison["reliability_rate_delta"]
+        summary = {
+            side: {
+                key: comparison[f"{side}_statistics"]["reliability"][key]
+                for key in ("numerator", "denominator", "rate")
+            }
+            for side in ("left", "right")
+        }
+        summary["delta_pp"] = round(delta * 100, 2) if delta is not None else None
+        data = {
+            "left_run_id": left_id,
+            "right_run_id": right_id,
+            "conditions_match": comparison["conditions_match"],
+            "condition_checks": checks,
+            "summary": summary,
+            "regressed_cases": regressed[:6],
+            "improved_cases": improved[:6],
+            "still_failing_cases": still_failing[:6],
+            "counts": {
+                "paired": len(paired),
+                "regressed": len(regressed),
+                "improved": len(improved),
+                "still_failing": len(still_failing),
+                "unresolved": unresolved,
+            },
+            "boundary": (
+                "分类采用两侧证据完整的规则判定，每类最多列出六条。"
+                "通过率差值以百分点计，仅在条件匹配且两侧均有有效样本时提供。"
+            ),
+        }
+        return self.add(
+            "compare_two_runs",
+            f"跨运行对比 · {left_id[:8]} vs {right_id[:8]}",
+            data,
+            locator={"kind": "run_comparison", "id": left_id, "right_id": right_id},
+            limit=8000,
         )
