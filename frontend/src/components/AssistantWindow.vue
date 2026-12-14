@@ -272,7 +272,7 @@ function followHint() {
   background: var(--ac-glass-control); box-shadow: inset 0 1px var(--ac-glass-edge);
 }
 .assistant-window-title h2 { margin: 0; color: var(--ac-ink); font-size: 16px; font-weight: 680; line-height: 1.35; }
-.assistant-window-activity { display: block; min-height: 14px; color: var(--ac-link); font-size: 11px; line-height: 14px; }
+.assistant-window-activity { display: block; color: var(--ac-link); font-size: 11px; line-height: 14px; }
 .assistant-window-activity[data-activity=uncertain] { color: var(--ac-warning); }
 .assistant-window-activity[data-activity=failed] { color: var(--ac-danger); }
 .assistant-window-controls { gap: 3px; }
@@ -299,9 +299,11 @@ function followHint() {
   .assistant-launcher { min-width: 48px; min-height: 48px; padding: 1px; border-radius: 14px; --fox-size: 44px; }
   .assistant-launcher-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
+@media (max-width: 760px), (pointer: coarse) {
+  .assistant-window-controls button, .assistant-nudge-actions :is(button, .ac-action) { min-height: 44px; min-width: 44px; }
+}
 @media (max-width: 760px) {
   .assistant-window-header { min-height: 54px; padding-inline: 8px; }
-  .assistant-window-controls button, .assistant-nudge-actions :is(button, .ac-action) { min-height: 44px; min-width: 44px; }
   .assistant-window-title { --fox-size: 36px; }
   .assistant-window-portrait { width: 39px; height: 39px; border-radius: 11px; }
   .assistant-slide-enter-from .assistant-window, .assistant-slide-leave-to .assistant-window { transform: translateY(10px); }

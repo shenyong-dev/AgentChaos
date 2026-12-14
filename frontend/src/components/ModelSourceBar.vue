@@ -243,7 +243,7 @@ function updateModel(event: Event) {
 }
 .model-source-picker-footer { padding: 4px 0 0; border-top: 1px solid var(--ac-border); }
 .model-source-configure { justify-content: flex-start; width: 100%; padding-inline: 8px; border: 1px solid var(--ac-glass-line); background: var(--ac-glass-control); color: var(--ac-ink); font-size: 12px; }
-@media (max-width: 760px) {
+@media (max-width: 760px), (pointer: coarse) {
   .model-source-trigger, .model-source-close, .model-source-configure, .model-source-field :is(select, input) { min-height: 44px; }
   .model-source-close { width: 44px; }
   .model-source-field :is(select, input) { font-size: 16px; }

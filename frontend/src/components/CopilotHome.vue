@@ -65,62 +65,151 @@ const status = computed(() => {
 <style scoped>
 .copilot-home { width: 100%; max-width: 788px; margin: 0 auto 24px; }
 .copilot-home-scope {
-  display: flex; align-items: center; gap: 13px; min-height: 88px; padding: 8px 12px; margin-bottom: 12px;
-  border: 1px solid var(--ac-glass-line); border-radius: 15px;
-  background: radial-gradient(ellipse at 9% 28%, color-mix(in srgb, var(--ac-glass-lilac) 75%, transparent), transparent 64%), var(--ac-surface-soft);
-  box-shadow: inset 0 1px var(--ac-glass-edge);
+  display: flex; align-items: center; gap: 14px; min-height: 90px; padding: 11px 15px; margin-bottom: 14px;
+  border: 1px solid var(--ac-glass-line); border-radius: 18px;
+  background:
+    radial-gradient(120% 140% at 6% 18%, color-mix(in srgb, var(--ac-glass-lilac) 72%, transparent), transparent 58%),
+    radial-gradient(110% 130% at 96% 0%, color-mix(in srgb, var(--ac-glass-sky) 54%, transparent), transparent 60%),
+    var(--ac-surface);
+  box-shadow: inset 0 1px var(--ac-glass-edge), var(--ac-shadow);
 }
 .copilot-home-portrait {
-  display: grid; place-items: center; flex: none; width: 69px; height: 67px; --fox-size: 65px;
-  border: 1px solid var(--ac-glass-line); border-radius: 19px; background: var(--ac-glass-control);
+  display: grid; place-items: center; flex: none; width: 68px; height: 66px; --fox-size: 64px;
+  border: 1px solid var(--ac-glass-line); border-radius: 18px;
+  background: var(--ac-glass-control);
+  box-shadow: inset 0 1px var(--ac-glass-edge), 0 2px 8px rgb(20 35 62 / 6%);
 }
 .copilot-home-intro { flex: 1; min-width: 0; }
-.copilot-home-intro h3 { margin: 0 0 5px; color: var(--ac-ink); font-size: clamp(17px, 4cqi, 23px); line-height: 1.3; }
-.copilot-home-status { display: inline-flex; align-items: center; gap: 5px; color: var(--ac-muted); font-size: 12px; }
-.copilot-home-status::before { width: 6px; height: 6px; border-radius: 50%; background: currentColor; content: ''; }
-.copilot-home-status.is-available::before { background: var(--ac-success); }
-.copilot-task-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.copilot-task-grid > button {
-  display: flex; align-items: flex-start; gap: 8px; min-width: 0; min-height: 78px; padding: 10px;
-  border: 1px solid var(--ac-glass-line); border-radius: 11px; background: var(--ac-surface);
-  color: var(--ac-ink); text-align: start; font: inherit; cursor: pointer; transition: transform 150ms var(--ac-ease);
+.copilot-home-intro h3 { margin: 0 0 6px; color: var(--ac-ink); font-size: clamp(17px, 4cqi, 22px); font-weight: 700; letter-spacing: -.015em; line-height: 1.3; }
+.copilot-home-status {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px;
+  border: 1px solid var(--ac-glass-line); border-radius: 999px;
+  background: color-mix(in srgb, var(--ac-surface) 80%, var(--ac-glass-hover));
+  color: var(--ac-muted); font-size: 11.5px; font-weight: 560; line-height: 1.5;
 }
-.copilot-task-grid > button:hover:enabled { border-color: var(--ac-link); background: var(--ac-glass-control); }
-.copilot-task-grid > button:active:enabled { transform: scale(.98); }
-.copilot-task-icon { display: grid; place-items: center; flex: none; width: 27px; height: 27px; border-radius: 8px; background: var(--ac-glass-hover); color: var(--ac-link); }
+.copilot-home-status::before { width: 6px; height: 6px; border-radius: 50%; background: currentColor; content: ''; }
+.copilot-home-status.is-available { color: var(--ac-text); }
+.copilot-home-status.is-available::before { background: var(--ac-success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-success) 18%, transparent); }
+
+.copilot-task-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.copilot-task-grid > button {
+  display: flex; align-items: flex-start; gap: 9px; min-width: 0; min-height: 78px; padding: 12px;
+  border: 1px solid var(--ac-glass-line); border-radius: 15px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--ac-glass-sky) 22%, var(--ac-surface)), color-mix(in srgb, var(--ac-surface-soft) 64%, var(--ac-surface)));
+  box-shadow: inset 0 1px var(--ac-glass-edge), 0 1px 3px rgb(20 35 62 / 4%);
+  color: var(--ac-ink); text-align: start; font: inherit; cursor: pointer;
+  transition: transform 160ms var(--ac-ease), border-color 160ms var(--ac-ease), background 160ms var(--ac-ease), box-shadow 160ms var(--ac-ease);
+}
+.copilot-task-grid > button:hover:enabled {
+  border-color: var(--ac-border-hover);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--ac-glass-hover) 88%, var(--ac-surface)), var(--ac-surface));
+  box-shadow: inset 0 1px var(--ac-glass-edge), var(--ac-shadow-hover);
+}
+.copilot-task-grid > button:active:enabled { transform: scale(.985); }
+.copilot-task-icon {
+  display: grid; place-items: center; flex: none; width: 32px; height: 32px;
+  border: 1px solid color-mix(in srgb, var(--ac-glass-line) 80%, transparent); border-radius: 10px;
+  background: var(--ac-accent-soft); color: var(--ac-link);
+  box-shadow: inset 0 1px var(--ac-glass-edge);
+}
+.copilot-task-grid > button:nth-child(2) .copilot-task-icon {
+  background: color-mix(in srgb, var(--ac-glass-lilac) 62%, var(--ac-surface));
+  border-color: color-mix(in srgb, var(--ac-glass-lilac) 85%, var(--ac-glass-line));
+}
+.copilot-task-grid > button:nth-child(3) .copilot-task-icon {
+  background: var(--el-color-success-light-9);
+  border-color: var(--el-color-success-light-8);
+  color: var(--ac-success);
+}
+.copilot-task-grid > button:nth-child(4) .copilot-task-icon {
+  background: var(--el-color-warning-light-9);
+  border-color: var(--el-color-warning-light-8);
+  color: var(--ac-warning);
+}
 .copilot-task-icon svg { width: 16px; height: 16px; }
 .copilot-task-text { flex: 1; min-width: 0; }
-.copilot-task-text strong { display: block; font-size: 13px; line-height: 1.45; font-weight: 650; }
-.copilot-task-text > span { display: block; margin-top: 4px; color: var(--ac-muted); font-size: 11px; line-height: 1.55; }
-.copilot-task-arrow { flex: none; width: 13px; height: 13px; margin-top: 5px; color: var(--ac-muted); }
-.copilot-home-questions { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 15px; }
-.copilot-home-questions button { min-height: 28px; padding: 4px 9px; border: 1px solid var(--ac-glass-line); border-radius: 8px; background: var(--ac-surface); color: var(--ac-text); font: inherit; font-size: 12px; cursor: pointer; }
-.copilot-home-questions button:hover:enabled { background: var(--ac-glass-hover); }
-.copilot-home-links h3,.copilot-home-recent h3 { margin: 0; color: var(--ac-text); font-size: 13px; font-weight: 650; }
-.copilot-home-links > div { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
-.copilot-home-links button { display: inline-flex; align-items: center; gap: 5px; min-height: 27px; padding: 4px 8px; border: 1px solid var(--ac-border); border-radius: 7px; background: var(--ac-surface); color: var(--ac-text); font: inherit; font-size: 12px; cursor: pointer; }
-.copilot-home-links button:hover:enabled { background: var(--ac-glass-hover); }
-.copilot-home-links svg { width: 12px; height: 12px; }
-.copilot-home-recent { margin-top: 15px; padding-top: 13px; border-top: 1px solid var(--ac-border); }
-.copilot-home-recent header { margin-bottom: 5px; }
-.copilot-home-recent > button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 38px; padding: 6px 3px; border: 0; border-bottom: 1px solid var(--ac-border); background: transparent; color: var(--ac-text); font: inherit; font-size: 12px; text-align: start; cursor: pointer; }
-.copilot-home-recent > button:hover:enabled { background: var(--ac-glass-hover); }
-.copilot-home-recent > button > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.copilot-home-recent > button > span > small { display: block; margin-top: 2px; }
-.copilot-home-recent svg { flex: none; width: 15px; height: 15px; color: var(--ac-muted); }
-.copilot-home-recent small { flex: none; color: var(--ac-muted); font-size: 11px; }
+.copilot-task-text strong { display: block; font-size: 13.5px; line-height: 1.4; font-weight: 660; letter-spacing: -.01em; }
+.copilot-task-text > span { display: block; margin-top: 3px; color: var(--ac-muted); font-size: 12px; line-height: 1.48; text-wrap: pretty; }
+.copilot-task-arrow { flex: none; width: 12px; height: 12px; margin-top: 4px; color: var(--ac-muted); transition: transform 160ms var(--ac-ease), color 160ms var(--ac-ease); }
+.copilot-task-grid > button:hover:enabled .copilot-task-arrow { color: var(--ac-link); transform: translateX(2.5px); }
+
+.copilot-home-questions { display: flex; flex-wrap: wrap; gap: 8px; margin: 13px 0 17px; }
+.copilot-home-questions button {
+  min-height: 32px; padding: 5px 14px;
+  border: 1px solid var(--ac-glass-line); border-radius: 999px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--ac-glass-lilac) 30%, var(--ac-surface)), color-mix(in srgb, var(--ac-accent-soft) 62%, var(--ac-surface)));
+  box-shadow: inset 0 1px var(--ac-glass-edge);
+  color: var(--ac-ink); font: inherit; font-size: 12.5px; font-weight: 530; cursor: pointer;
+  transition: background 150ms var(--ac-ease), border-color 150ms var(--ac-ease), color 150ms var(--ac-ease), transform 150ms var(--ac-ease);
+}
+.copilot-home-questions button:hover:enabled { border-color: var(--ac-border-hover); background: var(--ac-glass-hover); color: var(--ac-link); }
+.copilot-home-questions button:active:enabled { transform: scale(.98); }
+
+.copilot-home-links h3, .copilot-home-recent h3 { margin: 0; color: var(--ac-muted); font-size: 12px; font-weight: 660; letter-spacing: .02em; }
+.copilot-home-links > div { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
+.copilot-home-links button {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 5px 12px;
+  border: 1px solid var(--ac-glass-line); border-radius: 10px;
+  background: var(--ac-glass-control);
+  box-shadow: inset 0 1px var(--ac-glass-edge), 0 1px 2px rgb(20 35 62 / 3%);
+  color: var(--ac-ink); font: inherit; font-size: 12.5px; font-weight: 540; cursor: pointer;
+  transition: background 150ms var(--ac-ease), border-color 150ms var(--ac-ease), transform 150ms var(--ac-ease);
+}
+.copilot-home-links button:hover:enabled { border-color: var(--ac-border-hover); background: var(--ac-glass-hover); }
+.copilot-home-links button:active:enabled { transform: scale(.98); }
+.copilot-home-links svg { width: 12px; height: 12px; color: var(--ac-link); transition: transform 150ms var(--ac-ease); }
+.copilot-home-links button:hover:enabled svg { transform: translateX(2px); }
+
+.copilot-home-recent {
+  display: grid; gap: 7px;
+  margin-top: 18px; padding-top: 15px;
+  border-top: 1px solid color-mix(in srgb, var(--ac-glass-line) 70%, transparent);
+}
+.copilot-home-recent header { margin-bottom: 2px; }
+.copilot-home-recent > button {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px;
+  width: 100%; min-height: 52px; padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--ac-glass-line) 76%, transparent); border-radius: 13px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--ac-accent-soft) 44%, var(--ac-surface)), var(--ac-surface-soft));
+  box-shadow: inset 0 1px var(--ac-glass-edge);
+  color: var(--ac-ink); font: inherit; font-size: 12.5px; text-align: start; cursor: pointer;
+  transition: background 150ms var(--ac-ease), border-color 150ms var(--ac-ease), box-shadow 150ms var(--ac-ease), transform 150ms var(--ac-ease);
+}
+.copilot-home-recent > button:hover:enabled {
+  border-color: var(--ac-border-hover);
+  background: linear-gradient(145deg, var(--ac-glass-hover), var(--ac-surface));
+  box-shadow: inset 0 1px var(--ac-glass-edge), 0 2px 10px rgb(20 38 70 / 5%);
+}
+.copilot-home-recent > button:active:enabled { transform: scale(.99); }
+.copilot-home-recent > button > span { flex: 1; min-width: 0; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copilot-home-recent > button > span > small { display: block; margin-top: 3px; font-weight: 450; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copilot-home-recent svg {
+  flex: none; width: 15px; height: 15px; padding: 6px; box-sizing: content-box;
+  border-radius: 9px; background: color-mix(in srgb, var(--ac-accent-soft) 82%, var(--ac-surface)); color: var(--ac-link);
+}
+.copilot-home-recent small { flex: none; color: var(--ac-muted); font-size: 11.5px; }
+.copilot-home-recent > button > small {
+  padding: 2px 9px; border: 1px solid var(--ac-glass-line); border-radius: 999px;
+  background: var(--ac-surface); font-size: 11px; font-weight: 560; font-variant-numeric: tabular-nums;
+}
 button:disabled { cursor: not-allowed; opacity: .55; }
 button:focus-visible { outline: 2px solid var(--ac-link); outline-offset: 2px; }
 @media (max-width: 760px) {
-  .copilot-home-questions button,.copilot-home-links button,.copilot-home-recent > button { min-height: 44px; }
-  .copilot-home-scope { min-height: 69px; gap: 9px; padding: 7px 9px; }
+  .copilot-home-questions button, .copilot-home-links button, .copilot-home-recent > button { min-height: 44px; }
+  .copilot-home-scope { min-height: 72px; gap: 10px; padding: 9px 11px; border-radius: 15px; }
   .copilot-home-scope :deep(.info-hint) { min-width: 44px; min-height: 44px; }
-  .copilot-home-portrait { width: 52px; height: 50px; border-radius: 13px; --fox-size: 48px; }
-  .copilot-task-grid > button { min-height: 68px; padding: 7px; gap: 5px; }
+  .copilot-home-portrait { width: 52px; height: 50px; border-radius: 14px; --fox-size: 48px; }
+  .copilot-task-grid { gap: 8px; }
+  .copilot-task-grid > button { min-height: 74px; padding: 10px; gap: 8px; border-radius: 13px; }
+  .copilot-task-icon { width: 30px; height: 30px; border-radius: 9px; }
+  .copilot-task-icon svg { width: 15px; height: 15px; }
   .copilot-task-arrow { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .copilot-task-grid > button { transition: none; }
-  .copilot-task-grid > button:active:enabled { transform: none; }
+  .copilot-task-grid > button, .copilot-task-arrow, .copilot-home-questions button,
+  .copilot-home-links button, .copilot-home-links svg, .copilot-home-recent > button { transition: none; }
+  .copilot-task-grid > button:active:enabled, .copilot-home-questions button:active:enabled,
+  .copilot-home-links button:active:enabled, .copilot-home-recent > button:active:enabled,
+  .copilot-task-grid > button:hover:enabled .copilot-task-arrow, .copilot-home-links button:hover:enabled svg { transform: none; }
 }
 </style>

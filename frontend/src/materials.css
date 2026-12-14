@@ -20,7 +20,7 @@ html.dark {
   --ac-glass-hover: #2a405e;
 }
 
-:is(.main-shell, .ac-inspect-dialog) .ac-action {
+:is(.main-shell, .ac-inspect-dialog, .copilot-panel) .ac-action {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -40,10 +40,10 @@ html.dark {
   cursor: pointer;
   transition: transform 150ms var(--ac-ease);
 }
-:is(.main-shell, .ac-inspect-dialog) .ac-action:hover:not(:disabled) { color: var(--ac-ink); background: var(--ac-glass-hover); border-color: var(--ac-border-hover); text-decoration: none; }
-:is(.main-shell, .ac-inspect-dialog) .ac-action:focus-visible { outline: 2px solid var(--ac-link); outline-offset: 3px; }
-:is(.main-shell, .ac-inspect-dialog) .ac-action:active:not(:disabled) { transform: scale(.98); }
-:is(.main-shell, .ac-inspect-dialog) .ac-action:disabled { opacity: .55; cursor: not-allowed; }
+:is(.main-shell, .ac-inspect-dialog, .copilot-panel) .ac-action:hover:not(:disabled) { color: var(--ac-ink); background: var(--ac-glass-hover); border-color: var(--ac-border-hover); text-decoration: none; }
+:is(.main-shell, .ac-inspect-dialog, .copilot-panel) .ac-action:focus-visible { outline: 2px solid var(--ac-link); outline-offset: 3px; }
+:is(.main-shell, .ac-inspect-dialog, .copilot-panel) .ac-action:active:not(:disabled) { transform: scale(.98); }
+:is(.main-shell, .ac-inspect-dialog, .copilot-panel) .ac-action:disabled { opacity: .55; cursor: not-allowed; }
 .ac-action svg { width: 16px; height: 16px; flex: none; }
 .ac-action-mark { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; background: var(--ac-glass-hover); color: var(--ac-ink); }
 .ac-action-mark svg { width: 14px; height: 14px; transition: transform 150ms var(--ac-ease); }
@@ -95,15 +95,15 @@ html.dark {
   .ac-action:hover .ac-action-mark svg { transform: translateX(2px); }
 }
 @media (max-width: 760px) {
-  :is(.main-shell, .ac-inspect-dialog) .ac-action, .ac-inspect-dialog .el-dialog__footer .el-button { min-height: 44px; }
+  :is(.main-shell, .ac-inspect-dialog, .copilot-panel) .ac-action, .ac-inspect-dialog .el-dialog__footer .el-button { min-height: 44px; }
   .ac-inspect-dialog .el-input__inner, .ac-inspect-dialog .el-select__selected-item, .ac-inspect-dialog input[type=number] { font-size: 16px; }
   .ac-inspect-dialog :is(.el-input__wrapper, .el-select__wrapper) { min-height: 44px; }
   .el-dialog.ac-inspect-dialog { --el-dialog-margin-top: 2dvh; max-height: 96dvh; border-radius: 15px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ac-inspect-overlay { --el-transition-duration: 0s; }
-  :is(.main-shell, .ac-inspect-dialog) .ac-action, .ac-action-mark svg, .ac-inspect-dialog .el-dialog__footer .el-button { transition: none; }
-  :is(.main-shell, .ac-inspect-dialog) .ac-action:active:not(:disabled), .ac-action:hover .ac-action-mark svg,
+  :is(.main-shell, .ac-inspect-dialog, .copilot-panel) .ac-action, .ac-action-mark svg, .ac-inspect-dialog .el-dialog__footer .el-button { transition: none; }
+  :is(.main-shell, .ac-inspect-dialog, .copilot-panel) .ac-action:active:not(:disabled), .ac-action:hover .ac-action-mark svg,
   .ac-inspect-dialog .el-dialog__footer .el-button:active:not(:disabled) { transform: none; }
 }
 @media (prefers-reduced-transparency: reduce) {
@@ -111,7 +111,7 @@ html.dark {
 }
 
 /* Refined Gemini / iOS / Claude Primary Action Surface (replaces flat Element Plus blue) */
-:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
   --el-button-bg-color: #21304a;
   --el-button-border-color: #172338;
   --el-button-text-color: #ffffff;
@@ -130,30 +130,30 @@ html.dark {
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 22%), 0 1px 2px rgb(15 24 42 / 14%), 0 4px 12px rgb(24 38 66 / 12%);
   transition: transform 145ms var(--ac-ease);
 }
-:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary.el-button--small:not(.is-text):not(.is-link):not(.is-plain) {
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary.el-button--small:not(.is-text):not(.is-link):not(.is-plain) {
   border-radius: 9px;
   padding-inline: 13px;
 }
-:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):hover:not(.is-disabled) {
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):hover:not(.is-disabled) {
   color: #ffffff;
   border-color: #22324e;
   background: linear-gradient(180deg, #374b6e 0%, #243452 100%);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 26%), 0 2px 6px rgb(15 24 42 / 16%), 0 8px 18px rgb(28 44 76 / 16%);
 }
-:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):active:not(.is-disabled) {
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):active:not(.is-disabled) {
   transform: scale(.985);
   background: #162135;
   box-shadow: inset 0 1px 2px rgb(0 0 0 / 26%);
 }
-:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled,
-:is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled:hover {
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled,
+:is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled:hover {
   background: var(--ac-surface-soft);
   border-color: var(--ac-border);
   color: var(--ac-muted);
   box-shadow: none;
 }
 
-html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
   --el-button-bg-color: #dce8ff;
   --el-button-border-color: rgb(255 255 255 / 45%);
   --el-button-text-color: #111d33;
@@ -167,18 +167,18 @@ html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--prima
   background: linear-gradient(180deg, #eef4ff 0%, #d8e5ff 100%);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 88%), 0 1px 2px rgb(0 0 0 / 32%), 0 6px 18px rgb(148 184 255 / 16%);
 }
-html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):hover:not(.is-disabled) {
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):hover:not(.is-disabled) {
   color: #0b1526;
   border-color: rgb(255 255 255 / 68%);
   background: linear-gradient(180deg, #f7faff 0%, #e4eeff 100%);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), 0 3px 10px rgb(0 0 0 / 30%), 0 8px 22px rgb(156 190 255 / 24%);
 }
-html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):active:not(.is-disabled) {
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain):active:not(.is-disabled) {
   transform: scale(.985);
   background: #cadbff;
 }
-html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled,
-html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled:hover {
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled,
+html.dark :is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:not(.is-text):not(.is-link):not(.is-plain).is-disabled:hover {
   background: #1f2d42;
   border-color: var(--ac-border);
   color: var(--ac-muted);
@@ -448,11 +448,13 @@ html.dark :is(.main-shell, .ac-inspect-dialog) :is(
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary,
+  :is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary {
+    transition: none !important;
+  }
   :is(.main-shell, .ac-inspect-dialog) details > summary::before {
     transition: none;
   }
-  :is(.main-shell, .ac-inspect-dialog, .sign-in-panel) .el-button--primary:active {
-    transform: none;
+  :is(.main-shell, .ac-inspect-dialog, .sign-in-panel, .copilot-panel) .el-button--primary:active {
+    transform: none !important;
   }
 }

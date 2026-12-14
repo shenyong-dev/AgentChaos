@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import { useRoute, useRouter } from 'vue-router'
 import { ElButton, ElInput, ElTag } from 'element-plus'
 import { ArrowDown, Clock, Collection, CopyDocument, Plus, Right } from '@element-plus/icons-vue'
-import { ArrowUp, LocateFixed } from '@lucide/vue'
+import { ArrowUp, ArrowUpRight, Bell, ChevronDown, CircleAlert, Clock3, Info, LocateFixed, Sparkles } from '@lucide/vue'
 import { session, sessionFetch } from '../api/session'
 import { sendOnCommandEnter } from '../chatInput'
 import { permitsAny } from '../roles'
@@ -42,8 +42,12 @@ async function loadAlerts(epoch: number, signal: AbortSignal) {
     if (current()) alerts.value = res.items
   } catch { if (current()) alerts.value = [] }
 }
-function dismissAlert(id: string) {
+const alertSummary = ref<HTMLElement>()
+async function dismissAlert(id: string) {
   if (!dismissedAlerts.value.includes(id)) dismissedAlerts.value = [...dismissedAlerts.value, id]
+  await nextTick()
+  const target = alertSummary.value ?? thread.value
+  target?.focus()
 }
 const question = ref(''), error = ref(''), notice = ref(''), busy = ref(false), loading = ref(false), acting = ref('')
 const activity = ref<CopilotActivity>('idle')
@@ -645,17 +649,25 @@ watch(historyView, async () => { await nextTick(); if (thread.value) thread.valu
         </button>
       </section>
       <section v-if="!protectedPage && !historyView && visibleAlerts.length" class="copilot-alerts" aria-label="主动异常提醒">
-        <article v-for="item in visibleAlerts" :key="item.id" class="copilot-alert-item" :data-severity="item.severity">
-          <div class="copilot-alert-copy">
-            <strong>{{ item.title }}</strong>
-            <p>{{ item.detail }}</p>
-          </div>
-          <div class="copilot-alert-actions">
-            <ElButton size="small" type="primary" :disabled="locked" @click="draft(item.suggested_question)">让小狐狸分析</ElButton>
-            <RouterLink class="ac-action" :to="item.route" @click="assistantOpen = false">前往处理</RouterLink>
-            <ElButton size="small" text @click="dismissAlert(item.id)">忽略</ElButton>
-          </div>
-        </article>
+        <details open>
+          <summary ref="alertSummary"><Bell aria-hidden="true" />运行提醒<span>{{ visibleAlerts.length }}</span><ChevronDown aria-hidden="true" /></summary>
+          <article v-for="item in visibleAlerts" :key="item.id" class="copilot-alert-item" :data-severity="item.severity" :aria-label="item.title">
+            <div class="copilot-alert-copy">
+              <strong>
+                <CircleAlert v-if="item.severity === 'danger'" aria-hidden="true" />
+                <Clock3 v-else-if="item.severity === 'warning'" aria-hidden="true" />
+                <Info v-else aria-hidden="true" />
+                {{ item.title }}
+              </strong>
+              <p>{{ item.detail }}</p>
+            </div>
+            <div class="copilot-alert-actions">
+              <ElButton type="primary" :disabled="locked" @click="draft(item.suggested_question)"><Sparkles aria-hidden="true" />让小狐狸分析</ElButton>
+              <RouterLink class="ac-action" :to="item.route" @click="assistantOpen = false">前往处理<ArrowUpRight aria-hidden="true" /></RouterLink>
+              <ElButton text @click="dismissAlert(item.id)">忽略</ElButton>
+            </div>
+          </article>
+        </details>
       </section>
       <p v-if="historyView && !protectedPage" class="copilot-history-notice" role="status">历史讨论 · 只读快照</p>
       <div v-if="!protectedPage && (historyView ? historyPartial : currentPartial)" class="copilot-notice" role="status">部分原回执暂不可读取，已显示可核对的记录。<ElButton v-if="historyView && !historyLoading" text @click="retryHistory">再次查证</ElButton></div>
@@ -668,7 +680,7 @@ watch(historyView, async () => { await nextTick(); if (thread.value) thread.valu
         <CopilotHome v-else-if="!displayTurns.length && !waitingLabel" :page="page" :activity="activity" :selected="selected" :comparison="comparison" :access="access" :checking="loading" :fresh="accessFresh" :locked="locked" :prompts="prompts" :quick-actions="quickActions" :recent="historyPicker ? [] : recent.slice(0,4)" @draft="draft" @navigate="navigate" @review="viewDiscussion" />
         <article v-for="turn in displayTurns" :key="turn.request_id" class="copilot-turn" :data-status="turn.status">
           <div class="copilot-question">{{ turn.question }}</div>
-          <div class="copilot-result">
+          <div class="copilot-result" :data-scope="turn.answer_scope ?? 'platform'">
             <div class="copilot-result-heading">
               <div class="copilot-answer-author"><AssistantFox :pose="turn.status === 'processing' ? 'inspect' : 'awake'" /><div><strong>小狐狸</strong><small>{{ answerLabel(turn) }}</small></div></div>
               <div class="copilot-result-tools"><ElTag v-if="!turn.answer_scope || turn.status !== 'completed'" size="small" :type="turn.status === 'completed' ? 'info' : 'warning'">{{ turn.task ? (taskStates[turn.task.state] ?? '待核对') : turn.status === 'completed' ? '待核对' : turn.status === 'processing' ? '处理中' : '未生成有效回答' }}</ElTag><ElButton v-if="!historyView && !protectedPage && turn.retryable_question && (turn.status === 'failed' || turn.status === 'unavailable')" text size="small" class="copilot-retry" :disabled="locked || !canSend" @click="draft(turn.question)">重新提问</ElButton><ElButton v-if="turn.answer" text size="small" class="copilot-copy" @click="copyTurn(turn)"><CopyDocument aria-hidden="true" />{{ copied === turn.request_id ? '已复制' : '复制回答' }}</ElButton></div>
@@ -703,32 +715,36 @@ watch(historyView, async () => { await nextTick(); if (thread.value) thread.valu
               <section v-for="group in mainSections" :key="group.key" class="copilot-answer-group" :data-section="group.key" v-show="turn.answer[group.key].length">
                 <h3 v-if="turn.answer_scope !== 'general'">{{ turn.answer_scope === 'web' ? '搜索结果' : group.title }}</h3>
                 <div v-for="(line,index) in turn.answer[group.key]" :key="index" class="copilot-statement">
-                  <p><CopilotCitedText :line="line" :sources="citedSources(turn)" @cite="(id, event) => cite(turn, id, event)" /></p>
+                  <div class="copilot-statement-body"><CopilotCitedText :line="line" :sources="citedSources(turn)" @cite="(id, event) => cite(turn, id, event)" /></div>
                 </div>
               </section>
               <div v-if="!historyView && turn.answer.action_ids.length" class="copilot-actions"><ElButton v-for="(id, index) in turn.answer.action_ids" :key="id" size="small" :type="index === 0 ? 'primary' : 'default'" :disabled="!!acting" @click="navigate(id, undefined, turn.context)">{{ catalog.actions[id]?.label ?? '不可用动作' }}<Right aria-hidden="true" /></ElButton></div>
-              <details v-if="!turn.answer_scope && (turn.answer.possible_causes.length || turn.answer.missing_evidence.length)" class="copilot-evidence copilot-uncertainty">
+              <details v-if="!turn.answer_scope && (turn.answer.possible_causes.length || turn.answer.missing_evidence.length)" class="copilot-evidence copilot-uncertainty" :open="turn.answer.possible_causes.length + turn.answer.missing_evidence.length <= 4">
                 <summary>可能原因与待核对项 <ArrowDown aria-hidden="true" /></summary>
-                <section v-if="turn.answer.possible_causes.length" class="copilot-answer-group">
-                  <h3>可能原因</h3>
-                  <div v-for="(line,index) in turn.answer.possible_causes" :key="index" class="copilot-statement">
-                    <p><CopilotCitedText :line="line" :sources="citedSources(turn)" @cite="(id, event) => cite(turn, id, event)" /></p>
-                  </div>
-                </section>
-                <section v-if="turn.answer.missing_evidence.length" class="copilot-missing">
-                  <h3>尚缺证据</h3>
-                  <ul><li v-for="(line,index) in turn.answer.missing_evidence" :key="index">
-                    <CopilotCitedText :line="line" :sources="citedSources(turn)" @cite="(id, event) => cite(turn, id, event)" />
-                  </li></ul>
-                </section>
+                <div class="copilot-uncertainty-grid">
+                  <section v-if="turn.answer.possible_causes.length" class="copilot-answer-group copilot-causes-card">
+                    <h3>可能原因</h3>
+                    <div v-for="(line,index) in turn.answer.possible_causes" :key="index" class="copilot-statement">
+                      <div class="copilot-statement-body"><CopilotCitedText :line="line" :sources="citedSources(turn)" @cite="(id, event) => cite(turn, id, event)" /></div>
+                    </div>
+                  </section>
+                  <section v-if="turn.answer.missing_evidence.length" class="copilot-missing copilot-missing-card">
+                    <h3>尚缺证据</h3>
+                    <ul><li v-for="(line,index) in turn.answer.missing_evidence" :key="index">
+                      <CopilotCitedText :line="line" :sources="citedSources(turn)" @cite="(id, event) => cite(turn, id, event)" />
+                    </li></ul>
+                  </section>
+                </div>
               </details>
             </template>
-            <details v-if="turn.sources.length" class="copilot-evidence"><summary><Collection aria-hidden="true" />取证过程与来源 · {{ turn.sources.length }}项 <ArrowDown aria-hidden="true" /></summary>
-              <div v-if="citedSources(turn).length" class="copilot-source-list" aria-label="回答引用来源"><button v-for="item in citedSources(turn)" :key="item.source_id" type="button" class="copilot-source-link" :aria-label="`查看来源 ${sourceNumber(turn,item.source_id)}：${item.title}`" @click="cite(turn,item.source_id,$event)">[{{ sourceNumber(turn,item.source_id) }}] {{ item.title }}</button></div>
-              <ol><li v-for="(step,index) in turn.trace" :key="index"><button type="button" @click="cite(turn,step.source_id,$event)">{{ step.label }}</button><span>只读</span></li></ol>
-            </details>
-            <details v-if="turn.calls.length" class="copilot-evidence"><summary>调用明细 · {{ turn.calls.length }}次 · {{ formatBillingTag(turn.model_route) }}</summary><p v-if="turn.model_route">{{ formatRouteBadge(turn.model_route) }}</p><div v-for="call in turn.calls" :key="call.call_id"><p>{{ call.provider_label ? `${call.provider_label} / ` : '' }}{{ call.model_requested }} · {{ call.status }}</p><p v-if="call.usage">输入 {{ call.usage.input_tokens }} / 输出 {{ call.usage.output_tokens }} token</p><p v-else>用量未知，预留保留。</p></div><small>{{ turn.model_route?.billing === 'personal' ? '本次调用由你的个人模型账户计费，不占用平台 DeepSeek 额度。' : '费用为平台峰值估算，不是供应商账单。' }}</small></details>
-            <details v-if="turn.embedding" class="copilot-evidence"><summary>语义检索用量</summary><p>文本向量 · {{ turn.embedding.status }}</p><p v-if="turn.embedding.usage">输入 {{ turn.embedding.usage.total_tokens }} token，独立于对话费用计量。</p><p v-else-if="turn.embedding.status === 'paused'">已暂停新向量请求，请核对原请求。</p><p v-else-if="turn.embedding.status === 'unavailable'">向量服务不可用，本轮没有可确认的向量用量。</p><p v-else>用量未知，未自动重复发送。</p></details>
+            <div v-if="turn.sources.length || turn.calls.length || turn.embedding" class="copilot-meta-bar">
+              <details v-if="turn.sources.length" class="copilot-evidence"><summary><Collection aria-hidden="true" />取证过程与来源 · {{ turn.sources.length }}项 <ArrowDown aria-hidden="true" /></summary>
+                <div v-if="citedSources(turn).length" class="copilot-source-list" aria-label="回答引用来源"><button v-for="item in citedSources(turn)" :key="item.source_id" type="button" class="copilot-source-link" :aria-label="`查看来源 ${sourceNumber(turn,item.source_id)}：${item.title}`" @click="cite(turn,item.source_id,$event)">[{{ sourceNumber(turn,item.source_id) }}] {{ item.title }}</button></div>
+                <ol><li v-for="(step,index) in turn.trace" :key="index"><button type="button" @click="cite(turn,step.source_id,$event)">{{ step.label }}</button><span>只读</span></li></ol>
+              </details>
+              <details v-if="turn.calls.length" class="copilot-evidence"><summary>调用明细 · {{ turn.calls.length }}次 · {{ formatBillingTag(turn.model_route) }}</summary><p v-if="turn.model_route">{{ formatRouteBadge(turn.model_route) }}</p><div v-for="call in turn.calls" :key="call.call_id"><p>{{ call.provider_label ? `${call.provider_label} / ` : '' }}{{ call.model_requested }} · {{ call.status }}</p><p v-if="call.usage">输入 {{ call.usage.input_tokens }} / 输出 {{ call.usage.output_tokens }} token</p><p v-else>用量未知，预留保留。</p></div><small>{{ turn.model_route?.billing === 'personal' ? '本次调用由你的个人模型账户计费，不占用平台 DeepSeek 额度。' : '费用为平台峰值估算，不是供应商账单。' }}</small></details>
+              <details v-if="turn.embedding" class="copilot-evidence"><summary>语义检索用量</summary><p>文本向量 · {{ turn.embedding.status }}</p><p v-if="turn.embedding.usage">输入 {{ turn.embedding.usage.total_tokens }} token，独立于对话费用计量。</p><p v-else-if="turn.embedding.status === 'paused'">已暂停新向量请求，请核对原请求。</p><p v-else-if="turn.embedding.status === 'unavailable'">向量服务不可用，本轮没有可确认的向量用量。</p><p v-else>用量未知，未自动重复发送。</p></details>
+            </div>
           </div>
         </article>
         <div v-if="waitingLabel && !historyView && !protectedPage" class="copilot-waiting">
@@ -800,7 +816,8 @@ watch(historyView, async () => { await nextTick(); if (thread.value) thread.valu
 }
 .copilot-context {
   grid-area: context; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 12px;
-  padding: 6px 15px; border-bottom: 1px solid var(--ac-border); background: var(--ac-surface-soft);
+  padding: 7px 15px; border-bottom: 1px solid color-mix(in srgb, var(--ac-glass-line) 75%, var(--ac-border));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--ac-surface-soft) 88%, var(--ac-surface)), var(--ac-surface));
 }
 .copilot-context-name { display: flex; align-items: center; min-width: 0; gap: 7px; }
 .copilot-context-name > svg { width: 15px; height: 15px; flex: none; color: var(--ac-link); }
@@ -809,13 +826,16 @@ watch(historyView, async () => { await nextTick(); if (thread.value) thread.valu
 .copilot-context span, .copilot-context small { font-size: 12px; color: var(--ac-muted); overflow-wrap: anywhere; }
 .copilot-context-actions, .copilot-result-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 5px; }
 .copilot-context-actions { margin-left: auto; justify-content: flex-end; }
-.copilot-context-actions .el-button, .copilot-result-tools .el-button { margin: 0; padding-inline: 5px; font-size: 12px; }
+.copilot-context-actions .el-button, .copilot-result-tools .el-button { margin: 0; padding-inline: 7px; border-radius: 8px; font-size: 12px; }
 .copilot-context-actions svg, .copilot-result-tools svg { width: 14px; height: 14px; flex: none; margin-right: 4px; }
 
 .copilot-thread {
   grid-area: thread; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable;
   padding: 18px max(16px, calc((100% - 788px) / 2));
-  background: radial-gradient(ellipse at 95% 0%, color-mix(in srgb, var(--ac-glass-sky) 16%, transparent), transparent 52%), var(--ac-surface);
+  background:
+    radial-gradient(ellipse at 95% 0%, color-mix(in srgb, var(--ac-glass-sky) 22%, transparent), transparent 54%),
+    radial-gradient(ellipse at 4% 100%, color-mix(in srgb, var(--ac-glass-lilac) 16%, transparent), transparent 52%),
+    var(--ac-surface);
 }
 .copilot-thread:focus-visible { outline: 2px solid var(--ac-link); outline-offset: -2px; }
 .copilot-empty { display: grid; min-height: 100%; place-content: center; gap: 8px; text-align: center; }
@@ -823,84 +843,194 @@ watch(historyView, async () => { await nextTick(); if (thread.value) thread.valu
 .copilot-empty p { margin: 0; color: var(--ac-muted); font-size: 14px; line-height: 1.65; }
 .copilot-turn, .copilot-waiting { max-width: 788px; margin: 0 auto 21px; }
 .copilot-question, .copilot-pending-question {
-  width: fit-content; max-width: 90%; margin: 0 0 10px auto; padding: 10px 13px;
-  border: 1px solid var(--ac-glass-line); border-radius: 14px 14px 5px 14px;
-  background: color-mix(in srgb, var(--ac-glass-sky) 48%, var(--ac-surface));
-  font-size: 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere;
+  width: fit-content; max-width: 90%; margin: 0 0 11px auto; padding: 10px 15px;
+  border: 1px solid var(--ac-glass-line); border-radius: 18px 18px 5px 18px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--ac-glass-sky) 48%, var(--ac-surface)), color-mix(in srgb, var(--ac-accent-soft) 86%, var(--ac-surface)));
+  box-shadow: inset 0 1px var(--ac-glass-edge), 0 1px 3px rgb(20 38 70 / 4%);
+  color: var(--ac-ink); font-size: 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .copilot-result {
-  padding: 13px 15px; border: 1px solid var(--ac-glass-line); border-radius: 15px;
-  background: linear-gradient(155deg, color-mix(in srgb, var(--ac-glass-lilac) 25%, var(--ac-surface)), var(--ac-surface) 51%);
-  box-shadow: inset 0 1px var(--ac-glass-edge); font-size: 14px; line-height: 1.7;
+  padding: 14px 16px; border: 1px solid var(--ac-glass-line); border-radius: 18px;
+  background: linear-gradient(155deg, color-mix(in srgb, var(--ac-glass-lilac) 24%, var(--ac-surface)), var(--ac-surface) 48%);
+  box-shadow: inset 0 1px var(--ac-glass-edge), var(--ac-shadow); font-size: 14px; line-height: 1.7;
 }
-.copilot-result-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 9px; }
-.copilot-answer-author { display: flex; align-items: center; gap: 7px; --fox-size: 38px; }
-.copilot-answer-author > .assistant-fox { border-radius: 9px; background-color: var(--ac-glass-hover); }
-.copilot-answer-author strong { display: block; color: var(--ac-ink); font-size: 14px; line-height: 1.25; }
-.copilot-answer-author small { color: var(--ac-muted); font-size: 11px; }
+.copilot-result-heading {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;
+  margin-bottom: 11px; padding-bottom: 9px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ac-glass-line) 52%, transparent);
+}
+.copilot-answer-author { display: flex; align-items: center; gap: 9px; --fox-size: 38px; }
+.copilot-answer-author > .assistant-fox {
+  border-radius: 11px; border: 1px solid var(--ac-glass-line);
+  background: var(--ac-glass-control); box-shadow: inset 0 1px var(--ac-glass-edge);
+}
+.copilot-answer-author strong { display: block; color: var(--ac-ink); font-size: 14px; font-weight: 680; line-height: 1.25; }
+.copilot-answer-author small {
+  display: inline-block; margin-top: 2px; padding: 1px 7px; border-radius: 999px;
+  background: color-mix(in srgb, var(--ac-accent-soft) 60%, var(--ac-surface-soft));
+  color: var(--ac-muted); font-size: 10.5px; font-weight: 560; line-height: 1.45;
+}
 .copilot-result-tools :deep(.el-button) { color: var(--ac-muted); }
-.copilot-answer-group h3, .copilot-missing h3 { margin: 0 0 5px; color: var(--ac-muted); font-size: 12px; font-weight: 650; }
-.copilot-answer-group[data-section=facts] { padding: 7px 10px; border-inline-start: 2px solid var(--ac-glass-line); border-radius: 0 9px 9px 0; background: color-mix(in srgb, var(--ac-surface-soft) 72%, var(--ac-surface)); }
-.copilot-answer-group[data-section=facts] .copilot-statement:first-of-type p { color: var(--ac-ink); font-weight: 600; }
-.copilot-answer-group[data-section=next_steps] { margin: 10px 0 3px; }
+.copilot-answer-group h3, .copilot-missing h3 {
+  display: flex; align-items: center; gap: 6px; margin: 0 0 7px;
+  color: var(--ac-muted); font-size: 11.5px; font-weight: 680; letter-spacing: .03em;
+}
+.copilot-answer-group > h3::before {
+  content: ''; width: 3px; height: 11px; border-radius: 99px; background: var(--ac-link); opacity: .75;
+}
+.copilot-result[data-scope=general] .copilot-statement-body {
+  color: var(--ac-ink); font-size: 14.5px; line-height: 1.74;
+}
+.copilot-result:not([data-scope=general]) .copilot-answer-group[data-section=facts] > .copilot-statement:first-of-type {
+  padding: 10px 13px;
+  border: 1px solid color-mix(in srgb, var(--ac-glass-line) 88%, transparent);
+  border-inline-start: 3px solid var(--ac-link);
+  border-radius: 12px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--ac-accent-soft) 68%, var(--ac-surface)), color-mix(in srgb, var(--ac-surface-soft) 60%, var(--ac-surface)));
+  box-shadow: inset 0 1px var(--ac-glass-edge);
+}
+.copilot-result:not([data-scope=general]) .copilot-answer-group[data-section=facts] > .copilot-statement:first-of-type .copilot-statement-body {
+  color: var(--ac-ink); font-weight: 600; line-height: 1.65;
+}
+.copilot-result:not([data-scope=general]) .copilot-answer-group[data-section=facts] > .copilot-statement + .copilot-statement {
+  position: relative; margin-top: 7px; padding: 3px 4px 3px 16px;
+}
+.copilot-result:not([data-scope=general]) .copilot-answer-group[data-section=facts] > .copilot-statement + .copilot-statement::before {
+  content: ''; position: absolute; inset-inline-start: 4px; top: 11px;
+  width: 5px; height: 5px; border-radius: 50%;
+  background: color-mix(in srgb, var(--ac-link) 62%, var(--ac-muted));
+}
+.copilot-answer-group[data-section=next_steps] {
+  margin: 13px 0 4px; padding-top: 11px;
+  border-top: 1px dashed color-mix(in srgb, var(--ac-glass-line) 72%, transparent);
+  counter-reset: step;
+}
+.copilot-answer-group[data-section=next_steps] > h3::before { background: var(--ac-success); }
+.copilot-answer-group[data-section=next_steps] > .copilot-statement {
+  padding: 8px 11px; margin-bottom: 6px;
+  border: 1px solid color-mix(in srgb, var(--ac-glass-line) 72%, transparent);
+  border-radius: 11px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--el-color-success-light-9) 55%, var(--ac-surface)), var(--ac-surface-soft));
+}
 .copilot-answer-group :last-child { margin-bottom: 0; }
-.copilot-statement p { margin: 0 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.copilot-proposal { margin-block: 10px; padding: 12px; background: var(--ac-surface-soft); border-radius: 12px; }
+.copilot-statement-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.68; }
+.copilot-proposal { margin-block: 10px; padding: 12px; border: 1px solid var(--ac-glass-line); background: var(--ac-surface-soft); border-radius: 12px; }
 .copilot-proposal ol { display: grid; gap: 5px; margin: 0; padding-inline-start: 22px; }
 .copilot-proposal li::marker { color: var(--ac-link); font-weight: 650; }
 .copilot-proposal small { color: var(--ac-muted); }
-.copilot-answer-group[data-section=next_steps] { counter-reset: step; }
 .copilot-answer-group[data-section=next_steps]:has(.copilot-statement + .copilot-statement) .copilot-statement {
-  display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 8px; margin-block: 6px;
+  display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: start; gap: 9px;
 }
 .copilot-answer-group[data-section=next_steps]:has(.copilot-statement + .copilot-statement) .copilot-statement::before {
   counter-increment: step; content: counter(step); display: grid; place-items: center;
-  height: 22px; border-radius: 50%; background: var(--ac-accent-soft); color: var(--ac-link); font-size: 12px; font-weight: 650;
+  height: 22px; margin-top: 1px; border-radius: 50%;
+  background: var(--el-color-success-light-9); border: 1px solid var(--el-color-success-light-8);
+  color: var(--ac-success); font-size: 11.5px; font-weight: 700;
 }
-.copilot-alerts { display: grid; gap: 8px; max-width: 788px; margin: 0 auto 14px; }
-.copilot-alert-item {
-  display: grid; gap: 8px; padding: 10px 12px;
-  border: 1px solid var(--ac-glass-line); border-radius: 13px;
-  background: color-mix(in srgb, var(--ac-glass-sky) 24%, var(--ac-surface));
+.copilot-alerts {
+  container: alerts / inline-size; max-width: 788px; margin: 0 auto 14px;
+  border: 1px solid var(--ac-glass-line); border-radius: 14px; background: var(--ac-surface);
 }
-.copilot-alert-item[data-severity='danger'] {
-  border-color: color-mix(in srgb, var(--el-color-danger) 35%, var(--ac-glass-line));
+.copilot-alerts summary {
+  display: flex; align-items: center; gap: 7px; min-height: 44px; padding: 0 14px;
+  background: var(--ac-glass-control); border-radius: 14px; color: var(--ac-ink);
+  font-size: 13px; font-weight: 650; list-style: none; cursor: pointer;
 }
-.copilot-alert-copy strong { display: block; font-size: 13px; color: var(--ac-ink); }
-.copilot-alert-copy p { margin: 3px 0 0; font-size: 12px; color: var(--ac-muted); }
-.copilot-alert-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.copilot-alerts summary::-webkit-details-marker { display: none; }
+.copilot-alerts details[open] summary { border-radius: 14px 14px 0 0; }
+.copilot-alerts summary span {
+  min-width: 20px; border-radius: 10px; text-align: center; font-size: 12px; line-height: 20px;
+  background: var(--ac-glass-hover); color: var(--ac-text);
+}
+.copilot-alerts svg { width: 16px; height: 16px; flex: none; }
+.copilot-alerts summary svg:last-child { margin-inline-start: auto; color: var(--ac-muted); }
+.copilot-alerts details[open] summary svg:last-child { transform: rotate(180deg); }
+.copilot-alert-item { display: grid; align-items: center; gap: 10px; padding: 12px 14px; border-top: 1px solid var(--ac-border); }
+.copilot-alert-copy { min-width: 0; overflow-wrap: anywhere; }
+.copilot-alert-copy strong { display: flex; align-items: center; gap: 7px; font-size: 14px; color: var(--ac-ink); line-height: 1.5; }
+.copilot-alert-copy svg { color: var(--ac-muted); }
+[data-severity='danger'] .copilot-alert-copy svg { color: var(--ac-danger); }
+[data-severity='warning'] .copilot-alert-copy svg { color: var(--ac-warning); }
+.copilot-alert-copy p { margin: 4px 0 0; font-size: 12px; line-height: 1.55; color: var(--ac-muted); text-wrap: balance; }
+.copilot-alert-actions { display: grid; grid-template-columns: auto auto 1fr; gap: 8px; }
+.copilot-alert-actions :is(.el-button, .ac-action) {
+  margin: 0; min-height: 44px; height: auto; padding-inline: 12px; gap: 5px; font-size: 13px; line-height: 1.4;
+}
+.copilot-alert-actions .el-button svg { margin-inline-end: 5px; }
+.copilot-alert-actions .is-text { justify-self: end; padding-inline: 8px; min-width: 44px; color: var(--ac-muted); }
+@container alerts (max-width: 340px) {
+  .copilot-alert-item { padding-inline: 10px; }
+  .copilot-alert-actions { gap: 6px; }
+  .copilot-alert-actions :is(.el-button, .ac-action) { padding-inline: 8px; }
+  .copilot-alert-actions svg { display: none; }
+}
+@container alerts (min-width: 660px) {
+  .copilot-alert-item { grid-template-columns: 1fr auto; gap: 18px; }
+}
 .copilot-source-link:hover, .copilot-evidence ol button:hover { background: var(--ac-glass-hover); color: var(--ac-ink); }
-.copilot-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
-.copilot-actions .el-button { margin: 0; min-height: 28px; max-width: 100%; }
+.copilot-actions { display: flex; flex-wrap: wrap; gap: 7px; margin: 10px 0 6px; }
+.copilot-actions .el-button { margin: 0; min-height: 30px; max-width: 100%; border-radius: 999px; padding-inline: 13px; font-weight: 560; }
 .copilot-actions svg { width: 13px; height: 13px; flex: none; margin-left: 4px; }
-.copilot-missing { margin-top: 7px; }
-.copilot-missing ul { margin: 0; padding-left: 16px; }
+.copilot-uncertainty { margin-top: 11px; }
+.copilot-uncertainty-grid { display: grid; gap: 8px; margin-top: 7px; }
+.copilot-causes-card {
+  padding: 9px 12px; border: 1px solid var(--el-color-warning-light-8); border-radius: 11px;
+  background: linear-gradient(145deg, var(--el-color-warning-light-9), color-mix(in srgb, var(--el-color-warning-light-9) 25%, var(--ac-surface)));
+  color: var(--ac-text); font-size: 13px;
+}
+.copilot-causes-card > h3 { color: var(--ac-warning); margin-bottom: 5px; }
+.copilot-causes-card > h3::before { background: var(--ac-warning); }
+.copilot-causes-card .copilot-statement + .copilot-statement { margin-top: 5px; }
+.copilot-missing-card {
+  margin: 0; padding: 8px 12px; border: 1px dashed var(--ac-glass-line); border-radius: 11px;
+  background: color-mix(in srgb, var(--ac-surface-soft) 80%, var(--ac-surface));
+  color: var(--ac-text); font-size: 12.5px;
+}
+.copilot-missing-card > h3 { margin-bottom: 4px; }
+.copilot-missing-card > h3::before { content: ''; width: 3px; height: 11px; border-radius: 99px; background: var(--ac-muted); opacity: .7; }
+.copilot-missing ul { display: grid; gap: 3px; margin: 0; padding-left: 16px; }
+.copilot-meta-bar {
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px;
+  margin-top: 12px; padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--ac-glass-line) 55%, transparent);
+}
+.copilot-meta-bar > .copilot-evidence { margin-top: 0; }
+.copilot-meta-bar > .copilot-evidence[open] {
+  flex: 1 0 100%; padding: 8px 11px;
+  border: 1px solid var(--ac-glass-line); border-radius: 12px;
+  background: color-mix(in srgb, var(--ac-surface-soft) 88%, var(--ac-surface));
+}
+.copilot-meta-bar > .copilot-evidence[open] > summary { margin-bottom: 4px; }
 .copilot-evidence { margin-top: 7px; color: var(--ac-muted); font-size: 12px; line-height: 1.6; }
 .copilot-evidence summary {
-  display: flex; align-items: center; gap: 5px; width: fit-content; min-height: 26px; padding: 2px 6px;
-  border: 1px solid var(--ac-border); border-radius: 6px; color: var(--ac-text); cursor: pointer; list-style: none;
+  display: inline-flex; align-items: center; gap: 5px; width: fit-content; min-height: 26px; padding: 2px 10px;
+  border: 1px solid var(--ac-glass-line); border-radius: 999px;
+  background: color-mix(in srgb, var(--ac-surface-soft) 82%, var(--ac-surface));
+  color: var(--ac-text); font-size: 11.5px; font-weight: 550; cursor: pointer; list-style: none;
 }
-.copilot-evidence summary:hover { background: var(--ac-glass-hover); }
+.copilot-evidence summary:hover { border-color: var(--ac-border-hover); background: var(--ac-glass-hover); color: var(--ac-ink); }
 .copilot-evidence summary::-webkit-details-marker { display: none; }
 .copilot-evidence summary svg { width: 12px; height: 12px; }
 .copilot-evidence summary svg:last-child { transition: transform 150ms var(--ac-ease); }
 .copilot-evidence[open] summary svg:last-child { transform: rotate(180deg); }
-.copilot-evidence > section, .copilot-evidence ol, .copilot-evidence > div:not(.copilot-source-list) { margin: 7px 0; }
+.copilot-evidence > section, .copilot-evidence ol, .copilot-evidence > div:not(.copilot-source-list):not(.copilot-uncertainty-grid) { margin: 6px 0; }
+.copilot-evidence p { margin: 4px 0; }
 .copilot-evidence ol { list-style: none; padding: 0; }
-.copilot-evidence ol li { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 7px; border-bottom: 1px solid var(--ac-border); }
+.copilot-evidence ol li { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 7px; border-bottom: 1px solid var(--ac-border); }
 .copilot-evidence ol button, .copilot-source-link {
-  padding: 3px 5px; min-height: 24px; border: 0; border-radius: 5px; background: transparent;
+  padding: 3px 8px; min-height: 24px; border: 0; border-radius: 999px; background: transparent;
   color: var(--ac-text); text-align: start; font: inherit; overflow-wrap: anywhere; cursor: pointer;
 }
-.copilot-source-list { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 7px; }
-.copilot-source-link { border: 1px solid var(--ac-border); background: var(--ac-surface-soft); }
-.copilot-followups { display: flex; flex-wrap: wrap; gap: 6px; max-width: 788px; margin: 0 auto 10px; }
+.copilot-source-list { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; margin-top: 7px; }
+.copilot-source-link { border: 1px solid var(--ac-glass-line); background: var(--ac-surface); font-size: 11.5px; }
+.copilot-followups { display: flex; flex-wrap: wrap; gap: 7px; max-width: 788px; margin: 0 auto 10px; }
 .copilot-candidate { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .copilot-followups button {
-  min-height: 26px; padding: 4px 8px; border: 1px solid var(--ac-glass-line); border-radius: 8px;
-  background: var(--ac-surface); color: var(--ac-text); font: inherit; font-size: 12px; cursor: pointer;
+  min-height: 30px; padding: 5px 13px; border: 1px solid var(--ac-glass-line); border-radius: 999px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--ac-glass-lilac) 26%, var(--ac-surface)), color-mix(in srgb, var(--ac-accent-soft) 55%, var(--ac-surface)));
+  box-shadow: inset 0 1px var(--ac-glass-edge); color: var(--ac-ink); font: inherit; font-size: 12px; font-weight: 530; cursor: pointer;
 }
-.copilot-followups button:hover:enabled { background: var(--ac-glass-hover); }
+.copilot-followups button:hover:enabled { border-color: var(--ac-border-hover); background: var(--ac-glass-hover); color: var(--ac-link); }
 .copilot-followups button:disabled { opacity: .55; cursor: not-allowed; }
 
 .copilot-has-source { grid-template-areas: "context" "source" "composer"; }
@@ -917,15 +1047,21 @@ watch(historyView, async () => { await nextTick(); if (thread.value) thread.valu
 
 .copilot-composer {
   grid-area: composer; min-width: 0; max-height: calc(var(--assistant-viewport-height, 100dvh) * .49);
-  overflow-y: auto; overscroll-behavior: contain; padding: 10px max(15px, calc((100% - 788px) / 2)) max(10px, env(safe-area-inset-bottom));
-  border-top: 1px solid var(--ac-glass-line); background: var(--ac-surface);
+  overflow-y: auto; overscroll-behavior: contain; padding: 11px max(15px, calc((100% - 788px) / 2)) max(11px, env(safe-area-inset-bottom));
+  border-top: 1px solid color-mix(in srgb, var(--ac-glass-line) 72%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--ac-surface) 90%, var(--ac-surface-soft)), var(--ac-surface));
 }
 .copilot-input-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .copilot-input-shell {
-  display: grid; gap: 3px; padding: 7px 8px; border: 1px solid var(--ac-glass-line); border-radius: 13px;
-  background: var(--ac-glass-control); box-shadow: inset 0 1px var(--ac-glass-edge);
+  display: grid; gap: 4px; padding: 9px 11px 8px; border: 1px solid var(--ac-glass-line); border-radius: 17px;
+  background: linear-gradient(165deg, var(--ac-surface), color-mix(in srgb, var(--ac-surface-soft) 72%, var(--ac-surface)));
+  box-shadow: inset 0 1px var(--ac-glass-edge), 0 2px 10px rgb(20 38 70 / 5%);
+  transition: border-color 160ms var(--ac-ease), box-shadow 160ms var(--ac-ease);
 }
-.copilot-input-shell:focus-within { border-color: var(--ac-link); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ac-link) 16%, transparent); }
+.copilot-input-shell:focus-within {
+  border-color: var(--ac-link);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-link) 14%, transparent), 0 4px 14px rgb(25 56 112 / 6%);
+}
 .copilot-composer :deep(.el-textarea__inner) {
   max-height: min(144px, calc(var(--assistant-viewport-height, 100dvh) * .21)) !important;
   resize: none; padding: 3px 4px; background: transparent; font-size: 16px; line-height: 1.55;
@@ -938,17 +1074,24 @@ watch(historyView, async () => { await nextTick(); if (thread.value) thread.valu
 .copilot-composer-actions { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .copilot-composer-actions.is-recovering { flex-wrap: wrap; }
 .copilot-send-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-inline-start: auto; }
-.copilot-send-actions .el-button { margin: 0; min-height: 33px; }
+.copilot-send-actions .el-button { margin: 0; min-height: 34px; border-radius: 999px; }
+.copilot-send-actions .el-button[type=submit] { padding-inline: 14px; font-weight: 600; }
 .copilot-history-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--ac-muted); font-size: 12px; }
 .copilot-history-notice, .copilot-copy-message, .copilot-notice, .copilot-disabled { margin: 5px 0; color: var(--ac-muted); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 .copilot-error { margin: 5px 0; color: var(--ac-danger); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
-.copilot-recent-picker { display: grid; gap: 5px; margin-bottom: 12px; padding: 8px; border: 1px solid var(--ac-glass-line); border-radius: 11px; background: var(--ac-surface); }
-.copilot-recent-picker h3 { margin: 1px 5px 3px; color: var(--ac-muted); font-size: 12px; }
-.copilot-recent-picker button {
-  display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 8px; width: 100%; min-height: 44px; padding: 6px 8px;
-  border: 1px solid transparent; border-radius: 8px; background: var(--ac-surface-soft); color: var(--ac-ink); font: inherit; font-size: 12px; text-align: start; cursor: pointer;
+.copilot-recent-picker {
+  display: grid; gap: 6px; margin-bottom: 13px; padding: 10px;
+  border: 1px solid var(--ac-glass-line); border-radius: 14px;
+  background: var(--ac-surface); box-shadow: var(--ac-shadow);
 }
-.copilot-recent-picker button:hover:enabled { border-color: var(--ac-glass-line); background: var(--ac-glass-control); }
+.copilot-recent-picker h3 { margin: 1px 5px 3px; color: var(--ac-muted); font-size: 12px; font-weight: 660; }
+.copilot-recent-picker button {
+  display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 9px; width: 100%; min-height: 46px; padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--ac-glass-line) 70%, transparent); border-radius: 11px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--ac-accent-soft) 40%, var(--ac-surface)), var(--ac-surface-soft));
+  color: var(--ac-ink); font: inherit; font-size: 12px; text-align: start; cursor: pointer;
+}
+.copilot-recent-picker button:hover:enabled { border-color: var(--ac-border-hover); background: var(--ac-glass-hover); }
 .copilot-recent-picker button:disabled { cursor: not-allowed; }
 .copilot-recent-picker svg { width: 15px; height: 15px; color: var(--ac-muted); }
 .copilot-recent-picker strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -968,14 +1111,15 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--ac-link);
 @container (max-width: 505px) {
   .copilot-context-actions { justify-content: flex-start; margin: 0; }
 }
-@media (max-width: 760px) {
+@media (max-width: 760px), (pointer: coarse) {
   .copilot-candidate .el-button { min-height: 44px; min-width: 44px; }
+  .copilot-context-actions .el-button, .copilot-evidence summary, .copilot-actions .el-button, .copilot-copy, .copilot-retry, .copilot-followups button,
+  .copilot-source-link, .copilot-evidence ol button, .copilot-source :deep(.el-button), .copilot-send-actions .el-button, .copilot-budget .el-button { min-height: 44px; }
+}
+@media (max-width: 760px) {
   .copilot-context { padding: 5px 9px; gap: 1px 7px; }
-  .copilot-context-actions .el-button { min-height: 44px; }
   .copilot-thread { padding: 12px 9px; }
   .copilot-result { padding: 8px 10px; }
-  .copilot-evidence summary, .copilot-actions .el-button, .copilot-copy, .copilot-retry, .copilot-followups button,
-  .copilot-source-link, .copilot-evidence ol button, .copilot-source :deep(.el-button), .copilot-send-actions .el-button, .copilot-budget .el-button { min-height: 44px; }
   .copilot-source { padding: 11px; }
   .copilot-composer { padding: 7px 9px max(7px, env(safe-area-inset-bottom)); }
 }
@@ -990,5 +1134,5 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--ac-link);
   .copilot-context { padding-block: 3px; }
   .copilot-composer :deep(.el-textarea__inner) { max-height: 55px !important; }
 }
-@media (prefers-reduced-motion: reduce) { .copilot-evidence summary svg { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .copilot-evidence summary svg, .copilot-input-shell { transition: none; } }
 </style>
