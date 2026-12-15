@@ -563,8 +563,9 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
   border-radius: 12px;
   background: var(--ac-glass-control);
 }
-.outcome-rule[data-assessment=passed] { background: linear-gradient(145deg, color-mix(in srgb, var(--ac-success) 9%, var(--ac-surface)), var(--ac-surface)); }
-.outcome-rule:is([data-assessment=failed], [data-assessment=error], [data-assessment=platform_error]) { background: linear-gradient(145deg, color-mix(in srgb, var(--ac-danger) 8%, var(--ac-surface)), var(--ac-surface)); }
+.outcome-rule[data-assessment=passed] { border-color: var(--el-color-success-light-8); background: linear-gradient(145deg, color-mix(in srgb, var(--ac-success) 9%, var(--ac-surface)), var(--ac-surface)); }
+.outcome-rule:is([data-assessment=inconclusive], [data-assessment=insufficient]) { border-color: var(--el-color-warning-light-8); background: linear-gradient(145deg, color-mix(in srgb, var(--ac-warning) 9%, var(--ac-surface)), var(--ac-surface)); }
+.outcome-rule:is([data-assessment=failed], [data-assessment=error], [data-assessment=platform_error]) { border-color: var(--el-color-danger-light-8); background: linear-gradient(145deg, color-mix(in srgb, var(--ac-danger) 8%, var(--ac-surface)), var(--ac-surface)); }
 .outcome-cell h4 {
   display: flex;
   align-items: center;

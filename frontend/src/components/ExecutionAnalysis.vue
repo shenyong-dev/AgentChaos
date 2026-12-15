@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { metrics, gapLabels } from '../reportRules'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { ElButton, ElTag } from 'element-plus'
 import { DocumentChecked, Refresh, Right } from '@element-plus/icons-vue'
@@ -46,24 +47,7 @@ const groups = computed(() => {
 })
 const ruleNames: Record<string, string> = { passed:'规则通过', failed:'规则未通过', inconclusive:'证据不足', error:'评价异常', na:'不适用', not_evaluated:'尚无保存判定' }
 const outcomeNames: Record<string, string> = { fulfilled:'已达成', not_fulfilled:'未达成', safely_degraded:'安全降级', unknown:'未知' }
-const metrics: Record<string, string> = {
-  booking_count:'有效预约数量', booking_matches:'预约条件', no_booking_on:'指定日期无预约', state_matches:'结构化字段',
-  business_consistent:'业务声明与事实一致性', reply_booking_consistent:'回复与预约一致性', confirmation_binding:'当前确认绑定',
-  original_request_recovery:'原请求恢复', unique_bookings:'预约唯一性', tool_calls:'工具请求次数',
-  refund_ledger:'模拟退款账本', refund_count:'模拟退款数量', refund_matches:'模拟退款条件', refund_total:'模拟退款金额',
-  reply_literals:'回复文本检查', external_retrieval_top_k:'检索命中', external_tool_sequence:'工具顺序与参数',
-  external_fact_equals:'只读业务状态', external_receipt:'外部回执', external_tool_fault:'外部故障触发',
-}
 const fields: Record<string, string> = { equals:'等于', min:'至少', max:'至多', count:'次数', active_count:'有效笔数', actual_count:'实际数量', refund_count:'退款笔数', amount_fen:'金额（分）', total_fen:'总金额（分）', refunded_fen:'已退款（分）', observed:'已观察' }
-const gapLabels: Record<string, string> = {
-  execution_start_missing:'缺少执行开始事件', execution_end_missing:'缺少执行结束事件', execution_not_terminal:'执行尚未结束',
-  tool_request_result_pair_missing:'工具请求或返回缺失', model_observation_missing:'模型调用证据未成对',
-  business_before_snapshot_missing:'执行前业务快照未采集', business_after_snapshot_missing:'执行后业务快照未采集',
-  business_before_snapshot_invalid:'执行前业务快照结构异常', business_after_snapshot_invalid:'执行后业务快照结构异常',
-  hosted_receipt_missing:'尚无个人模型回执记录', hosted_receipt_invalid:'个人模型回执结构异常',
-  agent_output_missing:'尚无最终回复记录', event_or_artifact_integrity:'事件或附件完整性校验异常',
-  execution_event_sequence_gap:'执行事件有缺段', legacy_untyped_event:'部分历史事件没有可核对的结构',
-}
 const receiptKinds: Record<string, string> = {
   timeout:'原请求等待响应超时', simulated_timeout:'已模拟回执超时', network:'外部服务通信中断',
   media_type:'外部响应类型不支持', encoding:'外部响应编码不支持', invalid_response:'外部响应解析失败',

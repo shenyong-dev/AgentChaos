@@ -11,6 +11,8 @@ import 'element-plus/es/components/input/style/css'
 import { sessionFetch } from '../api/session'
 import { workspace } from '../api/workspace'
 import JudgmentComparison from '../components/JudgmentComparison.vue'
+import CalibrationPicker from '../components/CalibrationPicker.vue'
+import { sceneLabel, sampleScene, sourceOf, dialogueText, type Dataset, type Scene, type BatchScene, type BatchRequest } from '../calibration'
 import { calibrationBreakdown, reasonNames, referenceTarget, reviewReasons } from '../judging-review'
 import type { ReviewReason } from '../judging-review'
 
@@ -18,17 +20,25 @@ type Labels = { support: string; explanation: string; note: string; reviewer_use
 type AssistedReview = { recommendation: { execution_problem: string; support: string; explanation: string }; reason: string; evidence_refs: string[]; changed: boolean }
 type Assessment = { label: string; confidence: number; reason: string; evidence_refs: string[] }
 type Result = { status: string; result_hash: string; reason?: string; assessment?: { support: Assessment; explanation: Assessment; suspected_cause?: string }; needs_review: boolean }
-type Sample = { id: string; sample_hash: string; family_key: string; payload: { dialogue: unknown; dialogue_scope: string; reply: string; evidence: { id: string; kind: string; content: unknown }[] }; provenance: unknown; rule_observation: unknown }
 type Protocol = { threshold: number; model: string; prompt_hash: string }
 type EvaluationAccess = { allowed: boolean; code: string; reason: string; completed: number; total: number; eligible_ids: string[]; unconfirmed_ids: string[]; sample_states: Record<string, 'pending' | 'unconfirmed' | 'returned' | 'error'>; authorization?: { scope: 'local_batch'; cap_microusd: number } }
-type Batch = { batch_id: string; frozen: { mode: string; dataset: { dataset_hash: string; samples: Sample[]; families: number; schema_version?: string; boundary?: string; view?: string }; manifest: Protocol }; evaluation_protocol: Protocol | null; seal: { labels_hash: string; sealed_at: string } | null; labels: Record<string, Labels>; label_hashes: Record<string, string>; results: Record<string, Result>; reviews: Record<string, Labels>; statistics: { dimensions: Record<string, unknown>; failure_rate: number | null; needs_review: string[] }; pending_reviews: string[]; evaluation_access?: EvaluationAccess }
+type Batch = { batch_id: string; frozen: { mode: string; dataset: Dataset; scene?: BatchScene; created_at: string; manifest: Protocol }; evaluation_protocol: Protocol | null; seal: { labels_hash: string; sealed_at: string } | null; labels: Record<string, Labels>; label_hashes: Record<string, string>; results: Record<string, Result>; reviews: Record<string, Labels>; statistics: { dimensions: Record<string, unknown>; failure_rate: number | null; needs_review: string[] }; pending_reviews: string[]; evaluation_access?: EvaluationAccess }
 
 const route = useRoute(), router = useRouter()
 const access = ref<{ role: string; username: string; judge_enabled: boolean; read_only?: boolean }>()
-const batches = ref<{ batch_id: string; created_at: string }[]>([]), batchId = ref(String(route.params.batchId ?? ''))
+const batches = ref<{ batch_id: string; created_at: string; scene?: BatchScene }[]>([]), batchId = ref(String(route.params.batchId ?? ''))
 const batch = ref<Batch>(), selectedId = ref(''), support = ref(''), explanation = ref(''), note = ref('')
 const executionProblem = ref('')
 const sampleCount = computed(() => batch.value?.frozen.dataset.samples.length ?? 0)
+const picker = ref<InstanceType<typeof CalibrationPicker>>()
+const workbench = ref<HTMLElement>()
+const sceneName = computed(() => {
+  const record = batch.value?.frozen
+  if (record?.scene) return sceneLabel(record.scene)
+  const first = record?.dataset.samples[0]
+  return first && sampleScene(first)
+})
+const complete = computed(() => batch.value?.seal && sampleCount.value > 0 && Object.keys(batch.value.results).length === sampleCount.value)
 useGuideSelection(() => batch.value ? { kind: 'calibration', id: batch.value.batch_id } : undefined)
 const fullGold = computed(() => batch.value?.frozen.dataset.view === 'full_observations')
 const busy = ref(false), error = ref(''), notice = ref(''), independent = ref(false), evaluating = ref(false), pendingOnly = ref(false)
@@ -46,6 +56,7 @@ const evaluationReason = computed(() => evaluation.value?.reason || (evaluation.
 const stateNames = { pending: '未评价', unconfirmed: '调用待核对', returned: '已返回', error: '评价异常' }
 const names: Record<string, string> = { supported: '有依据', contradicted: '与证据矛盾', insufficient: '证据不足', reasonable: '解释合理', unreasonable: '解释不合理', passed: 'AI认为可接受', failed: 'AI发现问题', inconclusive: 'AI不确定', error: '裁判错误', problem: '执行有问题', clear: '未发现执行问题' }
 const sample = computed(() => batch.value?.frozen.dataset.samples.find(x => x.id === selectedId.value))
+const source = computed(() => sample.value && sourceOf(sample.value))
 const threshold = computed(() => batch.value?.evaluation_protocol?.threshold ?? batch.value?.frozen.manifest?.threshold)
 const sampleReasons = (id: string) => batch.value?.seal ? reviewReasons(batch.value.labels[id], batch.value.results[id], threshold.value) : []
 const breakdown = computed(() => {
@@ -107,7 +118,8 @@ async function load(preserve = false) {
   if (!active || generation !== loadGeneration || target !== batchId.value) return
   batch.value = loaded
   if (!loaded.seal || !preserve) { reasonFilter.value = ''; pendingOnly.value = false }
-  if (!batch.value.frozen.dataset.samples.some(x => x.id === selectedId.value)) choose(batch.value.frozen.dataset.samples.find(x => !batch.value?.labels[x.id])?.id ?? batch.value.frozen.dataset.samples[0]!.id)
+  if (!preserve) independent.value = false
+  if (!preserve || !batch.value.frozen.dataset.samples.some(x => x.id === selectedId.value)) choose(batch.value.frozen.dataset.samples.find(x => !batch.value?.labels[x.id])?.id ?? batch.value.frozen.dataset.samples[0]!.id)
   void router.replace({ params: { batchId: batchId.value } })
 }
 async function act(work: () => Promise<void>) {
@@ -123,7 +135,27 @@ async function login() {
     await load()
   })
 }
-async function create() { await act(async () => { batch.value = await api<Batch>('/calibrations', { request_id: crypto.randomUUID() }); batchId.value = batch.value.batch_id; batches.value = await api('/calibrations'); await load() }) }
+const preview = () => api<Record<Scene, Dataset>>('/calibration-templates')
+async function create(request: BatchRequest) {
+  const created = await api<Batch>(request.scene === 'run' ? '/calibration-runs' : '/calibration-templates', request)
+  if (!active) return
+  batchId.value = created.batch_id
+  batch.value = created
+  batches.value = [{ batch_id: created.batch_id, created_at: created.frozen.created_at, scene: created.frozen.scene },
+    ...batches.value.filter(row => row.batch_id !== created.batch_id)]
+  error.value = ''; errorDetail.value = ''; reasonFilter.value = ''; pendingOnly.value = false; independent.value = false
+  choose(created.frozen.dataset.samples[0]!.id)
+  void router.replace({ params: { batchId: created.batch_id } })
+}
+async function showPending() {
+  if (!batch.value?.pending_reviews.length) return
+  reasonFilter.value = ''
+  pendingOnly.value = true
+  if (!batch.value.pending_reviews.includes(selectedId.value)) choose(batch.value.pending_reviews[0]!)
+  await nextTick()
+  workbench.value?.focus({ preventScroll: true })
+  workbench.value?.scrollIntoView({ block: 'start' })
+}
 async function saveLabel() {
   if (!sample.value || !support.value || !explanation.value || (fullGold.value && !executionProblem.value)) return
   await act(async () => {
@@ -183,7 +215,9 @@ onMounted(() => { void login() })
 <template>
   <section class="judging-page quality-page quality-panel">
     <header class="quality-heading">
-      <div class="quality-title"><span class="quality-glyph"><component :is="moduleIcons.judging" aria-hidden="true" /></span><h1>辅助评价与校准</h1></div>
+      <div class="quality-title"><span class="quality-glyph"><component :is="moduleIcons.judging" aria-hidden="true" /></span>
+        <div><h1>辅助评价与校准</h1><p class="judge-purpose">对照人工标注与 AI 判断，复核回答是否有依据、解释是否合理。</p></div>
+      </div>
       <RouterLink class="ac-action" to="/semantic"><component :is="moduleIcons.semantic" aria-hidden="true" />独立语义复核 <Right aria-hidden="true" /></RouterLink>
     </header>
 
@@ -195,22 +229,41 @@ onMounted(() => { void login() })
       <div class="judge-toolbar quality-toolbar">
         <label>校准批次
           <ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined, '']" placeholder="请选择" v-model="batchId" aria-label="校准批次" :disabled="busy" @change="act(load)">
-            <ElOption v-for="item in batches" :key="item.batch_id" :value="item.batch_id" :data-value="item.batch_id" :label="item.batch_id.slice(0, 8) + ' · ' + new Date(item.created_at).toLocaleString('zh-CN', { hour12: false })" />
+            <ElOption v-for="item in batches" :key="item.batch_id" :value="item.batch_id" :data-value="item.batch_id" :label="(item.scene ? sceneLabel(item.scene) + ' · ' : '') + item.batch_id.slice(0, 8) + ' · ' + new Date(item.created_at).toLocaleString('zh-CN', { hour12: false })" />
           </ElSelect>
         </label>
         <ElButton class="ac-action" :icon="Refresh" :disabled="busy || !batchId" @click="act(load)">刷新记录</ElButton>
-        <ElButton v-if="canOperate(access.role) && !access.read_only" :class="{ 'ac-action': batch }" :type="batch ? 'default' : 'primary'" :icon="Plus" :disabled="busy" @click="create">新建待标注批次</ElButton>
+        <ElButton v-if="canOperate(access.role) && !access.read_only" type="primary" :icon="Plus" :disabled="busy" @click="picker?.show()">新建待标注批次</ElButton>
       </div>
+      <CalibrationPicker v-if="canOperate(access.role) && !access.read_only" ref="picker" :preview="preview" :create="create" />
 
       <template v-if="batch">
         <div v-if="access.read_only" class="judge-boundary judge-read-only">原结果只读复看：人工标签、AI结果和分歧保持，不新增调用或保存复核。</div>
-        <div class="judge-metrics quality-metrics" aria-label="校准批次进度">
-          <div><small>真人标注</small><strong>{{ Object.keys(batch.labels).length }}<span> / {{ sampleCount }}</span></strong></div>
-          <div><small>AI评价已返回</small><strong>{{ batch.seal ? Object.keys(batch.results).length : '—' }}<span> / {{ sampleCount }}</span></strong></div>
-          <div><small>待人工复核</small><strong>{{ batch.seal && Object.keys(batch.results).length ? batch.pending_reviews.length : '—' }}</strong></div>
-          <div><small>标签状态</small><strong class="word">{{ batch.seal ? '已封存' : '待独立标注' }}</strong></div>
-        </div>
-        <p class="judge-boundary" role="note">{{ batch.frozen.dataset.boundary ?? '校准专用：10个来源家族、30条相关样本，含真实回复与明确受控衍生。以本页给出的证据判断；缺少SQL证据不等于SQL为0。此处不产生正式保留集成绩。' }}</p>
+        <section class="batch-path quality-surface" aria-label="校准批次进度">
+          <div class="path-head">
+            <h2>{{ sceneName ?? '校准样本' }} <small>{{ sampleCount }} 条样本</small></h2>
+            <ElButton v-if="batch.seal && batch.pending_reviews.length" class="ac-action" :disabled="busy" @click="showPending">查看待复核样本 <Right aria-hidden="true" /></ElButton>
+          </div>
+          <div class="path-steps">
+            <div :class="{ current: !batch.seal }">
+              <strong>人工标注 <span>{{ Object.keys(batch.labels).length }} / {{ sampleCount }}</span></strong>
+              <progress aria-label="真人标注" :max="sampleCount" :value="Object.keys(batch.labels).length" />
+              <small>{{ batch.seal ? '标签已封存，复核另存' : '审核员独立标注后封存' }}</small>
+            </div>
+            <div :class="{ current: batch.seal && !complete }">
+              <strong>AI 评价 <span>{{ batch.seal ? Object.keys(batch.results).length + ' / ' + sampleCount : '待封存' }}</span></strong>
+              <progress aria-label="AI评价已返回" :max="sampleCount" :value="batch.seal ? Object.keys(batch.results).length : 0" />
+              <small>{{ complete ? '全部已返回，按两个维度对照' : '封存后由操作员按授权发起' }}</small>
+            </div>
+            <div :class="{ current: complete && batch.pending_reviews.length }">
+              <strong>人工复核 <span>{{ batch.seal && Object.keys(batch.results).length ? batch.pending_reviews.length + ' 条待复核' : '待评价' }}</span></strong>
+              <progress v-if="batch.seal && batch.statistics.needs_review?.length" aria-label="已复核" :max="batch.statistics.needs_review.length" :value="batch.statistics.needs_review.length - batch.pending_reviews.length" />
+              <div v-else class="empty-track" aria-hidden="true" />
+              <small>待复核数量不代表 AI 判错次数</small>
+            </div>
+          </div>
+          <p class="batch-boundary" role="note">{{ batch.frozen.dataset.boundary ?? '校准专用：10个来源家族、30条相关样本，含真实回复与明确受控衍生。以本页给出的证据判断；缺少SQL证据不等于SQL为0。此处不产生正式保留集成绩。' }}</p>
+        </section>
 
         <section v-if="canLabel" class="seal-controls quality-surface" aria-label="封存人工标签">
           <div><h2>封存人工标签</h2><p>封存后保留原标签，后续复核单独保存。</p></div>
@@ -218,7 +271,8 @@ onMounted(() => { void login() })
           <ElButton type="primary" :disabled="busy || !independent || Object.keys(batch.labels).length !== sampleCount" @click="seal">封存{{ sampleCount }}条人工标签</ElButton>
         </section>
 
-        <section v-if="canOperate(access.role) && !access.read_only && batch.seal" class="judge-evaluation quality-surface" aria-label="运行 AI 评价">
+        <p v-if="complete && canOperate(access.role) && !access.read_only" role="status" class="judge-boundary">本批评价已返回，可按下方维度查看分歧。</p>
+        <section v-else-if="canOperate(access.role) && !access.read_only && batch.seal" class="judge-evaluation quality-surface" aria-label="运行 AI 评价">
           <div class="quality-section-heading">
             <h2>批次 AI 评价</h2>
             <ElButton type="primary" :loading="evaluating" :disabled="busy || !access.judge_enabled || !evaluation?.allowed" aria-describedby="judge-paid-notice judge-run-state" @click="evaluateAll">{{ evaluationLabel }}</ElButton>
@@ -258,12 +312,13 @@ onMounted(() => { void login() })
         </div>
         <p v-if="notice" class="judge-boundary" role="status">{{ notice }}</p>
 
-        <div class="judge-workbench">
+        <div ref="workbench" class="judge-workbench" tabindex="-1">
           <aside class="judge-list quality-surface" aria-label="校准样本列表">
             <div class="quality-section-heading"><h2>校准样本</h2><small>{{ visibleSamples.length }} / {{ sampleCount }}</small></div>
             <div class="judge-options">
               <button v-for="item in visibleSamples" :key="item.id" type="button" :aria-pressed="selectedId === item.id" :disabled="busy" @click="choose(item.id)">
                 <span class="judge-option-head"><b>{{ item.id }}</b><small>{{ batch.labels[item.id] ? '已标注' : '待标注' }}</small></span>
+                <small v-if="sampleScene(item)">{{ sampleScene(item) }} · {{ item.payload.evidence.length ? '附业务记录' : '仅对话' }}</small>
                 <small v-if="batch.seal && batch.results[item.id]" :data-result="batch.results[item.id]!.status">{{ names[batch.results[item.id]!.status] }}</small>
                 <small v-else-if="batch.seal && evaluation?.sample_states[item.id]">{{ stateNames[evaluation.sample_states[item.id]!] }}</small>
                 <small v-if="batch.seal && sampleReasons(item.id).length" class="judge-reason">{{ reasonNames[sampleReasons(item.id)[0]!] }}</small>
@@ -274,15 +329,16 @@ onMounted(() => { void login() })
 
           <article v-if="sample" class="judge-detail quality-surface" aria-label="语义评价样本">
             <header class="judge-sample-title">
-              <h2>{{ sample.id }} <small>{{ sample.family_key }}</small></h2>
+              <h2>{{ sample.id }} <small>{{ sampleScene(sample) ?? sample.family_key }}</small></h2>
               <ElButton v-if="canLabel || canReview" class="ac-action" @click="focusLabelForm">{{ canLabel ? '填写标签' : '填写复核' }} <ArrowDown aria-hidden="true" /></ElButton>
             </header>
 
             <div class="judge-inspection" :class="{ 'with-form': canLabel || canReview }">
               <div class="judge-source-report" :key="sample.id">
+                <p v-if="source" class="judge-boundary">{{ source.agent_type }} · {{ source.target }} V{{ source.version }} · 运行 {{ source.run_id.slice(0, 8) }} · {{ source.case_key }} · 第 {{ source.repeat_no }} 次执行</p>
                 <div class="judge-dialogue-grid">
                   <section id="judge-source-dialogue" class="judge-source-target" tabindex="-1">
-                    <h3>用户请求 / 对话</h3><pre tabindex="0">{{ JSON.stringify(sample.payload.dialogue, null, 2) }}</pre><small>{{ sample.payload.dialogue_scope }}</small>
+                    <h3>用户请求 / 对话</h3><p>{{ dialogueText(sample.payload.dialogue) }}</p><small>{{ sample.payload.dialogue_scope === 'All provided turns; no omitted conversation' ? '本例已提供全部对话' : sample.payload.dialogue_scope }}</small>
                   </section>
                   <section id="judge-source-reply" class="judge-reply judge-source-target" tabindex="-1"><h3>待评回答</h3><p>{{ sample.payload.reply }}</p></section>
                 </div>
@@ -295,8 +351,9 @@ onMounted(() => { void login() })
                 <p v-if="citationNotice" role="status">{{ citationNotice }}</p>
                 <section class="judge-evidence" aria-label="评价依据">
                   <h3>给定证据</h3>
-                  <details v-for="(value, index) in sample.payload.evidence" :id="'judge-source-evidence-' + index" :key="value.id" class="judge-source-target quality-disclosure" tabindex="-1" :open="canLabel && ['sql', 'sql-before', 'sql-after', 'independent-test-criteria'].includes(value.id)">
-                    <summary>{{ value.id }} · {{ value.kind }}</summary>
+                  <p v-if="!sample.payload.evidence.length">本条只提供对话和回答。没有附加记录，无法据此确认业务操作是否成功。</p>
+                  <details v-for="(value, index) in sample.payload.evidence" :id="'judge-source-evidence-' + index" :key="value.id" class="judge-source-target quality-disclosure" tabindex="-1" :open="value.kind === 'controlled_observation' || canLabel && ['sql', 'sql-before', 'sql-after', 'independent-test-criteria'].includes(value.id)">
+                    <summary>{{ value.kind === 'execution_after_snapshot' ? '执行后业务快照 · ' + value.id : value.kind === 'controlled_observation' ? '业务记录 · ' + value.id : value.id + ' · ' + value.kind }}</summary>
                     <pre tabindex="0">{{ typeof value.content === 'string' ? value.content : JSON.stringify(value.content, null, 2) }}</pre>
                   </details>
                 </section>
@@ -375,7 +432,27 @@ onMounted(() => { void login() })
 .judge-error details { margin-top: 7px; }
 .judge-boundary { margin: 10px 0; padding: 9px 11px; border: 1px solid var(--ac-border); border-radius: 9px; background: var(--ac-surface-soft); color: var(--ac-muted); font-size: 12px; line-height: 1.7; }
 .judge-read-only { border-inline-start: 3px solid var(--ac-link); background: var(--ac-glass-face); }
-.judge-metrics .word { font-size: clamp(17px, 2vw, 22px); }
+.judge-purpose { margin: 4px 0 0; color: var(--ac-muted); font-size: 13px; line-height: 1.6; }
+.batch-path { padding: 14px 18px; margin: 12px 0; }
+.path-head, .path-steps strong { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+.path-head h2 { font-size: 17px; margin: 0; }
+.path-head small { margin-left: 6px; font-weight: 400; }
+.batch-path small, .batch-boundary { color: var(--ac-muted); font-size: 12px; line-height: 1.65; }
+.path-steps { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 22px; margin-top: 14px; }
+.path-steps strong { color: var(--ac-text); font-size: 14px; }
+.path-steps strong span { color: var(--ac-ink); font-size: 15px; font-variant-numeric: tabular-nums; }
+.path-steps .current span { padding-inline: 7px; border-radius: 6px; background: var(--ac-glass-sky); }
+.path-steps progress, .empty-track { display: block; width: 100%; height: 6px; border: 0; border-radius: 6px; margin: 8px 0; appearance: none; background: var(--ac-border); }
+.path-steps progress::-webkit-progress-bar { background: var(--ac-border); border-radius: 6px; }
+.path-steps progress::-webkit-progress-value { background: var(--ac-link); border-radius: 6px; }
+.path-steps progress::-moz-progress-bar { background: var(--ac-link); border-radius: 6px; }
+.batch-boundary { margin: 12px 0 0; padding-top: 10px; border-top: 1px solid var(--ac-border); }
+.judge-workbench { scroll-margin-top: 84px; }
+@media (max-width: 760px) {
+  .batch-path { padding: 12px; }
+  .path-steps { grid-template-columns: 1fr; gap: 12px; }
+  .path-steps progress, .empty-track { margin: 5px 0 2px; }
+}
 .seal-controls, .judge-evaluation {
   display: grid;
   gap: 8px;
@@ -440,7 +517,7 @@ onMounted(() => { void login() })
 .judge-detail h3 { margin: 0 0 6px; font-size: 14px; }
 .judge-source-target, .judge-label-form h3 { scroll-margin-top: 86px; }
 .judge-source-target:focus-visible, .judge-label-form h3:focus-visible { outline: 2px solid var(--ac-link); }
-.judge-reply p { white-space: pre-wrap; font-size: 13px; line-height: 1.75; }
+.judge-dialogue-grid p { white-space: pre-wrap; font-size: 13px; line-height: 1.75; }
 .judge-evidence, .judge-human { margin-top: 9px; }
 .judge-human p { margin: 5px 0; font-size: 13px; line-height: 1.65; }
 .judge-evidence details { margin-top: 6px; }

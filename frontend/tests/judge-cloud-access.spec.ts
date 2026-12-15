@@ -44,7 +44,7 @@ for (const [width, dark] of [[1440, false], [390, true]] as const) test(`unavail
   const state = await setup(page, 'denied')
   await expect(page.getByRole('button', { name: '运行 AI 评价（2条）' })).toBeDisabled()
   await expect(page.getByRole('status')).toContainText('授权未匹配')
-  await expect(page.locator('.judge-metrics').getByText('—', { exact: true })).toBeVisible()
+  await expect(page.getByLabel('校准批次进度')).toContainText('待评价')
   await page.getByText('运行条件详情', { exact: true }).focus()
   await page.keyboard.press('Enter')
   await expect(page.getByText('judge_task_authorization', { exact: true })).toBeVisible()
@@ -69,7 +69,8 @@ test('explicit evaluation proceeds sequentially and never repeats returned sampl
   expect(state.writes.map(p => p.split('/').at(-2))).toEqual(['B001', 'B002'])
   await page.getByRole('button', { name: '刷新记录' }).click()
   expect(state.writes).toHaveLength(2)
-  await expect(page.getByRole('button', { name: '继续 AI 评价（0条）' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: /AI 评价/ })).toHaveCount(0)
+  await expect(page.getByRole('status')).toContainText('本批评价已返回')
   expect(state.errors).toEqual([])
 })
 

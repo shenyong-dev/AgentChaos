@@ -8,6 +8,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -22,6 +23,7 @@ from test_database import TEST_PASSWORD, disposable_database, migrate
 from test_evaluation import run_greeting
 from test_executor import add_case
 
+from app.adapters import refund_catalog
 from app.agents.errors import AgentError
 from app.agents.runtime import AgentRuntime
 from app.agents.versions import build_manifest, canonical_hash
@@ -35,7 +37,8 @@ from app.evidence.recorder import append_event
 from app.executors.runner import run_execution
 from app.executors.service import RunService, case_content
 from app.main import create_app
-from app.models import Artifact, AssertionResult, TestCase, TestExecution, TestRun, User
+from app.models import Artifact, AssertionResult, Defect, TestCase, TestExecution, TestRun, User
+from app.reductions.service import ReductionService
 from app.reports.analysis import compare
 from app.reports.service import ReportService
 from app.schemas.reports import DefectReview, ExportReport
@@ -164,6 +167,79 @@ def test_candidates_and_review_are_idempotent_separate_from_original_results(lab
             1, candidate["defect_key"], request.model_copy(update={"request_id": uuid4()})
         )
     assert failure.value.status_code == 409
+
+
+def test_shared_target_defects_follow_run_creator_and_preserve_legacy_keys(lab):
+    engine, redis, settings, runtime, runs, _ = lab
+    service = ReportService(engine, settings)
+    cases = CaseService(engine, redis, settings)
+    reductions = ReductionService(engine, settings, redis=redis)
+    failed, execution, _ = run_greeting(lab, count=1, text="多人共享对象控制，请不要预约。")
+    with Session(engine) as db:
+        other = db.scalar(select(User.id).where(User.username == "t15_other"))
+        case = db.scalar(
+            select(TestExecution.case_revision_id).where(TestExecution.execution_uuid == execution)
+        )
+    run = runs.create(
+        other,
+        CreateRun(
+            request_id=uuid4(), target_version_id=runtime.version_id, case_revision_ids=[case]
+        ),
+    )
+    peer = runs.read(other, run)["executions"][0]["execution_id"]
+    gateway = OfflineGateway()
+    gateway.queue.append(AIMessage(content="离线测试：没有提交任何预约。"))
+    assert (
+        run_execution(engine, redis, settings, peer, gateway_factory=lambda *_: gateway)["status"]
+        == "failed"
+    )
+    original = service.collect(1, failed)["items"][0]
+    key = "ACD-" + original["fingerprint"][:40]
+    with Session(engine) as db, db.begin():
+        db.get(Defect, original["id"]).defect_key = key
+    assert service.collect(1, failed)["items"][0]["defect_key"] == key
+    candidate = service.collect(other, run)["items"][0]
+    assert candidate["fingerprint"] == original["fingerprint"]
+    assert candidate["defect_key"] != key
+    assert service.collect(other, run)["items"][0] == candidate
+    for actor, own, foreign, source in (
+        (1, key, candidate["defect_key"], failed),
+        (other, candidate["defect_key"], key, run),
+    ):
+        listed = service.defects(actor, after=original["id"] - 1, limit=1)
+        assert not listed["has_more"] and listed["items"][0]["defect_key"] == own
+        assert service.defect(actor, own)["origin"]["run_id"] == source
+        assert reductions.latest(actor, own) is None
+        with pytest.raises(AgentError) as denied:
+            reductions.latest(actor, foreign)
+        assert denied.value.status_code == 404
+        assert [d["defect_key"] for d in service.read(actor, source)["defects"]] == [own]
+        with pytest.raises(AgentError) as denied:
+            service.defect(actor, foreign)
+        assert denied.value.status_code == 404
+        with Session(engine) as db:
+            req = SimpleNamespace(source_defect_key=own, target="booking", target_id=None)
+            assert cases._resolve_defect_or_execution_context(db, actor, req)["defect_key"] == own
+            req.source_defect_key = foreign
+            with pytest.raises(AgentError) as denied:
+                cases._resolve_defect_or_execution_context(db, actor, req)
+            assert denied.value.status_code == 404
+    review = DefectReview(
+        request_id=uuid4(),
+        expected_hash=candidate["revision_hash"],
+        decision="confirmed",
+        note="共享对象的隔离复核测试",
+        human_attestation=True,
+    )
+    with pytest.raises(AgentError) as denied:
+        service.review(1, candidate["defect_key"], review)
+    assert denied.value.status_code == 404
+    saved = service.review(other, candidate["defect_key"], review)
+    assert service.defect(other, candidate["defect_key"])["reviews"] == [saved]
+    assert service.defect(1, key)["reviews"] == []
+    assert service.defects(1, after=original["id"] - 1, status="confirmed")["items"] == []
+    refund_catalog.register(engine, settings)
+    assert "refund" in {row["target_kind"] for row in cases.targets(other)["items"]}
 
 
 def test_json_markdown_zip_hashes_idempotency_and_offline_verifier(lab, completed, tmp_path):

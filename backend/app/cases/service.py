@@ -20,6 +20,7 @@ from app.agents.versions import canonical_hash
 from app.cases import dynamic, evidence, refund
 from app.cases.budget import GenerationBudget
 from app.cases.validation import check, templates
+from app.core.member_targets import accessible_target_filter, owned_defects
 from app.core.model_routing import is_deepseek_base_url, resolve_role_model
 from app.core.passwords import verify_password
 from app.core.roles import permits
@@ -671,9 +672,7 @@ class CaseService:
     def _resolve_defect_or_execution_context(self, session, owner: int, request) -> dict | None:
         if request.source_defect_key:
             row = session.scalar(
-                select(Defect)
-                .join(Target)
-                .where(Defect.defect_key == request.source_defect_key, Target.owner_id == owner)
+                owned_defects(owner).where(Defect.defect_key == request.source_defect_key)
             )
             if row is None:
                 raise AgentError("defect_not_found", "找不到当前账号可访问的缺陷记录。", 404)
@@ -714,7 +713,7 @@ class CaseService:
 
     def targets(self, owner: int) -> dict:
         with Session(self.engine) as session:
-            self.role(session, owner)
+            actor = self.role(session, owner)
             items = [
                 {
                     "target_kind": "booking",
@@ -731,7 +730,7 @@ class CaseService:
                 session.scalar(
                     select(Target.id)
                     .where(
-                        Target.owner_id == owner,
+                        accessible_target_filter(actor),
                         Target.adapter_type == "reference_refund",
                         Target.archived_at.is_(None),
                     )
@@ -809,7 +808,7 @@ class CaseService:
                     else None
                 )
                 with Session(self.engine) as session:
-                    self.role(session, owner, "operator")
+                    actor = self.role(session, owner, "operator")
                     existing = session.scalar(
                         select(Artifact).where(
                             Artifact.kind == "casegen_request",
@@ -850,7 +849,7 @@ class CaseService:
                     if request.target == "refund" and not session.scalar(
                         select(Target.id)
                         .where(
-                            Target.owner_id == owner,
+                            accessible_target_filter(actor),
                             Target.adapter_type == "reference_refund",
                             Target.archived_at.is_(None),
                         )

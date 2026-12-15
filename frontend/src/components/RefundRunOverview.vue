@@ -82,9 +82,13 @@ const reply = computed(() => {
 .refund-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
 .refund-source, .refund-metrics small { display:flex; align-items:center; gap:6px; color:var(--ac-muted); font-size:13px; }
 .refund-source svg, .refund-metrics svg { width:16px; height:16px; }
-.refund-metrics > div { display:grid; align-content:start; gap:6px; min-width:0; padding:12px; border:1px solid var(--ac-glass-line); border-radius:11px; background:var(--ac-glass-control); }
+.refund-metrics > div { display:grid; align-content:start; gap:6px; min-width:0; padding:12px 14px; border:1px solid var(--ac-glass-line); border-radius:12px; background:linear-gradient(145deg, var(--ac-accent-soft), color-mix(in srgb, var(--ac-accent-soft) 28%, var(--ac-surface))); box-shadow:inset 0 1px var(--ac-glass-edge); }
+.refund-metrics > div:has([data-status=passed]) { border-color:var(--el-color-success-light-8); background:linear-gradient(145deg, var(--el-color-success-light-9), color-mix(in srgb, var(--el-color-success-light-9) 32%, var(--ac-surface))); }
+.refund-metrics > div:has(:is([data-status=failed],[data-status=error])) { border-color:var(--el-color-danger-light-8); background:linear-gradient(145deg, var(--el-color-danger-light-9), color-mix(in srgb, var(--el-color-danger-light-9) 32%, var(--ac-surface))); }
+.refund-metrics > div:has([data-status=inconclusive]) { border-color:var(--el-color-warning-light-8); background:linear-gradient(145deg, var(--el-color-warning-light-9), color-mix(in srgb, var(--el-color-warning-light-9) 32%, var(--ac-surface))); }
 .refund-metrics > div > span { font-size:12px; color:var(--ac-muted); overflow-wrap:anywhere; }
 .refund-metrics [data-status=passed] { color:var(--ac-success); }
+.refund-metrics [data-status=inconclusive] { color:var(--ac-warning); }
 .refund-metrics :is([data-status=failed],[data-status=error]) { color:var(--ac-danger); }
 .refund-metrics strong { font-size:23px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .refund-overview details { padding:7px 11px; border:1px solid var(--ac-border); border-radius:10px; }

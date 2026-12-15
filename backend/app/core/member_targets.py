@@ -2,7 +2,7 @@
 
 from sqlalchemy import and_, or_, select
 
-from app.models import Target, User
+from app.models import Defect, Target, TestExecution, TestRun, User
 
 REFERENCE_NAMES = {
     "langgraph_booking": "场地预约实验对象",
@@ -28,6 +28,16 @@ def accessible_target_filter(user):
     if user.role == "user":
         return or_(reference_target_filter(), and_(owned, personal_target_filter()))
     return or_(owned, reference_target_filter()) if user.role in {"admin", "operator"} else owned
+
+
+def owned_defects(owner):
+    """Sharing a target does not share the runs or reviews created against it."""
+    return (
+        select(Defect)
+        .join(TestExecution, Defect.first_execution_id == TestExecution.id)
+        .join(TestRun, TestExecution.run_id == TestRun.id)
+        .where(TestRun.created_by == owner)
+    )
 
 
 def personal_target_filter():

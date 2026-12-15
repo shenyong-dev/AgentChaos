@@ -5,6 +5,7 @@ import ReductionPanel from '../components/ReductionPanel.vue'
 import FaultPairComparison from '../components/FaultPairComparison.vue'
 import ExternalFaultComparison from '../components/ExternalFaultComparison.vue'
 import ComparisonValues from '../components/ComparisonValues.vue'
+import PairedEvidence from '../components/PairedEvidence.vue'
 import SampleBreakdownBar from '../components/SampleBreakdownBar.vue'
 import ReportTrends from '../components/ReportTrends.vue'
 import VersionChanges from '../components/VersionChanges.vue'
@@ -49,10 +50,13 @@ const comparisonMode = ref<'version' | 'fault'>(route.query.mode === 'fault' ? '
 const faultPair = computed(() => faultComparison.value ?? externalFaultComparison.value)
 const runs = ref<RunRow[]>([]), versions = ref<VersionRow[]>([])
 const report = ref<RunReport>(), comparison = ref<RunComparison>(), exports = ref<ReportExport[]>([])
+const pairedEvidence = ref<InstanceType<typeof PairedEvidence>>()
 useGuideSelection(() => view.value === 'report' && report.value ? { kind: 'run', id: report.value.run.run_id } : view.value === 'compare' && selectedRun.value ? { kind: 'run', id: selectedRun.value } : undefined)
 useCopilotComparison(() => view.value === 'compare' && selectedRun.value && rightRun.value ? rightRun.value : undefined)
 const defects = ref<Defect[]>([]), defectCursor = ref<number | null>(null), defectStatus = ref('')
 const selectedDefect = ref<Defect>(), busy = ref(false), error = ref(''), notice = ref('')
+watch([view, workspace.authorization], () => { error.value = ''; notice.value = '' })
+watch(error, message => { if (message) notice.value = '' })
 const reviewOpen = ref(false), decision = ref('confirmed'), severity = ref('medium'), note = ref(''), attestation = ref(false)
 const fixedVersion = ref<number>(), verificationRun = ref(''), verificationReport = ref<RunReport>(), verificationExecution = ref('')
 const previewReview = ref<Record<string, unknown>>(), expiresHours = ref(24)
@@ -205,6 +209,7 @@ async function compareRuns() {
   })
 }
 async function openDefect(value: Pick<Defect, 'defect_key'>, event?: MouseEvent) {
+  notice.value = ''
   defectTrigger = event?.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
   const sequence = ++defectSequence
   assessmentSequence++; assessment.value = undefined; assessmentError.value = ''
@@ -248,7 +253,10 @@ async function saveReview() {
   const generation = epoch, key = selectedDefect.value?.defect_key, body = previewReview.value
   if (!key || !body) return
   await perform(async (auth, valid) => { await workspacePost(`/defects/${key}/reviews`, body, auth); if (valid()) { reviewOpen.value = false; notice.value = '人工复核已另存。原规则、AI结果和业务事实保持原记录。' } })
-  if (generation === epoch && !reviewOpen.value && workspace.authorization.value) { await loadDefects(); if (selectedRun.value) await loadReport() }
+  if (generation !== epoch || reviewOpen.value || !workspace.authorization.value) return
+  report.value = undefined
+  await loadDefects()
+  if (generation === epoch && view.value === 'report' && selectedRun.value && !error.value) await loadReport()
 }
 function tab(value: string) {
   if (value === 'research') { void router.push('/reports/research'); return }
@@ -290,7 +298,7 @@ watch(workspace.authorization, async auth => {
   })
   if (epoch !== generation || workspace.authorization.value !== auth) return
   if (!selectedRun.value) selectedRun.value = runs.value.find(item => ['completed','cancelled','failed'].includes(item.status))?.run_id ?? ''
-  if (selectedRun.value) await loadReport()
+  if (selectedRun.value && view.value !== 'defects') await loadReport()
   if (epoch !== generation || workspace.authorization.value !== auth) return
   if (previousComparison?.opened && view.value === 'compare' && previousComparison.peer === rightRun.value &&
       previousComparison.mode === comparisonMode.value) await compareRuns()
@@ -298,7 +306,12 @@ watch(workspace.authorization, async auth => {
   await loadDefects()
   if (generation === epoch && workspace.authorization.value === auth && typeof route.query.defect === 'string') await openDefect({defect_key:route.query.defect})
 }, { immediate: true })
-watch(() => route.query.run, value => { if (value && value !== selectedRun.value) { selectedRun.value = String(value); if (workspace.authorization.value) void loadReport() } })
+watch([() => route.query.run, view], ([value, current], [, previous]) => {
+  const changed = Boolean(value && value !== selectedRun.value)
+  if (changed) selectedRun.value = String(value)
+  if (current === 'defects' || !workspace.authorization.value) return
+  if (changed || (previous === 'defects' && selectedRun.value !== report.value?.run.run_id)) void loadReport()
+})
 watch(() => route.query.peer, value => { if (typeof value === 'string') rightRun.value = value })
 watch(() => route.query.mode, value => { if (value === 'version' || value === 'fault') comparisonMode.value = value })
 watch(() => route.query.defect, value => { defectSequence++; reviewOpen.value = false; if (!basic.value && typeof value === 'string' && workspace.authorization.value) void openDefect({defect_key:value}) })
@@ -556,12 +569,17 @@ onBeforeUnmount(() => { epoch++; searchSequence++; defectSequence++; verificatio
                 <table class="workspace-table">
                   <thead><tr><th>用例 / 轮次</th><th>左侧规则结果</th><th>右侧规则结果</th><th>执行证据</th></tr></thead>
                   <tbody><tr v-for="item in comparison.paired_executions" :key="item.left_execution">
-                    <td>{{ item.case_key }} · 第 {{ item.repeat_no }} 轮</td><td>{{ names[item.left_rule] ?? item.left_rule }}</td><td>{{ names[item.right_rule] ?? item.right_rule }}</td>
-                    <td class="report-pair-actions"><RouterLink class="ac-action" :to="'/runs/' + comparison.left_run + '?view=assertions&execution=' + item.left_execution">左侧证据</RouterLink><RouterLink class="ac-action" :to="'/runs/' + comparison.right_run + '?view=assertions&execution=' + item.right_execution">右侧证据</RouterLink></td>
+                    <td>{{ item.case_key }} · 第 {{ item.repeat_no }} 轮</td>
+                    <td v-for="side in (['left','right'] as const)" :key="side" :data-rule="item[`${side}_rule`]">{{ names[item[`${side}_rule`]] ?? item[`${side}_rule`] }}</td>
+                    <td class="report-pair-actions">
+                      <button type="button" class="ac-action" aria-haspopup="dialog" @click="pairedEvidence?.show(item, 'left')">左侧证据</button>
+                      <button type="button" class="ac-action" aria-haspopup="dialog" @click="pairedEvidence?.show(item, 'right')">右侧证据</button>
+                    </td>
                   </tr></tbody>
                 </table>
               </div>
               <p v-else class="report-empty-executions">没有可配对的执行记录。</p>
+              <PairedEvidence ref="pairedEvidence" :comparison="comparison" :report="report" :labels="names" @recompare="compareRuns" />
             </section>
             <details class="report-details quality-disclosure">
               <summary>技术与审计详情（配对执行、排除项与目标版本变化）</summary>

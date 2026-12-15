@@ -11,6 +11,13 @@ from sqlalchemy.orm import Session
 
 from app.agents.errors import AgentError
 from app.api.booking import get_booking_engine, security
+from app.api.calibration_runs import RunBatchRequest, preview_run
+from app.api.calibration_templates import (
+    TemplateRequest,
+    create_from_template,
+    list_batches,
+    templates,
+)
 from app.core.config import get_settings
 from app.judging.assistant import DEFAULT_RUBRIC, assistant_authorization
 from app.judging.assistant.executions import AssistantExecutionService
@@ -152,9 +159,45 @@ def run_assistant_job_status(
     )
 
 
+@router.get("/calibration-runs/{run_id}")
+def preview_run_samples(
+    run_id: UUID, request: Request, user: Identity, service: Service,
+    cursor: Annotated[int, Query(ge=0)] = 0,
+) -> Envelope[dict]:
+    with Session(service.engine) as session:
+        service.role(session, user, "operator")
+        data = preview_run(session, service.settings, user, run_id, cursor)
+    return Envelope(data=data, request_id=request.state.request_id)
+
+
+@router.post("/calibration-runs", status_code=201)
+def create_run_batch(
+    body: RunBatchRequest, request: Request, user: Identity, service: Service
+) -> Envelope[dict]:
+    return Envelope(
+        data=create_from_template(service, user, body), request_id=request.state.request_id
+    )
+
+
+@router.get("/calibration-templates")
+def preview_templates(request: Request, user: Identity, service: Service) -> Envelope[dict]:
+    with Session(service.engine) as session:
+        service.role(session, user, "operator")
+    return Envelope(data=templates(), request_id=request.state.request_id)
+
+
+@router.post("/calibration-templates", status_code=201)
+def create_template_batch(
+    body: TemplateRequest, request: Request, user: Identity, service: Service
+) -> Envelope[dict]:
+    return Envelope(
+        data=create_from_template(service, user, body), request_id=request.state.request_id
+    )
+
+
 @router.get("/calibrations")
 def page(request: Request, user: Identity, service: Service) -> Envelope[list]:
-    return Envelope(data=service.page(user), request_id=request.state.request_id)
+    return Envelope(data=list_batches(service, user), request_id=request.state.request_id)
 
 
 @router.get("/executions/{execution}")

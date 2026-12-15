@@ -4,7 +4,7 @@ import { referenceTarget, reviewReasons } from '../src/judging-review'
 import { reviewBatchId, reviewFixture } from './judging-review-fixture'
 import { selectControl } from './select-control'
 
-const output = resolve(import.meta.dirname, '../../.local/platform-improvements-20261115-r2')
+const output = process.env.AC_E2E_EVIDENCE_DIR ?? resolve(import.meta.dirname, '../../.local/platform-improvements-20261115-r2')
 async function setup(page: Page, options: { sealed?: boolean; damaged?: boolean; role?: string } = {}) {
   const batch = reviewFixture(options.sealed ?? true), writes: { path: string; body: unknown }[] = [], errors: string[] = [], unexpected: string[] = []
   if (options.damaged) batch.results.D01.assessment.support.evidence_refs = ['https://example.invalid/foreign', 'unavailable']
@@ -103,6 +103,8 @@ test('review remains an explicit append-only action with original hashes, never 
     await selectControl(page, page.getByRole('combobox', { name: label!, exact: true }), { label: option! })
   }
   await page.getByRole('textbox', { name: '依据说明', exact: true }).fill('明确机械写入控制，验证追加原哈希，不是人审。')
+  await page.getByRole('button', { name: '查看待复核样本' }).click()
+  await expect(page.getByRole('textbox', { name: '依据说明', exact: true })).toHaveValue('明确机械写入控制，验证追加原哈希，不是人审。')
   await page.getByRole('button', { name: '保存人工复核', exact: true }).click()
   expect(state.writes).toHaveLength(1)
   expect(state.writes[0]!.path).toMatch(/D01\/review$/)

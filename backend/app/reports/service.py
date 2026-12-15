@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.agents.errors import AgentError
 from app.agents.versions import canonical_hash
 from app.core.config import PROJECT_ROOT
+from app.core.member_targets import owned_defects
 from app.db.engine import read_session
 from app.evaluation.service import evidence_from_events, input_hash, load_evidence
 from app.evidence.reader import item as event_item
@@ -115,14 +116,11 @@ class ReportService:
         self.directory = ROOT / hashlib.sha256(engine.url.database.encode()).hexdigest()[:12]
 
     def _owned_defect(self, session, owner, key, *, lock=False):
-        query = (
-            select(Defect).join(Target).where(Defect.defect_key == key, Target.owner_id == owner)
-        )
+        query = owned_defects(owner).where(Defect.defect_key == key)
         row = session.scalar(query.with_for_update() if lock else query)
         if row is None:
             raise AgentError("defect_not_found", "找不到缺陷。", 404)
         execution = session.get(TestExecution, row.first_execution_id)
-        RunService.owned_run(session, owner, session.get(TestRun, execution.run_id).run_uuid)
         return row, execution
 
     def _snapshot(
@@ -241,10 +239,7 @@ class ReportService:
         assertion_refs = {"assertion:" + str(row.id) for row in rows}
         defects = []
         for row in session.scalars(
-            select(Defect)
-            .where(Defect.target_id == target.id, Target.owner_id == owner)
-            .join(Target)
-            .order_by(Defect.id)
+            owned_defects(owner).where(Defect.target_id == target.id).order_by(Defect.id)
         ):
             if not assertion_refs.intersection(row.evidence_refs_json):
                 continue
@@ -519,8 +514,14 @@ class ReportService:
                         if result["verdict"] != "failed":
                             continue
                         fingerprint = candidate_fingerprint(report, execution, result)
-                        key = "ACD-" + fingerprint[:40]
-                        row = session.scalar(select(Defect).where(Defect.defect_key == key))
+                        # Preserve historical keys and keep the failure fingerprint comparable
+                        # across versions. Only the public identifier needs an account scope.
+                        target_id = report["target"]["target_id"]
+                        row = session.scalar(
+                            owned_defects(owner).where(
+                                Defect.target_id == target_id, Defect.fingerprint == fingerprint
+                            )
+                        )
                         refs = [
                             "assertion:" + str(result["id"]),
                             "execution:" + execution["execution_id"],
@@ -528,8 +529,8 @@ class ReportService:
                         ]
                         if row is None:
                             row = Defect(
-                                defect_key=key,
-                                target_id=report["target"]["target_id"],
+                                defect_key="ACD-" + canonical_hash([owner, fingerprint])[:40],
+                                target_id=target_id,
                                 first_execution_id=execution["database_execution_id"],
                                 category="rule_violation" if kind == "rule" else "ai_signal",
                                 severity="medium",
@@ -541,7 +542,6 @@ class ReportService:
                             session.add(row)
                             session.flush()
                         else:
-                            self._owned_defect(session, owner, key)
                             merged = list(dict.fromkeys([*row.evidence_refs_json, *refs]))
                             if merged != row.evidence_refs_json:
                                 row.evidence_refs_json = merged
@@ -556,7 +556,7 @@ class ReportService:
 
     def defects(self, owner, *, after=0, limit=20, status=None):
         with Session(self.engine) as session:
-            query = select(Defect).join(Target).where(Target.owner_id == owner, Defect.id > after)
+            query = owned_defects(owner).where(Defect.id > after)
             if status:
                 query = query.where(Defect.status == status)
             rows = list(session.scalars(query.order_by(Defect.id).limit(limit + 1)))
