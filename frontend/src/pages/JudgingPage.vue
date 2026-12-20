@@ -13,7 +13,7 @@ import { computed, nextTick, ref, watch, onBeforeUnmount, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElButton, ElInput, ElSelect, ElOption } from 'element-plus'
 import { ArrowDown, Plus, Refresh, Right } from '@element-plus/icons-vue'
-import { Copy } from '@lucide/vue'
+import { CheckCircle2, Copy } from '@lucide/vue'
 import { moduleIcons } from '../icons'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/input/style/css'
@@ -21,7 +21,8 @@ import { sessionFetch } from '../api/session'
 import { workspace } from '../api/workspace'
 import JudgmentComparison from '../components/JudgmentComparison.vue'
 import CalibrationPicker from '../components/CalibrationPicker.vue'
-import { scenes, sceneLabel, sampleScene, sourceOf, dialogueText, dialogueScope, evidenceTitle, type Dataset, type Scene, type ScientificStatus, type BatchScene, type BatchRequest } from '../calibration'
+import CalibrationDialogueView from '../components/CalibrationDialogueView.vue'
+import { scenes, sceneLabel, sampleScene, sourceOf, dialogueScope, evidenceTitle, type Dataset, type Scene, type ScientificStatus, type BatchScene, type BatchRequest } from '../calibration'
 import { calibrationBreakdown, reasonNames, referenceTarget, reviewReasons } from '../judging-review'
 import type { ReviewReason } from '../judging-review'
 
@@ -30,7 +31,7 @@ type AssistedReview = { recommendation: { execution_problem: string; support: st
 type Assessment = { label: string; confidence: number; reason: string; evidence_refs: string[] }
 type Result = { status: string; result_hash: string; reason?: string; assessment?: { support: Assessment; explanation: Assessment; suspected_cause?: string }; needs_review: boolean }
 type Protocol = { threshold: number; model: string; prompt_hash: string }
-type EvaluationAccess = { allowed: boolean; code: string; reason: string; completed: number; total: number; eligible_ids: string[]; unconfirmed_ids: string[]; sample_states: Record<string, 'pending' | 'unconfirmed' | 'returned' | 'error'>; authorization?: { scope: 'local_batch'; cap_microusd: number } }
+type EvaluationAccess = { allowed: boolean; code: string; reason: string; completed: number; total: number; eligible_ids: string[]; unconfirmed_ids: string[]; sample_states: Record<string, 'pending' | 'unconfirmed' | 'returned' | 'error'>; authorization?: { scope: 'local_batch'; cap_microusd: number }; can_approve_local?: boolean; local_cap_microusd?: number }
 type Batch = { batch_id: string; scientific?: ScientificStatus; frozen: { mode: string; dataset: Dataset; scene?: BatchScene; created_at: string; manifest: Protocol }; evaluation_protocol: Protocol | null; seal: { labels_hash: string; sealed_at: string } | null; labels: Record<string, Labels>; label_hashes: Record<string, string>; results: Record<string, Result>; reviews: Record<string, Labels>; statistics: { dimensions: Record<string, unknown>; failure_rate: number | null; needs_review: string[] }; pending_reviews: string[]; evaluation_access?: EvaluationAccess }
 
 const route = useRoute(), router = useRouter()
@@ -39,6 +40,7 @@ const returnExecution = computed(() => {
   return typeof id === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id) ? id : ''
 })
 const evaluateSection = ref<HTMLElement>()
+const sealSection = ref<HTMLElement>()
 const access = ref<{ role: string; username: string; judge_enabled: boolean; read_only?: boolean }>()
 const batches = ref<{ batch_id: string; created_at: string; scene?: BatchScene }[]>([]), batchId = ref(String(route.params.batchId ?? ''))
 const batch = ref<Batch>(), selectedId = ref(''), support = ref(''), explanation = ref(''), note = ref('')
@@ -106,6 +108,17 @@ const currentLabel = computed(() => batch.value?.labels[selectedId.value])
 const currentResult = computed(() => batch.value?.seal ? batch.value.results[selectedId.value] : undefined)
 const reviewed = computed(() => batch.value?.reviews[selectedId.value])
 const assisted = computed(() => (batch.value as (Batch & { assistant_reviews?: Record<string, AssistedReview> }) | undefined)?.assistant_reviews?.[selectedId.value])
+const labeledCount = computed(() => Object.keys(batch.value?.labels ?? {}).length)
+const allLabeled = computed(() => Boolean(batch.value && sampleCount.value > 0 && labeledCount.value === sampleCount.value))
+const allReviewsDone = computed(() => Boolean(batch.value && complete.value && batch.value.pending_reviews.length === 0))
+const showReviewsDoneBanner = computed(() => Boolean(
+  allReviewsDone.value && (readyForScientific.value || Object.keys(batch.value?.reviews ?? {}).length > 0),
+))
+function focusSealSection() {
+  sealSection.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  const box = sealSection.value?.querySelector('input[type="checkbox"]')
+  if (box instanceof HTMLElement) box.focus({ preventScroll: true })
+}
 const canLabel = computed(() => hasReviewRole(access.value?.role) && !access.value.read_only && !batch.value?.seal)
 const canReview = computed(() => hasReviewRole(access.value?.role) && !access.value.read_only && batch.value?.seal && currentResult.value && !reviewed.value)
 const executionOptions = [
@@ -277,11 +290,38 @@ async function saveLabel() {
   await act(async () => {
     await api(`/calibrations/${batchId.value}/samples/${selectedId.value}/${fullGold.value ? 'execution-label' : 'label'}`, { request_id: crypto.randomUUID(), sample_hash: sample.value!.sample_hash, support: support.value, explanation: explanation.value, ...(fullGold.value ? { execution_problem: executionProblem.value } : {}), note: note.value.trim() || '人工已逐项选择标签，未补充自由文本说明。' })
     clearDraft()
-    await load(); const next = batch.value!.frozen.dataset.samples.find(x => !batch.value!.labels[x.id]); if (next) choose(next.id)
-    notice.value = '人工标签已保存；尚未运行裁判。'
+    await load()
+    const next = batch.value!.frozen.dataset.samples.find(x => !batch.value!.labels[x.id])
+    if (next) {
+      choose(next.id)
+      notice.value = `人工标签已保存（已完成 ${labeledCount.value} / ${sampleCount.value} 条），已切换下一条待标注样本。`
+    } else {
+      notice.value = `全部 ${sampleCount.value} 条人工标注已完成！请前往上方「封存人工标签」勾选确认并封存。`
+      await nextTick()
+      focusSealSection()
+    }
   })
 }
 async function seal() { await act(async () => { await api(`/calibrations/${batchId.value}/seal`, { request_id: crypto.randomUUID(), dataset_hash: batch.value!.frozen.dataset.dataset_hash, independent_from_judge: true }); await load(); notice.value = `${sampleCount.value}条独立标签已封存，后续分歧复核会另存。` }) }
+const localCap = computed(() => {
+  const gate = evaluation.value
+  return gate?.can_approve_local && !gate.allowed && gate.local_cap_microusd && gate.local_cap_microusd > 0
+    ? gate.local_cap_microusd : undefined
+})
+async function approveLocalBatch() {
+  if (!batch.value?.seal || !localCap.value) return
+  const cap = localCap.value
+  const amount = (cap / 1_000_000).toFixed(2)
+  if (!window.confirm(`为本机批次 ${batchId.value.slice(0, 8)} 授权最多 $${amount}？授权不会调用模型，需另行点击运行。额度不可追加。`)) return
+  await act(async () => {
+    const updated = await api<Batch>(`/calibrations/${batchId.value}/local-approval`, {
+      labels_hash: batch.value!.seal!.labels_hash, confirmed: true, cap_microusd: cap,
+    })
+    if (!active) return
+    batch.value = updated
+    notice.value = `本机授权已生效，上限 $${amount}。点击「运行 AI 评价」才会调用模型。`
+  })
+}
 async function evaluateAll() {
   await act(async () => {
     const target = batchId.value
@@ -323,7 +363,16 @@ async function review() {
   await act(async () => {
     await api(`/calibrations/${batchId.value}/samples/${selectedId.value}/review`, { request_id: crypto.randomUUID(), support: support.value, explanation: explanation.value, note: note.value, original_label_hash: batch.value!.label_hashes[selectedId.value], ai_result_hash: currentResult.value!.result_hash })
     clearDraft()
-    await load(true); notice.value = '分歧复核已另存，独立标签与原AI结果没有改写。'
+    await load(true)
+    const remaining = batch.value?.pending_reviews ?? []
+    if (remaining.length) {
+      if (!remaining.includes(selectedId.value)) choose(remaining[0]!)
+      notice.value = `分歧复核已另存，还剩 ${remaining.length} 条待人工复核分歧。`
+    } else {
+      notice.value = readyForScientific.value
+        ? '全部待复核分歧已审核完成！本批已满足科研校准条件，可直接用于独立语义复核。'
+        : '全部待复核分歧已审核完成，原封存标签与 AI 结果保持不变。'
+    }
   })
 }
 function stepSample(delta: -1 | 1) {
@@ -436,8 +485,11 @@ onMounted(() => { void login() })
           <p v-else class="batch-boundary" role="note">{{ batch.frozen.dataset.boundary ?? '校准专用：10个来源家族、30条相关样本，含真实回复与明确受控衍生。以本页给出的证据判断；缺少SQL证据不等于SQL为0。此处不产生正式保留集成绩。' }}</p>
         </section>
 
-        <section v-if="canLabel" class="seal-controls quality-surface" aria-label="封存人工标签">
-          <div><h2>封存人工标签</h2><p>封存后保留原标签，后续复核单独保存。</p></div>
+        <section v-if="canLabel" ref="sealSection" class="seal-controls quality-surface" :class="{ 'is-ready': allLabeled && !unsaved }" aria-label="封存人工标签">
+          <div>
+            <h2>封存人工标签 <span v-if="allLabeled && !unsaved" class="judge-ready-badge">已全部标注，可封存</span></h2>
+            <p>{{ allLabeled ? `全部 ${sampleCount} 条样本已标注完成，勾选下方独立确认即可封存。` : '封存后保留原标签，后续复核单独保存。' }}</p>
+          </div>
           <p v-if="unsaved" role="status">有 {{ unsaved }} 条未保存，切换样本会保留草稿。请先保存或丢弃。</p>
           <label><input v-model="independent" type="checkbox" :disabled="busy" />我在未看到本批裁判结果时，逐条独立选择了{{ fullGold ? '三' : '两' }}项标签。</label>
           <ElButton type="primary" :disabled="busy || !!unsaved || !independent || Object.keys(batch.labels).length !== sampleCount" @click="seal">封存{{ sampleCount }}条人工标签</ElButton>
@@ -447,10 +499,20 @@ onMounted(() => { void login() })
         <section v-else-if="canOperate(access.role) && !access.read_only && batch.seal" ref="evaluateSection" class="judge-evaluation quality-surface" aria-label="运行 AI 评价">
           <div class="quality-section-heading">
             <h2>批次 AI 评价</h2>
-            <ElButton type="primary" :loading="evaluating" :disabled="busy || !access.judge_enabled || !evaluation?.allowed" aria-describedby="judge-paid-notice judge-run-state" @click="evaluateAll">{{ evaluationLabel }}</ElButton>
+            <div class="judge-eval-actions">
+              <ElButton
+                v-if="localCap"
+                type="primary"
+                :loading="busy && !evaluating"
+                :disabled="busy || evaluating"
+                @click="approveLocalBatch"
+              >授权本批评价（上限 ${{ (localCap / 1000000).toFixed(2) }}）</ElButton>
+              <ElButton type="primary" :loading="evaluating" :disabled="busy || !access.judge_enabled || !evaluation?.allowed" aria-describedby="judge-paid-notice judge-run-state" @click="evaluateAll">{{ evaluationLabel }}</ElButton>
+            </div>
           </div>
           <div id="judge-run-state" role="status" aria-live="polite">
             <span v-if="evaluating">正在评价 {{ currentEvaluating }} · 已返回 {{ Object.keys(batch.results).length }} / {{ sampleCount }}</span>
+            <span v-else-if="localCap">请先确认本批上限。授权不会发起模型调用，额度不可追加。</span>
             <span v-else-if="evaluationReason">{{ evaluationReason }}</span>
             <span v-else>{{ evaluation?.authorization?.scope === 'local_batch' ? '本批次已授权 · ' : '' }}可评价 {{ evaluation?.eligible_ids.length }} 条</span>
           </div>
@@ -482,6 +544,20 @@ onMounted(() => { void login() })
           <label class="judge-checkbox"><input v-model="pendingOnly" type="checkbox" />只看待人工复核</label>
           <ElButton class="ac-action" :disabled="busy || !visiblePending.length" @click="nextPending">下一条待复核 <Right aria-hidden="true" /></ElButton>
         </div>
+        <div v-if="showReviewsDoneBanner" class="judge-done-banner" role="status">
+          <div class="judge-done-copy">
+            <CheckCircle2 aria-hidden="true" />
+            <div>
+              <strong>本批人工复核已全部完成（0 条待复核）</strong>
+              <p>{{ readyForScientific ? '本批已满足科研校准全部条件，可直接带入独立语义复核使用。' : '全部样本标注、AI 评价与分歧复核均已完整记录。' }}</p>
+            </div>
+          </div>
+          <RouterLink
+            v-if="readyForScientific"
+            class="ac-action"
+            :to="{ path: returnExecution ? `/semantic/${returnExecution}` : '/semantic', query: { calibration: batch.batch_id } }"
+          >{{ returnExecution ? '返回原执行发起科研校准' : '用于独立语义复核' }} <Right aria-hidden="true" /></RouterLink>
+        </div>
         <p v-if="notice" class="judge-boundary" role="status">{{ notice }}</p>
 
         <div ref="workbench" class="judge-workbench" tabindex="-1">
@@ -497,7 +573,12 @@ onMounted(() => { void login() })
               </button>
             </div>
           </aside>
-          <p v-if="!visibleSamples.length" class="quality-empty judge-empty" role="status">当前筛选没有样本，请调整复核定位或取消待复核筛选。</p>
+          <div v-if="!visibleSamples.length && pendingOnly && !reasonFilter && allReviewsDone" class="quality-empty judge-empty judge-empty-done" role="status">
+            <strong>全部待复核分歧已审核完成</strong>
+            <p>当前没有剩余待人工复核样本。</p>
+            <ElButton class="ac-action" @click="pendingOnly = false">查看全部样本</ElButton>
+          </div>
+          <p v-else-if="!visibleSamples.length" class="quality-empty judge-empty" role="status">当前筛选没有样本，请调整复核定位或取消待复核筛选。</p>
 
           <article v-if="sample" class="judge-detail quality-surface" aria-label="语义评价样本">
             <header class="judge-sample-title">
@@ -508,12 +589,11 @@ onMounted(() => { void login() })
             <div class="judge-inspection" :class="{ 'with-form': canLabel || canReview }">
               <div class="judge-source-report" :key="sample.id">
                 <p v-if="source" class="judge-boundary">{{ source.agent_type }} · {{ source.target }} V{{ source.version }} · 运行 {{ source.run_id.slice(0, 8) }} · {{ source.case_key }} · 第 {{ source.repeat_no }} 次执行</p>
-                <div class="judge-dialogue-grid">
-                  <section id="judge-source-dialogue" class="judge-source-target" tabindex="-1">
-                    <h3>用户请求 / 对话</h3><p>{{ dialogueText(sample.payload.dialogue) }}</p><small>{{ dialogueScope(sample.payload.dialogue_scope) }}</small>
-                  </section>
-                  <section id="judge-source-reply" class="judge-reply judge-source-target" tabindex="-1"><h3>待评回答</h3><p>{{ sample.payload.reply }}</p></section>
-                </div>
+                <CalibrationDialogueView
+                  :dialogue="sample.payload.dialogue"
+                  :dialogue-scope-text="dialogueScope(sample.payload.dialogue_scope)"
+                  :reply="sample.payload.reply"
+                />
                 <div v-if="currentLabel && (!batch.seal || !currentResult)" class="judge-human" aria-label="原始人工标签">
                   <h3>原始人工标注</h3><p>支持性 {{ names[currentLabel.support] }} · 解释 {{ names[currentLabel.explanation] }}</p>
                   <p v-if="currentLabel.execution_problem">执行整体 {{ names[currentLabel.execution_problem] }}</p>
@@ -594,6 +674,11 @@ onMounted(() => { void login() })
                   <span>草稿仅在当前会话保留，刷新前请保存</span>
                   <button type="button" class="ac-action" :disabled="busy" @click="clearDraft(); choose(selectedId)">丢弃草稿</button>
                 </div>
+                <div v-if="canLabel && allLabeled" class="judge-form-done" role="status">
+                  <CheckCircle2 aria-hidden="true" />
+                  <span>全部 {{ sampleCount }} 条已标注完成，可直接封存。</span>
+                  <button type="button" class="ac-action" :disabled="busy" @click="focusSealSection">去封存</button>
+                </div>
                 <ElButton type="primary" native-type="submit" :disabled="!canSubmitForm">{{ canLabel ? '保存标签并下一条' : '保存人工复核' }}</ElButton>
               </form>
             </div>
@@ -634,7 +719,7 @@ onMounted(() => { void login() })
   .judge-toolbar > label { grid-column: 1/-1; }
 }
 .judge-filters { display: grid; justify-content: start; grid-template-columns: minmax(0, 560px) auto auto; }
-.path-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.path-head-actions, .judge-eval-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .judge-ready-badge {
   display: inline-flex; align-items: center; margin-left: 8px; padding: 2px 9px;
   border-radius: 999px; font-size: 11.5px; font-weight: 600;
@@ -781,6 +866,31 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--ac-mo
 .judge-label-form p { margin: 8px 0; font-size: 12px; line-height: 1.7; }
 .judge-label-form label { display: grid; gap: 5px; font-size: 13px; }
 .judge-label-form .el-button { justify-self: start; }
+.seal-controls.is-ready {
+  border-color: color-mix(in srgb, var(--ac-success) 45%, var(--ac-border));
+  background: color-mix(in srgb, var(--ac-success) 7%, var(--ac-surface));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ac-success) 12%, transparent);
+}
+.judge-done-banner {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px;
+  padding: 12px 15px; border-radius: 13px;
+  border: 1px solid color-mix(in srgb, var(--ac-success) 38%, var(--ac-border));
+  background: color-mix(in srgb, var(--ac-success) 9%, var(--ac-surface));
+}
+.judge-done-copy { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1 1 280px; }
+.judge-done-copy svg { width: 19px; height: 19px; flex: none; margin-top: 2px; color: var(--ac-success); }
+.judge-done-copy strong { display: block; font-size: 13.5px; color: var(--ac-ink); }
+.judge-done-copy p { margin: 2px 0 0; font-size: 12.5px; color: var(--ac-text); line-height: 1.55; }
+.judge-form-done {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
+  padding: 8px 10px; border-radius: 9px; font-size: 12px; color: var(--ac-success);
+  border: 1px solid color-mix(in srgb, var(--ac-success) 32%, var(--ac-border));
+  background: color-mix(in srgb, var(--ac-success) 9%, var(--ac-surface));
+}
+.judge-form-done svg { width: 15px; height: 15px; flex: none; }
+.judge-form-done .ac-action { margin-left: auto; min-height: 26px; padding: 2px 9px; font-size: 12px; }
+.judge-empty-done { display: grid; justify-items: start; gap: 8px; }
+.judge-empty-done p { margin: 0; font-size: 13px; color: var(--ac-muted); }
 .judge-statistics { margin-top: 12px; }
 @media (min-width: 1201px) {
   .judge-label-form { position: sticky; top: 76px; }

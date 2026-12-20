@@ -21,11 +21,18 @@ from app.api.calibration_templates import (
 from app.core.config import get_settings
 from app.judging.assistant import DEFAULT_RUBRIC, assistant_authorization
 from app.judging.assistant.executions import AssistantExecutionService
-from app.judging.budget import dev_open_judge
+from app.judging.budget import (
+    LOCAL_BATCH_CAP,
+    dev_open_judge,
+    local_batch_scope,
+)
+from app.judging.budget import authorization as judge_authorization
+from app.judging.engine import manifest as judge_manifest
 from app.judging.executions import ExecutionJudgeService
 from app.judging.service import JudgeService, load_dataset
 from app.schemas.common import Envelope, ErrorEnvelope
 from app.schemas.judging import (
+    ApproveLocalBatch,
     DisagreementReview,
     ExecutionJudgeRequest,
     ExecutionJudgeReview,
@@ -249,9 +256,68 @@ def create(body: RequestID, request: Request, user: Identity, service: Service) 
     return Envelope(data=service.create(user, body), request_id=request.state.request_id)
 
 
+def _attach_local_approval_hint(service: JudgeService, user: int, data: dict) -> dict:
+    access = data.get("evaluation_access")
+    seal = data.get("seal")
+    frozen = data.get("frozen") or {}
+    schema = (frozen.get("dataset") or {}).get("schema_version", "")
+    if (
+        not isinstance(access, dict)
+        or access.get("allowed")
+        or access.get("code") != "judge_task_authorization"
+        or not seal
+        or data.get("owner_id") != user
+        or data.get("results")
+        or not schema.startswith("T17B")
+        or frozen.get("mode") != "real_provider"
+        or not local_batch_scope(service.settings)
+        or not service.settings.deepseek_api_key.get_secret_value()
+    ):
+        return data
+    try:
+        with Session(service.engine) as session:
+            service.role(session, user, "operator")
+        judge_authorization(service.settings, schema, local_approval=True)
+    except AgentError:
+        return data
+    if not service._protocol_compatible(frozen.get("manifest"), judge_manifest(service.settings)):
+        return data
+    access["can_approve_local"] = True
+    access["local_cap_microusd"] = LOCAL_BATCH_CAP
+    return data
+
+
 @router.get("/calibrations/{batch}")
 def read(batch: UUID, request: Request, user: Identity, service: Service) -> Envelope[dict]:
-    return Envelope(data=service.read(user, batch), request_id=request.state.request_id)
+    data = _attach_local_approval_hint(service, user, service.read(user, batch))
+    return Envelope(data=data, request_id=request.state.request_id)
+
+
+@router.post("/calibrations/{batch}/local-approval")
+def approve_local_batch(
+    batch: UUID,
+    body: ApproveLocalBatch,
+    request: Request,
+    user: Identity,
+    service: Service,
+) -> Envelope[dict]:
+    if not local_batch_scope(service.settings):
+        raise AgentError("judge_local_only", "仅限本机开发环境授权。", 403)
+    if body.cap_microusd != LOCAL_BATCH_CAP:
+        raise AgentError("judge_cap_changed", "本批上限已变化，请刷新后核对。", 409)
+    current = service.read(user, batch)
+    if (current["seal"] or {}).get("labels_hash") != body.labels_hash:
+        raise AgentError("judge_approval_mismatch", "封存标签不匹配，请刷新后核对。", 409)
+    access = _attach_local_approval_hint(service, user, current)["evaluation_access"]
+    if not access.get("can_approve_local"):
+        if current["owner_id"] == user and (access.get("authorization") or {}).get(
+            "scope"
+        ) == "local_batch":
+            return Envelope(data=current, request_id=request.state.request_id)
+        raise AgentError("judge_local_unavailable", "此批次不满足本机授权条件。", 403)
+    service.approve_local_batch(user, batch, body.labels_hash)
+    data = _attach_local_approval_hint(service, user, service.read(user, batch))
+    return Envelope(data=data, request_id=request.state.request_id)
 
 
 @router.post("/calibrations/{batch}/samples/{sample}/label")

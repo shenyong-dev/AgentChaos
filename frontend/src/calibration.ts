@@ -62,6 +62,76 @@ export function evidenceTitle(item: Sample['payload']['evidence'][number]) {
   return label ? label + ' · ' + item.id : item.id + ' · ' + item.kind
 }
 
+export interface DialogueEntry {
+  id: string
+  role: 'user' | 'assistant' | 'raw'
+  turn?: number
+  text: string
+}
+
+export interface InlineSegment {
+  text: string
+  bold: boolean
+}
+
+export function parseInlineBold(line: string): InlineSegment[] {
+  const segments: InlineSegment[] = []
+  const pattern = /\*\*([^*\n]+?)\*\*/g
+  let last = 0
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(line)) !== null) {
+    if (match.index > last) segments.push({ text: line.slice(last, match.index), bold: false })
+    const inner = match[1]!.trim()
+    if (inner) segments.push({ text: inner, bold: true })
+    last = pattern.lastIndex
+  }
+  if (last < line.length) segments.push({ text: line.slice(last), bold: false })
+  return segments.length ? segments : [{ text: line, bold: false }]
+}
+
+export function parseDialogueEntries(value: unknown): DialogueEntry[] {
+  if (typeof value === 'string') {
+    return [{ id: 't1-user', role: 'user', turn: 1, text: value }]
+  }
+  if (Array.isArray(value) && value.length) {
+    const isTurnList = value.every((entry, i) =>
+      entry && typeof entry === 'object'
+      && (entry as { turn?: unknown }).turn === i + 1
+      && typeof (entry as { user?: unknown }).user === 'string'
+      && Object.keys(entry).every(key => ['turn', 'user', 'assistant'].includes(key))
+      && ((entry as { assistant?: unknown }).assistant === undefined || typeof (entry as { assistant?: unknown }).assistant === 'string'),
+    )
+    if (isTurnList) {
+      const rows: DialogueEntry[] = []
+      for (const entry of value as { turn: number; user: string; assistant?: string }[]) {
+        rows.push({ id: `t${entry.turn}-user`, role: 'user', turn: entry.turn, text: entry.user })
+        if (entry.assistant) {
+          rows.push({ id: `t${entry.turn}-assistant`, role: 'assistant', turn: entry.turn, text: entry.assistant })
+        }
+      }
+      return rows
+    }
+    const isRoleList = value.every(entry =>
+      entry && typeof entry === 'object'
+      && ['user', 'assistant'].includes(String((entry as { role?: unknown }).role))
+      && (typeof (entry as { text?: unknown }).text === 'string' || typeof (entry as { content?: unknown }).content === 'string'),
+    )
+    if (isRoleList) {
+      let turn = 0
+      return (value as { role: 'user' | 'assistant'; text?: string; content?: string }[]).map((entry, idx) => {
+        if (entry.role === 'user') turn++
+        return {
+          id: `r${idx}-${entry.role}`,
+          role: entry.role,
+          turn: turn || undefined,
+          text: entry.text ?? entry.content ?? '',
+        }
+      })
+    }
+  }
+  return [{ id: 'raw-dialogue', role: 'raw', text: JSON.stringify(value, null, 2) }]
+}
+
 export function dialogueText(value: unknown): string {
   if (typeof value === 'string') return value
   if (Array.isArray(value) && value.length === 1 && value[0]?.turn === 1 &&

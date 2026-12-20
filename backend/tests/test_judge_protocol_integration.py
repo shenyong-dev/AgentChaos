@@ -127,7 +127,35 @@ def test_local_approval_is_batch_bound_immutable_and_uses_its_own_budget(lab, mo
         assert svc.read(1, batch_id)["evaluation_access"]["code"] == "judge_task_authorization"
         with pytest.raises(AgentError, match="无法核对"):
             svc.approve_local_batch(1, batch_id, "d" * 64)
-        svc.approve_local_batch(1, batch_id, original["labels_hash"])
+        from fastapi.testclient import TestClient
+        from test_database import TEST_PASSWORD
+
+        from app.api.judging import get_judge_service
+        from app.main import create_app
+
+        app = create_app()
+        app.dependency_overrides[get_judge_service] = lambda: svc
+        path = f"/api/v1/judging/calibrations/{batch_id}"
+        owner = ("demo_operator", TEST_PASSWORD)
+        body = {"labels_hash": original["labels_hash"], "confirmed": True, "cap_microusd": 500_000}
+        with TestClient(app) as client:
+            def approve(payload, actor=owner):
+                return client.post(path + "/local-approval", auth=actor, json=payload)
+
+            cloud = settings.model_copy(update={"cloud_deployment_id": "a" * 32})
+            app.dependency_overrides[get_judge_service] = lambda: JudgeService(engine, redis, cloud)
+            assert approve(body).status_code == 403
+            assert not redis.exists(approved_key)
+            app.dependency_overrides[get_judge_service] = lambda: svc
+            access = client.get(path, auth=owner).json()["data"]["evaluation_access"]
+            assert access["can_approve_local"] and access["local_cap_microusd"] == 500_000
+            assert approve(body, ("demo_reviewer", TEST_PASSWORD)).status_code == 403
+            assert approve(body | {"confirmed": False}).status_code in (400, 422)
+            assert approve(body | {"cap_microusd": 1}).status_code == 409
+            assert approve(body | {"labels_hash": "d" * 64}).status_code == 409
+            assert not redis.exists(approved_key)
+            assert approve(body).json()["data"]["evaluation_access"]["allowed"]
+            assert approve(body).status_code == 200
         grant = redis.hgetall(approved_key)
         assert not invoked
         assert svc.read(1, batch_id)["evaluation_access"]["allowed"]

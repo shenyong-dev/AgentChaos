@@ -180,7 +180,8 @@ def test_budget_read_failure_is_unknown(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "mismatch", [None, "source_hash", "database_binding", "execution_hash", "queues", "no_reply"]
+    "mismatch",
+    [None, "source_hash", "database_binding", "execution_hash", "queues", "no_reply", "late_reply"],
 )
 def test_worker_checks_actual_binding_source_config_and_consumer_queue(monkeypatch, mismatch):
     s = settings()
@@ -191,14 +192,16 @@ def test_worker_checks_actual_binding_source_config_and_consumer_queue(monkeypat
         "execution_hash": "execution",
         "queues": [s.executor_queue],
     }
-    if mismatch not in (None, "no_reply"):
+    if mismatch not in (None, "no_reply", "late_reply"):
         response[mismatch] = "different"
     calls = []
 
     def broadcast(command, **kwargs):
         calls.append(command)
         assert kwargs == {"reply": True, "timeout": 2}
-        return [] if mismatch == "no_reply" else [{"worker": response}]
+        if mismatch == "no_reply" or (mismatch == "late_reply" and len(calls) == 1):
+            return []
+        return [{"worker": response}]
 
     app = SimpleNamespace(
         conf=SimpleNamespace(update=lambda **k: None),
@@ -211,9 +214,10 @@ def test_worker_checks_actual_binding_source_config_and_consumer_queue(monkeypat
     monkeypatch.setattr(r, "execution_fingerprint", lambda _: "execution")
     observed = r.worker_check(s)
     assert observed.status == (
-        "ready" if mismatch is None else "unknown" if mismatch == "no_reply" else "blocked"
+        "ready" if mismatch in (None, "late_reply")
+        else "unknown" if mismatch == "no_reply" else "blocked"
     )
-    assert calls == ["agentchaos_readiness"]
+    assert calls == ["agentchaos_readiness"] * (2 if mismatch in ("no_reply", "late_reply") else 1)
     assert "worker" not in observed.facts
 
 

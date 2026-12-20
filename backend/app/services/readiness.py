@@ -167,6 +167,10 @@ def worker_check(settings):
         finally:
             engine.dispose()
         replies = app.control.broadcast("agentchaos_readiness", reply=True, timeout=2)
+        # A cold worker can miss the first observation. Only repeat the read-only
+        # probe when nobody replied, never submit work or mask a mismatched reply.
+        if not replies:
+            replies = app.control.broadcast("agentchaos_readiness", reply=True, timeout=2)
         seen, matching, active, capacity = 0, 0, 0, 0
         modes = set()
         for envelope in replies or []:

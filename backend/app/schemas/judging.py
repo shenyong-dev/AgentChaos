@@ -141,3 +141,9 @@ class DisagreementReview(RequestID):
     note: str = Field(min_length=1, max_length=2000)
     original_label_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     ai_result_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ApproveLocalBatch(ContractModel):
+    confirmed: Literal[True]
+    cap_microusd: int = Field(gt=0, strict=True)
+    labels_hash: str = Field(pattern=r"^[0-9a-f]{64}$")

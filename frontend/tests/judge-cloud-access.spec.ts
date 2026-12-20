@@ -4,10 +4,10 @@ import { resolve } from 'node:path'
 const evidenceOutput = process.env.AC_E2E_EVIDENCE_DIR ?? resolve(import.meta.dirname, '../../.local/judge-cloud-fix-20261114')
 
 const bid = '00000000-0000-4000-8000-000000000014'
-type Mode = 'denied' | 'success' | 'unknown' | 'drift' | 'error' | 'partial'
+type Mode = 'local' | 'denied' | 'success' | 'unknown' | 'drift' | 'error' | 'partial'
 async function setup(page: Page, mode: Mode, role = 'operator') {
   const writes: string[] = [], errors: string[] = []
-  let reads = 0, attempted = false
+  let reads = 0, attempted = false, granted = false
   const results: Record<string, { status: string; result_hash: string; needs_review: boolean; reason?: string }> = {}
   if (mode === 'partial') results.B001 = { status: 'passed', result_hash: 'synthetic-control', needs_review: false }
   page.on('pageerror', e => errors.push(e.message))
@@ -24,11 +24,18 @@ async function setup(page: Page, mode: Mode, role = 'operator') {
       results[id] = { status: mode === 'error' && id === 'B001' ? 'error' : 'passed', result_hash: 'synthetic-control', needs_review: mode === 'error', reason: mode === 'error' ? 'synthetic_failure' : undefined }
       return reply(results[id])
     }
-    if (path.endsWith(`/calibrations/${bid}`)) {
+    const approval = path.endsWith(`/calibrations/${bid}/local-approval`)
+    if (approval) {
+      writes.push(path)
+      expect(request.method()).toBe('POST')
+      expect(request.postDataJSON()).toEqual({ labels_hash: 'synthetic', confirmed: true, cap_microusd: 500000 })
+      granted = true
+    }
+    if (approval || path.endsWith(`/calibrations/${bid}`)) {
       reads++
-      const ids = ['B001', 'B002'], denied = mode === 'denied' || (mode === 'drift' && reads > 1)
+      const ids = ['B001', 'B002'], denied = (mode === 'local' && !granted) || mode === 'denied' || (mode === 'drift' && reads > 1)
       const eligible = ids.filter(id => !results[id] && !(id === 'B001' && attempted))
-      return reply({ batch_id: bid, frozen: { mode: 'offline_double', dataset: { boundary: '明确的离线界面控制，不是真人标注或模型证据。', samples: ids.map(id => ({ id, family_key: 'offline-control', payload: { dialogue: ['UI control'], reply: '合成界面数据', dialogue_scope: 'offline', evidence: [] } })) } }, labels: Object.fromEntries(ids.map(id => [id, { support: 'supported', explanation: 'reasonable', reviewer_username: 'synthetic-reviewer', note: 'OFFLINE CONTROL ONLY' }])), label_hashes: {}, seal: { labels_hash: 'synthetic', sealed_at: '2026-11-14' }, results, reviews: {}, statistics: {}, pending_reviews: Object.keys(results).filter(id => results[id]!.needs_review), evaluation_access: { allowed: !denied && !attempted && eligible.length > 0 && role === 'operator', code: denied ? 'judge_task_authorization' : attempted ? 'judge_call_incomplete' : !eligible.length ? 'judge_batch_complete' : '', reason: denied ? '本批次的AI裁判授权未匹配，请联系维护者。' : attempted ? '有调用结果待核对，请刷新记录；未确认前暂停新调用。' : !eligible.length ? '本批评价已返回，请查看结果。' : '', completed: Object.keys(results).length, total: 2, eligible_ids: eligible, unconfirmed_ids: attempted ? ['B001'] : [], sample_states: Object.fromEntries(ids.map(id => [id, results[id] ? 'returned' : attempted && id === 'B001' ? 'unconfirmed' : 'pending'])) } })
+      return reply({ batch_id: bid, frozen: { mode: 'offline_double', dataset: { boundary: '明确的离线界面控制，不是真人标注或模型证据。', samples: ids.map(id => ({ id, family_key: 'offline-control', payload: { dialogue: ['UI control'], reply: '合成界面数据', dialogue_scope: 'offline', evidence: [] } })) } }, labels: Object.fromEntries(ids.map(id => [id, { support: 'supported', explanation: 'reasonable', reviewer_username: 'synthetic-reviewer', note: 'OFFLINE CONTROL ONLY' }])), label_hashes: {}, seal: { labels_hash: 'synthetic', sealed_at: '2026-11-14' }, results, reviews: {}, statistics: {}, pending_reviews: Object.keys(results).filter(id => results[id]!.needs_review), evaluation_access: { ...(mode === 'local' && !granted ? { can_approve_local: true, local_cap_microusd: 500000 } : {}), allowed: !denied && !attempted && eligible.length > 0 && role === 'operator', code: denied ? 'judge_task_authorization' : attempted ? 'judge_call_incomplete' : !eligible.length ? 'judge_batch_complete' : '', reason: denied ? '本批次的AI裁判授权未匹配，请联系维护者。' : attempted ? '有调用结果待核对，请刷新记录；未确认前暂停新调用。' : !eligible.length ? '本批评价已返回，请查看结果。' : '', completed: Object.keys(results).length, total: 2, eligible_ids: eligible, unconfirmed_ids: attempted ? ['B001'] : [], sample_states: Object.fromEntries(ids.map(id => [id, results[id] ? 'returned' : attempted && id === 'B001' ? 'unconfirmed' : 'pending'])) } })
     }
     if (request.method() !== 'GET') writes.push(path)
     return route.abort()
@@ -37,6 +44,23 @@ async function setup(page: Page, mode: Mode, role = 'operator') {
   await expect(page.getByLabel('校准样本列表').getByRole('button')).toHaveCount(2)
   return { writes, errors }
 }
+
+test('local batch approval can be cancelled and never starts evaluation', async ({ page }) => {
+  const { writes, errors } = await setup(page, 'local')
+  const approve = page.getByRole('button', { name: /授权本批评价.*0\.50/ })
+  const run = page.locator('button[aria-describedby~="judge-paid-notice"]')
+  await expect(run).toBeDisabled()
+  page.once('dialog', dialog => dialog.dismiss())
+  await approve.click()
+  expect(writes).toEqual([])
+  await expect(run).toBeDisabled()
+  page.once('dialog', dialog => dialog.accept())
+  await approve.click()
+  await expect(approve).toHaveCount(0)
+  await expect(run).toBeEnabled()
+  expect(writes).toEqual([`/api/v1/judging/calibrations/${bid}/local-approval`])
+  expect(errors).toEqual([])
+})
 
 for (const [width, dark] of [[1440, false], [390, true]] as const) test(`unavailable authorization is explained before paid action ${width}`, async ({ page }) => {
   await page.setViewportSize({ width, height: 950 })
