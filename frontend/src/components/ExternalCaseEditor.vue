@@ -222,7 +222,7 @@ legend { padding-inline: 6px; font-weight: 600; }
   color: var(--el-text-color-primary); background: var(--el-bg-color);
   border: 1px solid var(--ac-border); border-radius: 8px;
 }
-.external-case-editor :is(input, textarea):focus { outline: 2px solid var(--ac-link); outline-offset: -2px; }
+.external-case-editor :is(input:not([type=checkbox]), textarea, select):focus { outline: none; border-color: var(--ac-link); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-link) 18%, transparent); }
 textarea { display: block; resize: vertical; }
 .case-expectations { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .case-footer { justify-content: flex-end; }

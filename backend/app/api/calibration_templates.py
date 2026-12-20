@@ -13,14 +13,13 @@ from app.agents.versions import canonical_hash
 from app.api.calibration_runs import RunBatchRequest, run_dataset
 from app.core.config import PROJECT_ROOT
 from app.executors.control import advisory
-from app.judging.engine import manifest
-from app.judging.service import JudgeService, load_dataset
+from app.judging.service import JudgeService, batch_manifest, load_dataset
 from app.models import Artifact
 from app.schemas.judging import RequestID
 
 
 class TemplateRequest(RequestID):
-    scene: Literal["booking", "refund", "order", "mixed"]
+    scene: Literal["booking", "refund", "order", "mixed", "scientific"]
     dataset_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -102,7 +101,7 @@ def create_from_template(
             with Session(service.engine) as session:
                 dataset = run_dataset(session, service.settings, owner, body)
         else:
-            dataset = templates()[body.scene]
+            dataset = load_dataset("T12") if body.scene == "scientific" else templates()[body.scene]
             if dataset["dataset_hash"] != body.dataset_hash:
                 raise AgentError("judge_template_changed", "样本已更新，请重新打开预览核对。", 409)
         service._append(
@@ -113,7 +112,7 @@ def create_from_template(
                 "scene": body.scene,
                 "request_hash": request_hash,
                 "dataset": dataset,
-                "manifest": manifest(service.settings),
+                "manifest": batch_manifest(service.settings, dataset),
                 "created_at": datetime.now(UTC).isoformat(),
                 "mode": "offline_double" if service.gateway_factory else "real_provider",
             },

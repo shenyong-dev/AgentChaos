@@ -46,6 +46,7 @@ for (const { width, theme } of [
     if (path.endsWith(`/judging/executions/${execId}`) && req.method() === 'GET') {
       return ok({
         execution_id: execId,
+        adapter_type: 'langgraph_booking',
         items: judged
           ? [
               {

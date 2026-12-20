@@ -120,11 +120,18 @@ def cases(
     limit: Limit = 20,
     q: Search = "",
     category: Category | None = None,
+    target_version_id: Annotated[int | None, Query(ge=1)] = None,
     order: Literal["oldest", "newest"] = "oldest",
 ) -> Envelope[dict]:
     return Envelope(
         data=service.cases(
-            user, cursor=cursor, limit=limit, query=q, category=category, order=order
+            user,
+            cursor=cursor,
+            limit=limit,
+            query=q,
+            category=category,
+            target_version_id=target_version_id,
+            order=order,
         ),
         request_id=request.state.request_id,
     )

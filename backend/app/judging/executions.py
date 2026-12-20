@@ -16,11 +16,31 @@ from app.evaluation.service import EvaluationService, load_evidence
 from app.executors.control import advisory
 from app.judging import evidence
 from app.judging.budget import JudgeBudget
-from app.judging.engine import interpret, manifest
+from app.judging.engine import interpret
 from app.judging.protocol import messages as judge_messages
 from app.judging.protocol import parse_response
-from app.judging.service import JudgeService
-from app.models import Artifact, AssertionResult, KnowledgeDocument, TestExecution, TestRun
+from app.judging.service import JudgeService, scientific_status
+from app.models import (
+    Artifact,
+    AssertionResult,
+    KnowledgeDocument,
+    Target,
+    TargetVersion,
+    TestExecution,
+    TestRun,
+)
+
+
+def _execution_adapter(session, run):
+    # Booking snapshots omit adapter_type. Confirm against the bound version on
+    # both read and submission, and never infer booking from missing data alone.
+    adapter = session.scalar(
+        select(Target.adapter_type)
+        .join(TargetVersion, TargetVersion.target_id == Target.id)
+        .where(TargetVersion.id == run.target_version_id)
+    )
+    declared = run.manifest_json.get("adapter_type", adapter)
+    return adapter if adapter == declared else None
 
 
 def observed_payload(bundle, execution, run):
@@ -67,27 +87,19 @@ class ExecutionJudgeService:
             owner, request.calibration_batch_id
         )
         protocol = calibration.get("evaluation_protocol")
-        if not self.gateway_factory and calibration["frozen"]["mode"] != "real_provider":
-            raise AgentError(
-                "judge_real_calibration_required", "离线控制不能作为真实裁判校准依据。", 409
+        status = scientific_status(
+            calibration, self.settings, allow_control=bool(self.gateway_factory)
+        )
+        if not status["ready"]:
+            code = (
+                "judge_real_calibration_required"
+                if status["stage"] == "offline" else "judge_calibration_required"
             )
-        if (
-            not protocol
-            or protocol != manifest(self.settings)
-            or len(calibration["results"]) != 30
-            or calibration["pending_reviews"]
-            or not calibration["statistics"]["usable_assessments"]
-        ):
-            raise AgentError(
-                "judge_calibration_required", "需先完成同版本30条盲评及人工分歧复核。", 409
-            )
+            raise AgentError(code, status["reason"], 409)
         with advisory(self.engine, "judge-execution:" + str(identifier)):
             with Session(self.engine) as session, session.begin():
                 run, execution = EvaluationService.owned(session, owner, identifier, lock=True)
-                if (
-                    run.manifest_json.get("adapter_type", "langgraph_booking")
-                    != "langgraph_booking"
-                ):
+                if _execution_adapter(session, run) != "langgraph_booking":
                     raise AgentError(
                         "judge_domain_not_calibrated",
                         "预约裁判未针对此对象校准，请使用已声明规则与人工复核。",
@@ -309,6 +321,7 @@ class ExecutionJudgeService:
             )
             return {
                 "execution_id": str(identifier),
+                "adapter_type": _execution_adapter(s, run),
                 "items": results,
                 "human_reviews": [
                     evidence.read(x)

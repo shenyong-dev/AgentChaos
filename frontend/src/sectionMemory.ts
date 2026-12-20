@@ -5,7 +5,7 @@ import { accessible, navigationPath } from './navigation'
 
 // Only retain reading positions. Never replay create, copy, guide, or replay parameters.
 interface View {
-  list?: { term: string; filter: string; order: string; cursor: number; history: number[]; expanded: number[] }
+  list?: { term: string; filter: string; version?: string; order: string; cursor: number; history: number[]; expanded: number[] }
   comparison?: { peer: string; mode: 'version' | 'fault'; opened: boolean }
   service?: string
   version?: number

@@ -41,12 +41,16 @@ def values(page="library", kind=None, identifier=None, **extra):
 
 def test_catalog_covers_actual_routes_and_links_only_to_implemented_navigation():
     guide, _ = catalog()
-    actual = set(
-        re.findall(
-            r"path: '/([a-z]+)(?:/[^']*)?'",
-            (PROJECT_ROOT / "frontend/src/main.ts").read_text(encoding="utf-8"),
-        )
-    )
+    src = PROJECT_ROOT / "frontend/src"
+    routes = (src / "main.ts").read_text(encoding="utf-8")
+    navigation = (src / "navigation.ts").read_text(encoding="utf-8")
+    actual = set(re.findall(r"path: '/([a-z-]+)(?:/[^']*)?'", routes))
+    for key in re.findall(r"path: agentPages\.(\w+)\.path", routes):
+        path = re.search(rf"\b{key}: \{{ path: '/([a-z-]+)'", navigation)
+        assert path, key
+        actual.add(path[1])
+    # Admin and offline replay have no dedicated guide. Hosted uses the targets guide.
+    actual -= {"admin", "offline-demo", "hosted-agents"}
     assert set(guide["pages"]) == actual
     assert len(guide["terms"]) >= 15
     for page in guide["pages"].values():

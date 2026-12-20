@@ -12,7 +12,8 @@ export async function evidenceGet<T>(path: string, authorization: string, signal
   })
   if (!response.ok) {
     const body = await response.json().catch(() => undefined)
-    throw new Error(`${body?.error?.message ?? '读取失败，请核对运行归属和游标。'}（HTTP ${response.status}）`)
+    const message = body?.error?.message ?? '读取失败，请核对运行归属和游标。'
+    throw Object.assign(new Error(`${message}（HTTP ${response.status}）`), { status: response.status })
   }
   const body = await response.json()
   if (!body || !('data' in body)) throw new Error('证据响应格式不正确。')

@@ -58,7 +58,7 @@ const extraChunks = data.rows.reduce((total, row) => total + row.assessment.extr
 .retrieval-filters > label:first-child { display:grid; gap:6px; }
 .retrieval-filters > label:last-child { display:flex; align-items:center; gap:7px; min-height:38px; cursor:pointer; }
 .retrieval-filters select { width:220px; border:1px solid var(--ac-border); border-radius:8px; padding:9px; background:var(--ac-surface); color:var(--ac-text); font:inherit; }
-.retrieval-filters select:focus-visible { outline:2px solid var(--ac-link); outline-offset:2px; }
+.retrieval-filters select:focus-visible { outline: none; border-color: var(--ac-link); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-link) 18%, transparent); }
 .retrieval-layout { display:grid; grid-template-columns:minmax(180px, 245px) minmax(0,1fr); gap:12px; align-items:start; }
 .retrieval-queries { display:grid; gap:4px; padding:6px; max-height:590px; overflow:auto; }
 .retrieval-queries button {

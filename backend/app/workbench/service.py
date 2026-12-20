@@ -326,10 +326,62 @@ class WorkbenchService:
                 "current_config_hash": current,
             }
 
-    def cases(self, owner, *, cursor=0, limit=20, query="", category=None, order="oldest"):
+    def cases(
+        self,
+        owner,
+        *,
+        cursor=0,
+        limit=20,
+        query="",
+        category=None,
+        target_version_id=None,
+        order="oldest",
+    ):
         with Session(self.engine) as session:
-            self._identity(session, owner)
+            user = self._identity(session, owner)
             statement = self.visible_cases(session, owner)
+            if target_version_id is not None:
+                scope = (
+                    reference_target_filter()
+                    if user.role == "reviewer"
+                    else accessible_target_filter(user)
+                )
+                version_query = (
+                    select(Target.adapter_type)
+                    .join(TargetVersion, TargetVersion.target_id == Target.id)
+                    .where(TargetVersion.id == target_version_id, scope)
+                )
+                if user.role in {"user", "reviewer"}:
+                    version_query = version_query.where(Target.archived_at.is_(None))
+                adapter_type = session.scalar(version_query)
+                if adapter_type is None:
+                    return {
+                        "items": [],
+                        "has_more": False,
+                        "next_cursor": None,
+                        "boundary": "Approved development and owned personal cases only.",
+                    }
+                fixture_col = TestCase.fixture_json["fixture"].as_string()
+                adapter_col = TestCase.fixture_json["adapter_type"].as_string()
+                if adapter_type == "reference_refund":
+                    statement = statement.where(fixture_col == "refund-reference-v1")
+                elif is_hosted(adapter_type):
+                    statement = statement.where(
+                        fixture_col == HOSTED_FIXTURE, adapter_col == adapter_type
+                    )
+                elif is_external(adapter_type):
+                    statement = statement.where(
+                        fixture_col == "external-dialogue-v1", adapter_col == adapter_type
+                    )
+                else:
+                    statement = statement.where(
+                        or_(
+                            fixture_col.is_(None),
+                            ~fixture_col.in_(
+                                ("refund-reference-v1", "external-dialogue-v1", HOSTED_FIXTURE)
+                            ),
+                        )
+                    )
             if cursor:
                 statement = statement.where(
                     TestCase.id < cursor if order == "newest" else TestCase.id > cursor

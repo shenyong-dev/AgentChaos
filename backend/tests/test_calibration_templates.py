@@ -76,3 +76,56 @@ def test_template_preview_create_replay_and_seal(lab):
         )
         assert seal["dataset_hash"] == body["dataset_hash"]
         assert not gateway.calls
+
+
+def test_scientific_booking_preview_and_frozen_cohort(lab):
+    from test_judging import answer, service
+
+    from app.judging.service import scientific_status
+    from app.schemas.judging import RequestID
+
+    svc, gateway = service(lab, [answer() for _ in range(30)])
+    svc.dataset_task = "T17B"
+    app = create_app()
+    app.dependency_overrides[get_judge_service] = lambda: svc
+    path = "/api/v1/judging/calibration-templates"
+    with TestClient(app) as client:
+        operator = ("demo_operator", TEST_PASSWORD)
+        catalog = client.get(path, auth=operator).json()["data"]
+        assert len(catalog["booking"]["samples"]) == 12
+        cohort = catalog["scientific"]
+        assert len(cohort["samples"]) == 30
+        body = {
+            "scene": "scientific",
+            "request_id": str(uuid4()),
+            "dataset_hash": cohort["dataset_hash"],
+        }
+        wrong = body | {"dataset_hash": catalog["booking"]["dataset_hash"]}
+        assert client.post(path, json=wrong, auth=operator).status_code == 409
+        batch = client.post(path, json=body, auth=operator).json()["data"]
+        assert batch["frozen"]["dataset"] == load_dataset("T12")
+        assert batch["frozen"]["manifest"]["limits"]["calls"] == 30
+        assert not batch["labels"] and not gateway.calls
+        assert client.post(path, json=body, auth=operator).json()["data"] == batch
+    bid = batch["batch_id"]
+    label_all(svc, batch)
+    svc.seal(2, bid, SealLabels(
+        request_id=uuid4(), dataset_hash=body["dataset_hash"], independent_from_judge=True
+    ))
+    for sample in cohort["samples"]:
+        svc.evaluate(1, bid, sample["id"], RequestID(request_id=uuid4()))
+    detail = svc.read(1, bid)
+    assert len(gateway.calls) == len(detail["results"]) == 30
+    assert detail["scientific"]["stage"] == "offline"
+    assert not detail["scientific"]["ready"]
+    # Check the policy on in-memory copies only. No control becomes real evidence.
+    synthetic = detail | {"frozen": {**detail["frozen"], "mode": "real_provider"}}
+    def check(**fields):
+        return scientific_status(synthetic | fields, lab[2])["stage"]
+
+    assert check() == "ready"
+    assert check(seal=None) == "label"
+    assert check(results={}) == "evaluate"
+    assert check(pending_reviews=["J001"]) == "review"
+    assert check(evaluation_protocol={"version": "old"}) == "outdated"
+    assert check(statistics={"usable_assessments": 0}) == "unusable"

@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPConnection
 from http.server import HTTPServer
 from threading import Thread
 
@@ -195,6 +196,21 @@ def test_http_origin_token_body_guard_source_drift_and_expiry(context, monkeypat
             config, "start", step=0, familiarity="new", independent="yes"
         ).items()
     }
+    def rejected_status(origin, size=1):
+        # Check rejection before sending the body. Uploading during server
+        # shutdown of the connection can mask the response on Windows.
+        conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            conn.putrequest("POST", path)
+            if origin is not None:
+                conn.putheader("Origin", origin)
+            conn.putheader("Content-Type", "application/x-www-form-urlencoded")
+            conn.putheader("Content-Length", str(size))
+            conn.endheaders()
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
     try:
         with httpx.Client(
             base_url=base, follow_redirects=False, timeout=5, trust_env=False
@@ -204,18 +220,9 @@ def test_http_origin_token_body_guard_source_drift_and_expiry(context, monkeypat
             page = client.get(path)
             assert page.status_code == 200 and page.headers["Cache-Control"] == "no-store"
             assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
-            assert (
-                client.post(path, data=data, headers={"Origin": "http://evil.invalid"}).status_code
-                == 403
-            )
-            assert client.post(path, data=data).status_code == 403
-            assert client.post(path, data=data, headers={"Origin": "null"}).status_code == 403
-            assert (
-                client.post(
-                    path, content=b"x" * (c.MAX_FORM_BYTES + 1), headers={"Origin": base}
-                ).status_code
-                == 409
-            )
+            for origin in ("http://evil.invalid", None, "null"):
+                assert rejected_status(origin) == 403
+            assert rejected_status(base, c.MAX_FORM_BYTES + 1) == 409
             assert client.post(path, data=data, headers={"Origin": base}).status_code == 303
             unicode_answer = {
                 key: values[0]
@@ -227,7 +234,7 @@ def test_http_origin_token_body_guard_source_drift_and_expiry(context, monkeypat
             monkeypatch.setattr(c, "source_manifest", lambda: {"different-source": "2" * 64})
             assert client.get(path).status_code == 409
             original = (folder / "events.jsonl").read_bytes()
-            assert client.post(path, data=data, headers={"Origin": base}).status_code == 409
+            assert rejected_status(base) == 409
             assert (folder / "events.jsonl").read_bytes() == original
             config["expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
             assert client.get(path).status_code == 410

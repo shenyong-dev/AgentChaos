@@ -1066,8 +1066,10 @@ watch(historyView, async () => { await nextTick(); if (thread.value) thread.valu
   max-height: min(144px, calc(var(--assistant-viewport-height, 100dvh) * .21)) !important;
   resize: none; padding: 3px 4px; background: transparent; font-size: 16px; line-height: 1.55;
 }
-.copilot-input-shell :deep(.el-textarea__inner), .copilot-input-shell :deep(.el-textarea__inner:focus) {
-  background: transparent; box-shadow: none;
+.copilot-input-shell :deep(.el-textarea__inner),
+.copilot-input-shell :deep(.el-textarea__inner:focus),
+.copilot-input-shell :deep(.el-textarea__inner:focus-visible) {
+  background: transparent; box-shadow: none; outline: none;
 }
 .copilot-budget { display: flex; flex-wrap: wrap; align-items: center; gap: 0 9px; margin-top: 3px; color: var(--ac-muted); font-size: 11px; line-height: 1.5; }
 .copilot-budget .el-button { min-height: 24px; margin: 0; padding: 0; color: var(--ac-text); font-size: 11px; }

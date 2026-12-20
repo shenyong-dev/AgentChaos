@@ -358,6 +358,7 @@ def test_sealed_execution_retains_rule_ai_and_human_sources_without_business_sid
     provider.queue.append(AIMessage(content=json.dumps(answer())))
     judge = ExecutionJudgeService(engine, redis, settings, gateway_factory=lambda _: provider)
     request = ExecutionJudgeRequest(request_id=uuid4(), calibration_batch_id=bid)
+    assert judge.read(1, execution)["adapter_type"] == "langgraph_booking"
     result = judge.evaluate(1, execution, request)
     assert result["status"] == "passed" and len(provider.calls) == 1
     assert judge.evaluate(1, execution, request) == result and len(provider.calls) == 1

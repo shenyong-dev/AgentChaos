@@ -108,7 +108,7 @@ async function verify(register: boolean) {
   background: var(--el-bg-color); color: var(--el-text-color-primary);
   border: 1px solid var(--ac-border); border-radius: 8px; font: inherit; font-size: 14px;
 }
-.connection-fields :is(input, select):focus { outline: 2px solid var(--ac-link); outline-offset: -2px; }
+.connection-fields :is(input, select):focus { outline: none; border-color: var(--ac-link); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-link) 18%, transparent); }
 .connection-fields p { margin: 0; }
 .connection-endpoint { color: var(--ac-muted); font-size: 12px; overflow-wrap: anywhere; }
 .connection-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px; }

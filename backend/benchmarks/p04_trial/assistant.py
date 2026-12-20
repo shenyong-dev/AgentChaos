@@ -19,9 +19,14 @@ class PilotSources(SourceTools):
 
 
 class PaidService(CopilotService):
-    def run(self, owner, binding, record, body, question, tools, result, check):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Trial questions belong to the temporary participant session only.
+        self.store.enabled = False
+
+    def run(self, owner, record, body, question, tools, result, check, history, **options):
         result["mode"] = "ai"
-        return super().run(owner, binding, record, body, question, tools, result, check)
+        return super().run(owner, record, body, question, tools, result, check, history, **options)
 
 
 class Assistant:

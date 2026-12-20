@@ -14,9 +14,10 @@ from app.core.model_routing import resolve_role_model
 from app.evaluation.service import latest_rule_assertions
 from app.external.registry import is_external
 from app.hosted import is_hosted
+from app.hosted.service import frozen_retrieval
 from app.judging.budget import PROTOCOL_AUTHORIZATION, authorization
 from app.judging.engine import THRESHOLD
-from app.models import AssertionResult, KnowledgeDocument
+from app.models import AssertionResult, KnowledgeDocument, TargetVersion
 from app.schemas.judging import AssistantJudgment
 
 ASSISTANT_PROTOCOL_VERSION = "S04-assistant-v2"
@@ -387,20 +388,49 @@ def assistant_observed_payload(session, bundle, execution, run, settings) -> dic
             "content": _rule_facts(rule_rows[:20], settings),
         })
 
-    retrieval_docs = (
-        (run.manifest_json.get("target") or {}).get("retrieval", {}).get("documents") or []
-    )
-    if retrieval_docs:
-        docs = []
-        for item in retrieval_docs:
+    retrieval = (run.manifest_json.get("target") or {}).get("retrieval") or {}
+    unavailable = AgentError("judge_knowledge_unavailable", "冻结知识修订缺失或哈希不符。", 409)
+    if not isinstance(retrieval, dict):
+        raise unavailable
+    docs = []
+    if is_hosted(adapter) or retrieval.get("mode") == "hosted_inline_snippets":
+        version = session.get(TargetVersion, run.target_version_id)
+        kb = version.kb_manifest_json if version else None
+        snippets = kb.get("knowledge_snippets", []) if isinstance(kb, dict) else []
+        if not isinstance(snippets, list) or any(
+            not isinstance(row, dict)
+            or not all(
+                isinstance(row.get(k), str) and row[k].strip() for k in ("id", "title", "content")
+            )
+            for row in snippets
+        ):
+            raise unavailable
+        if snippets or retrieval.get("mode") == "hosted_inline_snippets":
+            if (
+                not snippets
+                or len({row["id"] for row in snippets}) != len(snippets)
+                or frozen_retrieval(snippets) != retrieval
+            ):
+                raise unavailable
+            docs = [
+                {"document_key": f"{row['id']}:{row['title']}", "content": row["content"]}
+                for row in snippets
+            ]
+        elif retrieval.get("documents"):
+            raise unavailable
+    else:
+        for item in retrieval.get("documents") or []:
+            if not isinstance(item, dict) or type(item.get("id")) is not int:
+                raise unavailable
             doc = session.get(KnowledgeDocument, item["id"])
             if (
                 not doc
-                or doc.content_hash != item["content_hash"]
+                or doc.content_hash != item.get("content_hash")
                 or hashlib.sha256(doc.content.encode()).hexdigest() != doc.content_hash
             ):
-                raise AgentError("judge_knowledge_unavailable", "冻结知识修订缺失或哈希不符。", 409)
+                raise unavailable
             docs.append({"document_key": doc.document_key, "content": doc.content})
+    if docs:
         add_evidence("public_rules", "exact_frozen_documents_with_validity", docs)
 
     return clean(

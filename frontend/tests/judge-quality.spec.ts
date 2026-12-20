@@ -45,8 +45,14 @@ for (const width of [1440, 768, 390, 320]) test(`sealed diagnosis drilldown at $
     const boxes = await page.locator(toolbar + ' :is(.el-select__wrapper, .judge-checkbox, .el-button)').evaluateAll(
       controls => controls.map(c => c.getBoundingClientRect().toJSON()),
     )
-    expect(boxes).toHaveLength(toolbar === '.judge-toolbar' && readOnly ? 2 : 3)
-    if (width > 760) {
+    expect(boxes).toHaveLength(toolbar === '.judge-toolbar' ? (readOnly ? 3 : 4) : 3)
+    if (toolbar === '.judge-toolbar') {
+      await expect(page.getByRole('button', { name: '复制批次 UUID' })).toBeVisible()
+    }
+    if (width === 768 && toolbar === '.judge-toolbar') {
+      expect(boxes[1]!.top).toBeGreaterThanOrEqual(boxes[0]!.bottom)
+      expect(new Set(boxes.slice(1).map(box => box.top)).size).toBe(1)
+    } else if (width > 760) {
       expect(new Set(boxes.map(box => box.top)).size).toBe(1)
       expect(new Set(boxes.map(box => box.bottom)).size).toBe(1)
     } else {

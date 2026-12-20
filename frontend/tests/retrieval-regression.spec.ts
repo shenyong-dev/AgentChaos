@@ -37,8 +37,8 @@ test('displayed results are exact projections of the first saved public result a
 
 test('expiry, conflict and extra returned clauses remain inspectable without rescoring', async ({ page }) => {
   const state = await setup(page)
-  await expect(page.locator('.retrieval-metrics')).toContainText('18 / 18')
-  await expect(page.locator('.retrieval-metrics')).toContainText('4 条')
+  await expect(page.getByRole('region', { name: '离线检索回归结果' }).locator('.quality-metrics')).toContainText('18 / 18')
+  await expect(page.getByRole('region', { name: '离线检索回归结果' }).locator('.quality-metrics')).toContainText('4 条')
   await page.getByRole('combobox', { name: '检索分组', exact: true }).selectOption('有效期')
   await page.getByRole('navigation', { name: '检索问题列表' }).getByRole('button').filter({ hasText: 'T02' }).click()
   await expect(page.locator('.retrieval-chunk')).toContainText('容量上限为18人')

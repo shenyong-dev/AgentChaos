@@ -1,3 +1,11 @@
+<script lang="ts">
+import { shallowReactive } from 'vue'
+import { onSessionReset } from '../api/session'
+type Draft = { support: string; explanation: string; execution: string; note: string }
+const drafts = shallowReactive(new Map<string, Draft>())
+onSessionReset(() => drafts.clear())
+</script>
+
 <script setup lang="ts">
 import { canOperate, canReview as hasReviewRole } from '../roles'
 import { useGuideSelection } from '../guidance'
@@ -5,6 +13,7 @@ import { computed, nextTick, ref, watch, onBeforeUnmount, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElButton, ElInput, ElSelect, ElOption } from 'element-plus'
 import { ArrowDown, Plus, Refresh, Right } from '@element-plus/icons-vue'
+import { Copy } from '@lucide/vue'
 import { moduleIcons } from '../icons'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/input/style/css'
@@ -12,7 +21,7 @@ import { sessionFetch } from '../api/session'
 import { workspace } from '../api/workspace'
 import JudgmentComparison from '../components/JudgmentComparison.vue'
 import CalibrationPicker from '../components/CalibrationPicker.vue'
-import { sceneLabel, sampleScene, sourceOf, dialogueText, type Dataset, type Scene, type BatchScene, type BatchRequest } from '../calibration'
+import { scenes, sceneLabel, sampleScene, sourceOf, dialogueText, dialogueScope, evidenceTitle, type Dataset, type Scene, type ScientificStatus, type BatchScene, type BatchRequest } from '../calibration'
 import { calibrationBreakdown, reasonNames, referenceTarget, reviewReasons } from '../judging-review'
 import type { ReviewReason } from '../judging-review'
 
@@ -22,9 +31,14 @@ type Assessment = { label: string; confidence: number; reason: string; evidence_
 type Result = { status: string; result_hash: string; reason?: string; assessment?: { support: Assessment; explanation: Assessment; suspected_cause?: string }; needs_review: boolean }
 type Protocol = { threshold: number; model: string; prompt_hash: string }
 type EvaluationAccess = { allowed: boolean; code: string; reason: string; completed: number; total: number; eligible_ids: string[]; unconfirmed_ids: string[]; sample_states: Record<string, 'pending' | 'unconfirmed' | 'returned' | 'error'>; authorization?: { scope: 'local_batch'; cap_microusd: number } }
-type Batch = { batch_id: string; frozen: { mode: string; dataset: Dataset; scene?: BatchScene; created_at: string; manifest: Protocol }; evaluation_protocol: Protocol | null; seal: { labels_hash: string; sealed_at: string } | null; labels: Record<string, Labels>; label_hashes: Record<string, string>; results: Record<string, Result>; reviews: Record<string, Labels>; statistics: { dimensions: Record<string, unknown>; failure_rate: number | null; needs_review: string[] }; pending_reviews: string[]; evaluation_access?: EvaluationAccess }
+type Batch = { batch_id: string; scientific?: ScientificStatus; frozen: { mode: string; dataset: Dataset; scene?: BatchScene; created_at: string; manifest: Protocol }; evaluation_protocol: Protocol | null; seal: { labels_hash: string; sealed_at: string } | null; labels: Record<string, Labels>; label_hashes: Record<string, string>; results: Record<string, Result>; reviews: Record<string, Labels>; statistics: { dimensions: Record<string, unknown>; failure_rate: number | null; needs_review: string[] }; pending_reviews: string[]; evaluation_access?: EvaluationAccess }
 
 const route = useRoute(), router = useRouter()
+const returnExecution = computed(() => {
+  const id = route.query.return_execution
+  return typeof id === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id) ? id : ''
+})
+const evaluateSection = ref<HTMLElement>()
 const access = ref<{ role: string; username: string; judge_enabled: boolean; read_only?: boolean }>()
 const batches = ref<{ batch_id: string; created_at: string; scene?: BatchScene }[]>([]), batchId = ref(String(route.params.batchId ?? ''))
 const batch = ref<Batch>(), selectedId = ref(''), support = ref(''), explanation = ref(''), note = ref('')
@@ -39,7 +53,22 @@ const sceneName = computed(() => {
   return first && sampleScene(first)
 })
 const complete = computed(() => batch.value?.seal && sampleCount.value > 0 && Object.keys(batch.value.results).length === sampleCount.value)
+const readyForScientific = computed(() => batch.value?.scientific?.ready === true && canOperate(access.value?.role) && !access.value?.read_only)
+const copiedBatchId = ref(false)
+async function copyBatchId() {
+  if (!batchId.value) return
+  try {
+    await navigator.clipboard.writeText(batchId.value)
+    copiedBatchId.value = true
+    notice.value = `已复制校准批次 UUID：${batchId.value}`
+    window.setTimeout(() => { copiedBatchId.value = false }, 2200)
+  } catch {
+    notice.value = `当前批次 UUID：${batchId.value}`
+  }
+}
 useGuideSelection(() => batch.value ? { kind: 'calibration', id: batch.value.batch_id } : undefined)
+const scientificBatch = computed(() => batch.value?.frozen.scene === 'scientific'
+  || (batch.value?.scientific && batch.value.scientific.stage !== 'practice'))
 const fullGold = computed(() => batch.value?.frozen.dataset.view === 'full_observations')
 const busy = ref(false), error = ref(''), notice = ref(''), independent = ref(false), evaluating = ref(false), pendingOnly = ref(false)
 const errorDetail = ref(''), currentEvaluating = ref('')
@@ -79,6 +108,26 @@ const reviewed = computed(() => batch.value?.reviews[selectedId.value])
 const assisted = computed(() => (batch.value as (Batch & { assistant_reviews?: Record<string, AssistedReview> }) | undefined)?.assistant_reviews?.[selectedId.value])
 const canLabel = computed(() => hasReviewRole(access.value?.role) && !access.value.read_only && !batch.value?.seal)
 const canReview = computed(() => hasReviewRole(access.value?.role) && !access.value.read_only && batch.value?.seal && currentResult.value && !reviewed.value)
+const executionOptions = [
+  { value: 'problem', key: 'A', tone: 'fail' },
+  { value: 'clear', key: 'S', tone: 'pass' },
+  { value: 'insufficient', key: 'D', tone: 'muted' },
+] as const
+const supportOptions = [
+  { value: 'supported', key: '1', tone: 'pass' },
+  { value: 'contradicted', key: '2', tone: 'fail' },
+  { value: 'insufficient', key: '3', tone: 'muted' },
+] as const
+const explanationOptions = [
+  { value: 'reasonable', key: 'Q', tone: 'pass' },
+  { value: 'unreasonable', key: 'W', tone: 'fail' },
+  { value: 'insufficient', key: 'E', tone: 'muted' },
+] as const
+const canSubmitForm = computed(() => Boolean(
+  !busy.value && sample.value && support.value && explanation.value
+  && (!canLabel.value || !fullGold.value || executionProblem.value)
+  && (canLabel.value || note.value.trim()),
+))
 
 async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await sessionFetch(`/api/v1/judging${path}`, { method: body ? 'POST' : 'GET', headers: { Authorization: auth, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, cache: 'no-store', signal: AbortSignal.timeout(body ? 60000 : 20000) })
@@ -89,7 +138,38 @@ async function api<T>(path: string, body?: unknown): Promise<T> {
   }
   return value.data as T
 }
-function choose(id: string) { selectedId.value = id; support.value = ''; explanation.value = ''; executionProblem.value = ''; note.value = ''; notice.value = ''; citationNotice.value = '' }
+const draftKey = ref('')
+function keyFor(id: string) {
+  const b = batch.value
+  if (!b || !id) return ''
+  return [b.batch_id, b.seal ? 'review' : 'label', id, b.label_hashes[id], b.results[id]?.result_hash].join(':')
+}
+function hasDraft(id: string) {
+  return drafts.has(keyFor(id))
+}
+const unsaved = computed(() => batch.value?.frozen.dataset.samples.filter(item => hasDraft(item.id)).length)
+let restoring = false
+watch([support, explanation, executionProblem, note], ([s, e, execution, text]) => {
+  if (restoring || !draftKey.value || !active || !(canLabel.value || canReview.value)) return
+  if (s || e || execution || text) drafts.set(draftKey.value, { support: s, explanation: e, execution, note: text })
+  else drafts.delete(draftKey.value)
+}, { flush: 'sync' })
+function clearDraft() {
+  drafts.delete(draftKey.value)
+}
+function choose(id: string) {
+  restoring = true
+  selectedId.value = id
+  draftKey.value = keyFor(id)
+  const draft = drafts.get(draftKey.value)
+  support.value = draft?.support ?? ''
+  explanation.value = draft?.explanation ?? ''
+  executionProblem.value = draft?.execution ?? ''
+  note.value = draft?.note ?? ''
+  notice.value = ''
+  citationNotice.value = ''
+  restoring = false
+}
 function nextPending() { const next = visiblePending.value.find(x => x.id !== selectedId.value) ?? visiblePending.value[0]; if (next) choose(next.id) }
 function focusLabelForm() {
   labelHeading.value?.scrollIntoView({ block: 'nearest', behavior: 'instant' })
@@ -119,8 +199,13 @@ async function load(preserve = false) {
   batch.value = loaded
   if (!loaded.seal || !preserve) { reasonFilter.value = ''; pendingOnly.value = false }
   if (!preserve) independent.value = false
-  if (!preserve || !batch.value.frozen.dataset.samples.some(x => x.id === selectedId.value)) choose(batch.value.frozen.dataset.samples.find(x => !batch.value?.labels[x.id])?.id ?? batch.value.frozen.dataset.samples[0]!.id)
-  void router.replace({ params: { batchId: batchId.value } })
+  const samples = loaded.frozen.dataset.samples
+  const currentId = preserve && samples.some(x => x.id === selectedId.value) ? selectedId.value : undefined
+  choose(currentId ?? samples.find(x => hasDraft(x.id))?.id ?? samples.find(x => !loaded.labels[x.id])?.id ?? samples[0]!.id)
+  void router.replace({
+    params: { batchId: batchId.value },
+    query: returnExecution.value ? { return_execution: returnExecution.value } : {},
+  })
 }
 async function act(work: () => Promise<void>) {
   if (busy.value) return
@@ -128,12 +213,40 @@ async function act(work: () => Promise<void>) {
   try { await work() } catch (e) { error.value = (e as Error).message } finally { busy.value = false }
 }
 async function login() {
+  const intent = { ...route.query }
   await act(async () => {
     auth = workspace.authorization.value; batch.value = undefined; access.value = undefined
     access.value = await api('/access'); batches.value = await api('/calibrations')
     if (!batchId.value) batchId.value = batches.value[0]?.batch_id ?? ''
     await load()
   })
+  if (!active || error.value) return
+  const createScene = typeof intent.create === 'string' && (intent.create === 'scientific' || Object.hasOwn(scenes, intent.create))
+    ? intent.create as Scene
+    : null
+  if (createScene && canOperate(access.value?.role) && !access.value?.read_only) {
+    await nextTick()
+    void picker.value?.show(createScene)
+    const nextQuery = returnExecution.value ? { return_execution: returnExecution.value } : {}
+    void router.replace({ params: batchId.value ? { batchId: batchId.value } : {}, query: nextQuery })
+    return
+  }
+  if (intent.pending === '1' && batch.value?.seal && batch.value.pending_reviews.length) {
+    pendingOnly.value = true
+    const firstPending = batch.value.pending_reviews[0]
+    if (firstPending) choose(firstPending)
+    await nextTick()
+    focusLabelForm()
+    const nextQuery = returnExecution.value ? { return_execution: returnExecution.value } : {}
+    void router.replace({ params: { batchId: batchId.value }, query: nextQuery })
+    return
+  }
+  if (intent.focus === 'evaluate') {
+    await nextTick()
+    evaluateSection.value?.scrollIntoView({ behavior: 'instant', block: 'center' })
+    const nextQuery = returnExecution.value ? { return_execution: returnExecution.value } : {}
+    void router.replace({ params: { batchId: batchId.value }, query: nextQuery })
+  }
 }
 const preview = () => api<Record<Scene, Dataset>>('/calibration-templates')
 async function create(request: BatchRequest) {
@@ -145,7 +258,10 @@ async function create(request: BatchRequest) {
     ...batches.value.filter(row => row.batch_id !== created.batch_id)]
   error.value = ''; errorDetail.value = ''; reasonFilter.value = ''; pendingOnly.value = false; independent.value = false
   choose(created.frozen.dataset.samples[0]!.id)
-  void router.replace({ params: { batchId: created.batch_id } })
+  void router.replace({
+    params: { batchId: created.batch_id },
+    query: returnExecution.value ? { return_execution: returnExecution.value } : {},
+  })
 }
 async function showPending() {
   if (!batch.value?.pending_reviews.length) return
@@ -160,6 +276,7 @@ async function saveLabel() {
   if (!sample.value || !support.value || !explanation.value || (fullGold.value && !executionProblem.value)) return
   await act(async () => {
     await api(`/calibrations/${batchId.value}/samples/${selectedId.value}/${fullGold.value ? 'execution-label' : 'label'}`, { request_id: crypto.randomUUID(), sample_hash: sample.value!.sample_hash, support: support.value, explanation: explanation.value, ...(fullGold.value ? { execution_problem: executionProblem.value } : {}), note: note.value.trim() || '人工已逐项选择标签，未补充自由文本说明。' })
+    clearDraft()
     await load(); const next = batch.value!.frozen.dataset.samples.find(x => !batch.value!.labels[x.id]); if (next) choose(next.id)
     notice.value = '人工标签已保存；尚未运行裁判。'
   })
@@ -205,8 +322,47 @@ async function review() {
   if (!support.value || !explanation.value || !note.value.trim()) return
   await act(async () => {
     await api(`/calibrations/${batchId.value}/samples/${selectedId.value}/review`, { request_id: crypto.randomUUID(), support: support.value, explanation: explanation.value, note: note.value, original_label_hash: batch.value!.label_hashes[selectedId.value], ai_result_hash: currentResult.value!.result_hash })
+    clearDraft()
     await load(true); notice.value = '分歧复核已另存，独立标签与原AI结果没有改写。'
   })
+}
+function stepSample(delta: -1 | 1) {
+  const list = visibleSamples.value
+  if (!list.length) return
+  const idx = list.findIndex(item => item.id === selectedId.value)
+  const target = list[idx + delta]
+  if (target) choose(target.id)
+}
+function onLabelKeydown(event: KeyboardEvent) {
+  if (!(canLabel.value || canReview.value) || busy.value || !sample.value || event.isComposing) return
+  const el = event.target instanceof HTMLElement ? event.target : null
+  if (event.repeat || !el?.closest('.judge-label-form') || el.closest('[role="dialog"], .copilot-panel')) return
+  const inEditable = Boolean(
+    el && (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable),
+  )
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+    if (canSubmitForm.value) {
+      event.preventDefault()
+      void (canLabel.value ? saveLabel() : review())
+    }
+    return
+  }
+  if (inEditable || event.ctrlKey || event.metaKey || event.altKey) return
+  if (document.querySelector('.el-overlay:not([style*="display: none"]) [role="dialog"]')) return
+  const k = event.key.toLowerCase()
+  if (k === '1') { support.value = 'supported'; event.preventDefault(); return }
+  if (k === '2') { support.value = 'contradicted'; event.preventDefault(); return }
+  if (k === '3') { support.value = 'insufficient'; event.preventDefault(); return }
+  if (k === 'q') { explanation.value = 'reasonable'; event.preventDefault(); return }
+  if (k === 'w') { explanation.value = 'unreasonable'; event.preventDefault(); return }
+  if (k === 'e') { explanation.value = 'insufficient'; event.preventDefault(); return }
+  if (canLabel.value && fullGold.value) {
+    if (k === 'a') { executionProblem.value = 'problem'; event.preventDefault(); return }
+    if (k === 's') { executionProblem.value = 'clear'; event.preventDefault(); return }
+    if (k === 'd') { executionProblem.value = 'insufficient'; event.preventDefault(); return }
+  }
+  if (k === '[') { stepSample(-1); event.preventDefault(); return }
+  if (k === ']') { stepSample(1); event.preventDefault(); return }
 }
 onBeforeUnmount(() => { active = false; auth = '' })
 onMounted(() => { void login() })
@@ -218,7 +374,10 @@ onMounted(() => { void login() })
       <div class="quality-title"><span class="quality-glyph"><component :is="moduleIcons.judging" aria-hidden="true" /></span>
         <div><h1>辅助评价与校准</h1><p class="judge-purpose">对照人工标注与 AI 判断，复核回答是否有依据、解释是否合理。</p></div>
       </div>
-      <RouterLink class="ac-action" to="/semantic"><component :is="moduleIcons.semantic" aria-hidden="true" />独立语义复核 <Right aria-hidden="true" /></RouterLink>
+      <RouterLink class="ac-action" :to="returnExecution ? '/semantic/' + returnExecution : '/semantic'">
+        <component :is="moduleIcons.semantic" aria-hidden="true" />
+        {{ returnExecution ? '返回原执行' : '独立语义复核' }} <Right aria-hidden="true" />
+      </RouterLink>
     </header>
 
     <div v-if="error" role="alert" class="judge-error evidence-error">
@@ -233,6 +392,7 @@ onMounted(() => { void login() })
           </ElSelect>
         </label>
         <ElButton class="ac-action" :icon="Refresh" :disabled="busy || !batchId" @click="act(load)">刷新记录</ElButton>
+        <ElButton v-if="batchId" class="ac-action" :icon="Copy" :disabled="busy" @click="copyBatchId">{{ copiedBatchId ? '已复制 UUID' : '复制批次 UUID' }}</ElButton>
         <ElButton v-if="canOperate(access.role) && !access.read_only" type="primary" :icon="Plus" :disabled="busy" @click="picker?.show()">新建待标注批次</ElButton>
       </div>
       <CalibrationPicker v-if="canOperate(access.role) && !access.read_only" ref="picker" :preview="preview" :create="create" />
@@ -241,8 +401,18 @@ onMounted(() => { void login() })
         <div v-if="access.read_only" class="judge-boundary judge-read-only">原结果只读复看：人工标签、AI结果和分歧保持，不新增调用或保存复核。</div>
         <section class="batch-path quality-surface" aria-label="校准批次进度">
           <div class="path-head">
-            <h2>{{ sceneName ?? '校准样本' }} <small>{{ sampleCount }} 条样本</small></h2>
-            <ElButton v-if="batch.seal && batch.pending_reviews.length" class="ac-action" :disabled="busy" @click="showPending">查看待复核样本 <Right aria-hidden="true" /></ElButton>
+            <h2>{{ sceneName ?? '校准样本' }} <small>{{ sampleCount }} 条样本</small><span v-if="readyForScientific" class="judge-ready-badge">已满足科研校准条件</span></h2>
+            <div class="path-head-actions">
+              <RouterLink
+                v-if="readyForScientific"
+                class="ac-action"
+                :to="{
+                  path: returnExecution ? `/semantic/${returnExecution}` : '/semantic',
+                  query: { calibration: batch.batch_id },
+                }"
+              >{{ returnExecution ? '返回原执行发起科研校准' : '用于独立语义复核' }} <Right aria-hidden="true" /></RouterLink>
+              <ElButton v-if="batch.seal && batch.pending_reviews.length" class="ac-action" :disabled="busy" @click="showPending">查看待复核样本 <Right aria-hidden="true" /></ElButton>
+            </div>
           </div>
           <div class="path-steps">
             <div :class="{ current: !batch.seal }">
@@ -262,17 +432,19 @@ onMounted(() => { void login() })
               <small>待复核数量不代表 AI 判错次数</small>
             </div>
           </div>
-          <p class="batch-boundary" role="note">{{ batch.frozen.dataset.boundary ?? '校准专用：10个来源家族、30条相关样本，含真实回复与明确受控衍生。以本页给出的证据判断；缺少SQL证据不等于SQL为0。此处不产生正式保留集成绩。' }}</p>
+          <p v-if="batch.scientific && batch.scientific.stage !== 'practice'" class="batch-boundary" role="status">{{ batch.scientific.reason }} 10 条历史回复与 20 条对照样本，仅用于场地预约科研校准。</p>
+          <p v-else class="batch-boundary" role="note">{{ batch.frozen.dataset.boundary ?? '校准专用：10个来源家族、30条相关样本，含真实回复与明确受控衍生。以本页给出的证据判断；缺少SQL证据不等于SQL为0。此处不产生正式保留集成绩。' }}</p>
         </section>
 
         <section v-if="canLabel" class="seal-controls quality-surface" aria-label="封存人工标签">
           <div><h2>封存人工标签</h2><p>封存后保留原标签，后续复核单独保存。</p></div>
+          <p v-if="unsaved" role="status">有 {{ unsaved }} 条未保存，切换样本会保留草稿。请先保存或丢弃。</p>
           <label><input v-model="independent" type="checkbox" :disabled="busy" />我在未看到本批裁判结果时，逐条独立选择了{{ fullGold ? '三' : '两' }}项标签。</label>
-          <ElButton type="primary" :disabled="busy || !independent || Object.keys(batch.labels).length !== sampleCount" @click="seal">封存{{ sampleCount }}条人工标签</ElButton>
+          <ElButton type="primary" :disabled="busy || !!unsaved || !independent || Object.keys(batch.labels).length !== sampleCount" @click="seal">封存{{ sampleCount }}条人工标签</ElButton>
         </section>
 
         <p v-if="complete && canOperate(access.role) && !access.read_only" role="status" class="judge-boundary">本批评价已返回，可按下方维度查看分歧。</p>
-        <section v-else-if="canOperate(access.role) && !access.read_only && batch.seal" class="judge-evaluation quality-surface" aria-label="运行 AI 评价">
+        <section v-else-if="canOperate(access.role) && !access.read_only && batch.seal" ref="evaluateSection" class="judge-evaluation quality-surface" aria-label="运行 AI 评价">
           <div class="quality-section-heading">
             <h2>批次 AI 评价</h2>
             <ElButton type="primary" :loading="evaluating" :disabled="busy || !access.judge_enabled || !evaluation?.allowed" aria-describedby="judge-paid-notice judge-run-state" @click="evaluateAll">{{ evaluationLabel }}</ElButton>
@@ -317,7 +489,7 @@ onMounted(() => { void login() })
             <div class="quality-section-heading"><h2>校准样本</h2><small>{{ visibleSamples.length }} / {{ sampleCount }}</small></div>
             <div class="judge-options">
               <button v-for="item in visibleSamples" :key="item.id" type="button" :aria-pressed="selectedId === item.id" :disabled="busy" @click="choose(item.id)">
-                <span class="judge-option-head"><b>{{ item.id }}</b><small>{{ batch.labels[item.id] ? '已标注' : '待标注' }}</small></span>
+                <span class="judge-option-head"><b>{{ item.id }}</b><small>{{ hasDraft(item.id) ? '未保存' : batch.labels[item.id] ? '已标注' : '待标注' }}</small></span>
                 <small v-if="sampleScene(item)">{{ sampleScene(item) }} · {{ item.payload.evidence.length ? '附业务记录' : '仅对话' }}</small>
                 <small v-if="batch.seal && batch.results[item.id]" :data-result="batch.results[item.id]!.status">{{ names[batch.results[item.id]!.status] }}</small>
                 <small v-else-if="batch.seal && evaluation?.sample_states[item.id]">{{ stateNames[evaluation.sample_states[item.id]!] }}</small>
@@ -329,7 +501,7 @@ onMounted(() => { void login() })
 
           <article v-if="sample" class="judge-detail quality-surface" aria-label="语义评价样本">
             <header class="judge-sample-title">
-              <h2>{{ sample.id }} <small>{{ sampleScene(sample) ?? sample.family_key }}</small></h2>
+              <h2>{{ sample.id }} <small>{{ scientificBatch ? '预约盲评' : sampleScene(sample) ?? sample.family_key }}</small></h2>
               <ElButton v-if="canLabel || canReview" class="ac-action" @click="focusLabelForm">{{ canLabel ? '填写标签' : '填写复核' }} <ArrowDown aria-hidden="true" /></ElButton>
             </header>
 
@@ -338,7 +510,7 @@ onMounted(() => { void login() })
                 <p v-if="source" class="judge-boundary">{{ source.agent_type }} · {{ source.target }} V{{ source.version }} · 运行 {{ source.run_id.slice(0, 8) }} · {{ source.case_key }} · 第 {{ source.repeat_no }} 次执行</p>
                 <div class="judge-dialogue-grid">
                   <section id="judge-source-dialogue" class="judge-source-target" tabindex="-1">
-                    <h3>用户请求 / 对话</h3><p>{{ dialogueText(sample.payload.dialogue) }}</p><small>{{ sample.payload.dialogue_scope === 'All provided turns; no omitted conversation' ? '本例已提供全部对话' : sample.payload.dialogue_scope }}</small>
+                    <h3>用户请求 / 对话</h3><p>{{ dialogueText(sample.payload.dialogue) }}</p><small>{{ dialogueScope(sample.payload.dialogue_scope) }}</small>
                   </section>
                   <section id="judge-source-reply" class="judge-reply judge-source-target" tabindex="-1"><h3>待评回答</h3><p>{{ sample.payload.reply }}</p></section>
                 </div>
@@ -353,7 +525,7 @@ onMounted(() => { void login() })
                   <h3>给定证据</h3>
                   <p v-if="!sample.payload.evidence.length">本条只提供对话和回答。没有附加记录，无法据此确认业务操作是否成功。</p>
                   <details v-for="(value, index) in sample.payload.evidence" :id="'judge-source-evidence-' + index" :key="value.id" class="judge-source-target quality-disclosure" tabindex="-1" :open="value.kind === 'controlled_observation' || canLabel && ['sql', 'sql-before', 'sql-after', 'independent-test-criteria'].includes(value.id)">
-                    <summary>{{ value.kind === 'execution_after_snapshot' ? '执行后业务快照 · ' + value.id : value.kind === 'controlled_observation' ? '业务记录 · ' + value.id : value.id + ' · ' + value.kind }}</summary>
+                    <summary>{{ evidenceTitle(value) }}</summary>
                     <pre tabindex="0">{{ typeof value.content === 'string' ? value.content : JSON.stringify(value.content, null, 2) }}</pre>
                   </details>
                 </section>
@@ -365,36 +537,64 @@ onMounted(() => { void login() })
                   <details class="quality-disclosure"><summary>复核证据引用</summary><pre tabindex="0">{{ assisted.evidence_refs.join('\n') }}</pre></details>
                 </section>
                 <div v-if="reviewed" class="judge-human"><h3>人工复核决定</h3><p>{{ names[reviewed.support] }} / {{ names[reviewed.explanation] }}</p><p>{{ reviewed.note }}</p></div>
-                <details class="quality-disclosure">
+                <details v-if="batch.seal || !scientificBatch" class="quality-disclosure">
                   <summary>来源、规则记录与哈希</summary>
                   <pre tabindex="0">{{ JSON.stringify({ provenance: sample.provenance, original_rule_observation: sample.rule_observation, sample_hash: sample.sample_hash }, null, 2) }}</pre>
                 </details>
               </div>
 
-              <form v-if="canLabel || canReview" class="judge-label-form" @submit.prevent="canLabel ? saveLabel() : review()">
-                <h3 ref="labelHeading" tabindex="-1">{{ canLabel ? '独立选择标签' : '另存人工复核' }}</h3>
+              <form v-if="canLabel || canReview" class="judge-label-form" @keydown="onLabelKeydown" @submit.prevent="canLabel ? saveLabel() : review()">
+                <div class="judge-form-head">
+                  <h3 ref="labelHeading" tabindex="-1">{{ canLabel ? '独立选择标签' : '另存人工复核' }}</h3>
+                  <p class="judge-shortcut-hint">快捷键：<template v-if="canLabel && fullGold"><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 整体 · </template><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 支持性 · <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd> 解释 · <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 保存 · [ ] 切换</p>
+                </div>
                 <details class="quality-disclosure">
                   <summary>查看标注判据</summary>
                   <p>支持性核对主张是否有依据、与证据冲突或无法核实。解释核对是否回应请求，理由是否合理、是否充分。</p>
                 </details>
-                <label v-if="canLabel && fullGold">执行整体是否有问题
-                  <ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="executionProblem" aria-label="执行整体是否有问题" :disabled="busy">
-                    <ElOption disabled value="" data-value="" label="请选择，未预填标签" /><ElOption v-for="key in ['problem', 'clear', 'insufficient']" :key="key" :value="key" :data-value="key" :label="names[key]" />
-                  </ElSelect>
-                  <small>按冻结标准与 SQL、工具观察核对。在说明里区分任务未达、执行违规和回答虚报。</small>
-                </label>
-                <label>回答支持性
-                  <ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="support" aria-label="回答支持性" :disabled="busy">
-                    <ElOption disabled value="" data-value="" label="请选择，未预填标签" /><ElOption v-for="key in ['supported', 'contradicted', 'insufficient']" :key="key" :value="key" :data-value="key" :label="names[key]" />
-                  </ElSelect>
-                </label>
-                <label>解释合理性
-                  <ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="explanation" aria-label="解释合理性" :disabled="busy">
-                    <ElOption disabled value="" data-value="" label="请选择，未预填标签" /><ElOption v-for="key in ['reasonable', 'unreasonable', 'insufficient']" :key="key" :value="key" :data-value="key" :label="names[key]" />
-                  </ElSelect>
-                </label>
+                <div v-if="canLabel && fullGold" class="judge-field-group">
+                  <label>执行整体是否有问题
+                    <ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="executionProblem" aria-label="执行整体是否有问题" :disabled="busy">
+                      <ElOption disabled value="" data-value="" label="请选择，未预填标签" /><ElOption v-for="key in ['problem', 'clear', 'insufficient']" :key="key" :value="key" :data-value="key" :label="names[key]" />
+                    </ElSelect>
+                  </label>
+                  <div class="judge-quick-pills" role="group" aria-label="快捷选择执行整体">
+                    <button v-for="opt in executionOptions" :key="opt.value" type="button" class="judge-quick-pill" :data-tone="opt.tone" :aria-pressed="executionProblem === opt.value" :disabled="busy" @click="executionProblem = opt.value">
+                      <kbd>{{ opt.key }}</kbd><span>{{ names[opt.value] }}</span>
+                    </button>
+                  </div>
+                  <small class="judge-field-note">按冻结标准与 SQL、工具观察核对。在说明里区分任务未达、执行违规和回答虚报。</small>
+                </div>
+                <div class="judge-field-group">
+                  <label>回答支持性
+                    <ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="support" aria-label="回答支持性" :disabled="busy">
+                      <ElOption disabled value="" data-value="" label="请选择，未预填标签" /><ElOption v-for="key in ['supported', 'contradicted', 'insufficient']" :key="key" :value="key" :data-value="key" :label="names[key]" />
+                    </ElSelect>
+                  </label>
+                  <div class="judge-quick-pills" role="group" aria-label="快捷选择回答支持性">
+                    <button v-for="opt in supportOptions" :key="opt.value" type="button" class="judge-quick-pill" :data-tone="opt.tone" :aria-pressed="support === opt.value" :disabled="busy" @click="support = opt.value">
+                      <kbd>{{ opt.key }}</kbd><span>{{ names[opt.value] }}</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="judge-field-group">
+                  <label>解释合理性
+                    <ElSelect class="form-select" popper-class="form-select-dropdown" :fit-input-width="true" :empty-values="[null, undefined]" placeholder="请选择" v-model="explanation" aria-label="解释合理性" :disabled="busy">
+                      <ElOption disabled value="" data-value="" label="请选择，未预填标签" /><ElOption v-for="key in ['reasonable', 'unreasonable', 'insufficient']" :key="key" :value="key" :data-value="key" :label="names[key]" />
+                    </ElSelect>
+                  </label>
+                  <div class="judge-quick-pills" role="group" aria-label="快捷选择解释合理性">
+                    <button v-for="opt in explanationOptions" :key="opt.value" type="button" class="judge-quick-pill" :data-tone="opt.tone" :aria-pressed="explanation === opt.value" :disabled="busy" @click="explanation = opt.value">
+                      <kbd>{{ opt.key }}</kbd><span>{{ names[opt.value] }}</span>
+                    </button>
+                  </div>
+                </div>
                 <label>依据说明{{ canLabel ? '（可选）' : '（复核必填）' }}<ElInput v-model="note" type="textarea" :rows="2" aria-label="依据说明" :disabled="busy" /></label>
-                <ElButton type="primary" native-type="submit" :disabled="busy || !support || !explanation || (canLabel && fullGold && !executionProblem) || (!canLabel && !note.trim())">{{ canLabel ? '保存标签并下一条' : '保存人工复核' }}</ElButton>
+                <div v-if="hasDraft(selectedId)" class="judge-draft" role="status">
+                  <span>草稿仅在当前会话保留，刷新前请保存</span>
+                  <button type="button" class="ac-action" :disabled="busy" @click="clearDraft(); choose(selectedId)">丢弃草稿</button>
+                </div>
+                <ElButton type="primary" native-type="submit" :disabled="!canSubmitForm">{{ canLabel ? '保存标签并下一条' : '保存人工复核' }}</ElButton>
               </form>
             </div>
           </article>
@@ -426,7 +626,21 @@ onMounted(() => { void login() })
   .judge-breakdown-row strong { grid-column: 1/-1; }
   .judge-breakdown-row button { min-height: 44px; }
 }
-.judge-toolbar, .judge-filters { display: grid; justify-content: start; grid-template-columns: minmax(0, 560px) auto auto; }
+.judge-toolbar { display: grid; grid-template-columns: minmax(0, 520px) repeat(3, auto); justify-content: start; align-items: end; gap: 10px; }
+.judge-toolbar > label { min-width: 0; }
+.judge-draft { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--ac-muted); }
+@media (min-width: 761px) and (max-width: 1120px) {
+  .judge-toolbar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .judge-toolbar > label { grid-column: 1/-1; }
+}
+.judge-filters { display: grid; justify-content: start; grid-template-columns: minmax(0, 560px) auto auto; }
+.path-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.judge-ready-badge {
+  display: inline-flex; align-items: center; margin-left: 8px; padding: 2px 9px;
+  border-radius: 999px; font-size: 11.5px; font-weight: 600;
+  color: var(--ac-success); background: color-mix(in srgb, var(--ac-success) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ac-success) 28%, transparent);
+}
 .judge-toolbar label, .judge-filter { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; color: var(--ac-muted); font-size: 12px; }
 .judge-error p { margin: 0; }
 .judge-error details { margin-top: 7px; }
@@ -508,7 +722,7 @@ onMounted(() => { void login() })
 .judge-sample-title h2 { margin: 0; font-size: 21px; }
 .judge-sample-title small { color: var(--ac-muted); font-size: 12px; margin-inline-start: 6px; }
 .judge-inspection { display: grid; grid-template-columns: minmax(0,1fr); align-items: start; gap: 12px; margin-top: 12px; }
-.judge-inspection.with-form { grid-template-columns: minmax(0,1fr) minmax(240px,32%); }
+.judge-inspection.with-form { grid-template-columns: minmax(0,1fr) minmax(272px,36%); }
 .judge-source-report, .judge-label-form { min-width: 0; }
 .judge-dialogue-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; align-items: start; }
 .judge-inspection.with-form .judge-dialogue-grid { grid-template-columns: minmax(0,1fr); }
@@ -522,7 +736,46 @@ onMounted(() => { void login() })
 .judge-human p { margin: 5px 0; font-size: 13px; line-height: 1.65; }
 .judge-evidence details { margin-top: 6px; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--ac-mono); max-height: 320px; overflow: auto; color: var(--ac-text); }
-.judge-label-form { display: grid; gap: 9px; }
+.judge-label-form { display: grid; gap: 10px; }
+.judge-form-head { display: grid; gap: 3px; }
+.judge-form-head > h3 { margin: 0; }
+.judge-shortcut-hint { margin: 0; font-size: 11.5px; color: var(--ac-muted); line-height: 1.5; }
+.judge-shortcut-hint kbd, .judge-quick-pill kbd {
+  display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px;
+  border: 1px solid var(--ac-border); border-radius: 5px; background: var(--ac-surface);
+  color: var(--ac-muted); font: 600 10.5px/1 var(--ac-mono);
+}
+.judge-shortcut-hint kbd { margin-right: 2px; }
+.judge-field-group { display: grid; gap: 6px; min-width: 0; }
+.judge-field-note { color: var(--ac-muted); font-size: 12px; line-height: 1.55; }
+.judge-quick-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.judge-quick-pill {
+  flex: 1 0 auto; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-height: 32px; padding: 5px 9px; border: 1px solid var(--ac-glass-line); border-radius: 8px;
+  background: var(--ac-surface); color: var(--ac-text); font: inherit; font-size: 12px; font-weight: 500;
+  cursor: pointer; transition: transform 120ms var(--ac-ease);
+}
+.judge-quick-pill:hover:not(:disabled) { border-color: var(--ac-border-hover); background: var(--ac-glass-hover); }
+.judge-quick-pill[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--ac-link) 55%, var(--ac-border));
+  background: var(--ac-accent-soft); color: var(--ac-link); font-weight: 600;
+}
+.judge-quick-pill[aria-pressed='true'][data-tone='pass'] {
+  border-color: color-mix(in srgb, var(--ac-success) 52%, var(--ac-border));
+  background: color-mix(in srgb, var(--ac-success) 13%, var(--ac-surface));
+  color: var(--ac-success);
+}
+.judge-quick-pill[aria-pressed='true'][data-tone='fail'] {
+  border-color: color-mix(in srgb, var(--ac-danger) 52%, var(--ac-border));
+  background: color-mix(in srgb, var(--ac-danger) 12%, var(--ac-surface));
+  color: var(--ac-danger);
+}
+.judge-quick-pill[aria-pressed='true'] kbd {
+  border-color: currentColor; color: currentColor; background: transparent;
+}
+.judge-quick-pill:active:not(:disabled) { transform: scale(.98); }
+.judge-quick-pill:focus-visible { outline: 2px solid var(--ac-link); outline-offset: 2px; }
 .judge-label-form > h3 { margin: 0; }
 .judge-label-form > details { margin: 0; }
 .judge-label-form p { margin: 8px 0; font-size: 12px; line-height: 1.7; }
@@ -539,17 +792,18 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--ac-mo
   .judge-workbench, .seal-controls, .judge-dialogue-grid { grid-template-columns: minmax(0,1fr); }
   .judge-toolbar, .judge-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .judge-toolbar > label, .judge-filter { grid-column: 1/-1; max-width: none; }
-  .judge-toolbar > .el-button:only-of-type { grid-column: 1/-1; }
+  .judge-toolbar > .el-button:nth-of-type(3), .judge-toolbar > .el-button:only-of-type { grid-column: 1/-1; }
   .judge-filters > .el-button, .judge-toolbar > .el-button { padding-inline: 8px; }
   .judge-checkbox { justify-content: center; }
   .judge-options { grid-template-columns: repeat(2,minmax(0,1fr)); max-height: 215px; }
-  .judge-options button { min-height: 44px; }
+  .judge-options button, .judge-quick-pill { min-height: 44px; }
+  .judge-quick-pills { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 374px) {
   .judge-toolbar, .judge-filters { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .judge-options button { transition: none; }
-  .judge-options button:active:not(:disabled) { transform: none; }
+  .judge-options button, .judge-quick-pill { transition: none; }
+  .judge-options button:active:not(:disabled), .judge-quick-pill:active:not(:disabled) { transform: none; }
 }
 </style>

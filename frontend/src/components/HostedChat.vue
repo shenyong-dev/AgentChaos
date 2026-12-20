@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElButton, ElDialog, ElInput } from 'element-plus'
 import { Plus, Promotion, Refresh } from '@element-plus/icons-vue'
-import { BookmarkPlus, ChevronDown, Columns2, History, Logs } from '@lucide/vue'
+import { BookmarkPlus, ChevronDown, Columns2, History, Logs, Settings2 } from '@lucide/vue'
 import { useSectionView } from '../sectionMemory'
 import { moduleIcons } from '../icons'
 import { sendOnCommandEnter } from '../chatInput'
@@ -326,6 +326,7 @@ function restoreSaveFocus() { saveAction.value?.ref?.focus({ preventScroll: true
         <ElButton :icon="Plus" :disabled="busy || reading" @click="startNew">{{ abMode ? '新建对比' : '新会话' }}</ElButton>
         <ElButton v-if="abMode || runnableVersions.length >= 2" :icon="Columns2" :type="abMode ? 'primary' : undefined" :disabled="busy || reading" @click="toggleAbMode">{{ abMode ? '退出 A/B' : 'A/B 对比' }}</ElButton>
         <ElButton :icon="History" :disabled="busy" :aria-expanded="historyOpen" aria-controls="hosted-chat-history" @click="historyOpen ? historyOpen = false : openHistory()">会话记录</ElButton>
+        <RouterLink v-if="!abMode && current" class="ac-action hosted-chat-edit-link" :to="{ path: '/hosted-agents', query: { edit: String(current.id) } }"><Settings2 aria-hidden="true" />修改配置</RouterLink>
         <ElButton v-if="!abMode && caseRounds.length" ref="saveAction" class="hosted-save" :icon="BookmarkPlus" :disabled="busy || reading" @click="caseOpen = true">存为用例</ElButton>
         <ElButton :class="{ 'agent-refresh': !toolbarNeedsReceipt }" :icon="Refresh" :disabled="busy || reading"
           :aria-label="toolbarNeedsReceipt ? '查证原回执' : '刷新'" :title="toolbarNeedsReceipt ? undefined : '刷新'" @click="refreshFromToolbar"><span v-if="toolbarNeedsReceipt">查证原回执</span></ElButton>
@@ -516,11 +517,13 @@ function restoreSaveFocus() { saveAction.value?.ref?.focus({ preventScroll: true
 .hosted-receipt dl { display: grid; gap: 5px; padding: 9px 11px; margin: 0; border-radius: 9px; background: var(--ac-surface-soft); }
 .hosted-receipt dl div { display: flex; gap: 5px 12px; flex-wrap: wrap; }
 .hosted-receipt dd { min-width: 0; margin: 0; color: var(--ac-text); }
+.hosted-chat-edit-link { min-height: 36px; padding-inline: 12px; justify-content: center; }
+.hosted-chat-edit-link svg { width: 15px; height: 15px; flex: none; }
 .hosted-compose small { color: var(--ac-muted); }
 @media (max-width: 760px) {
   .hosted-chat { --ac-thread-height: clamp(238px, calc(100dvh - 480px), 470px); }
   .hosted-history, .hosted-chat-alert { margin-inline: 11px; }
-  .hosted-history .ac-action, .hosted-chat-empty .ac-action, .hosted-receipt summary { min-height: 44px; }
+  .hosted-history .ac-action, .hosted-chat-empty .ac-action, .hosted-chat-edit-link, .hosted-receipt summary { min-height: 44px; }
   .hosted-fields.hosted-chat-select label select { min-height: 44px; font-size: 16px; }
   .hosted-turns { gap: 14px; }
   .hosted-chat-turn + .hosted-chat-turn { padding-top: 14px; }

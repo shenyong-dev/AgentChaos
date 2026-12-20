@@ -75,7 +75,10 @@
 body { color: var(--ac-ink); background: var(--ac-canvas); }
 button, input, select, textarea { font-family: inherit; }
 button, a, input, select, textarea, summary { -webkit-tap-highlight-color: transparent; }
-:where(button, a, input, select, textarea, summary):focus-visible { outline: 2px solid var(--ac-accent); outline-offset: 3px; }
+:where(button, a, input:not(.el-input__inner):not(.el-select__input):not(.el-checkbox__original):not(.el-radio__original), select, textarea:not(.el-textarea__inner), summary):focus-visible { outline: 2px solid var(--ac-link); outline-offset: 2px; }
+:where(input[type=text], input[type=password], input[type=number], input[type=search], input[type=url], input[type=email], input:not([type]), select, textarea):not(.el-input__inner):not(.el-select__input):not(.el-textarea__inner):focus-visible { outline: none; border-color: var(--ac-link); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-link) 18%, transparent); }
+:is(.main-shell, .el-overlay, .copilot-panel, body) :is(.el-input__inner, .el-select__input):is(:focus, :focus-visible) { outline: none; box-shadow: none; }
+:is(.main-shell, .el-overlay, .copilot-panel, body) .el-textarea__inner:is(:focus, :focus-visible) { outline: none; }
 button, a, .el-input__wrapper, .el-select__wrapper { transition: background-color var(--ac-duration) var(--ac-ease), border-color var(--ac-duration) var(--ac-ease), color var(--ac-duration) var(--ac-ease), box-shadow var(--ac-duration) var(--ac-ease); }
 ::selection { color: #183f93; background: #dce8ff; }
 :where(code, pre, time, .hash-text) { font-family: var(--ac-mono); font-variant-numeric: tabular-nums; }
@@ -143,8 +146,10 @@ h1 { font-size: 30px; line-height: 1.3; letter-spacing: -.85px; font-weight: 650
 .el-button--small { min-height: 30px; font-size: 12px; }
 .el-input__wrapper, .el-select__wrapper { min-height: 38px; border-radius: 8px; }
 .el-input__inner, .el-select__placeholder, .el-textarea__inner { font-size: 14px; }
-.el-input__wrapper:hover, .el-select__wrapper:hover { box-shadow: 0 0 0 1px #aebed5 inset; }
-.el-input__wrapper.is-focus, .el-select__wrapper.is-focused { box-shadow: 0 0 0 1px var(--ac-accent) inset, 0 0 0 3px #2563eb12; }
+body .el-input__wrapper:hover:not(.is-focus):not(:focus-within), body .el-select__wrapper:hover:not(.is-focused):not(:focus-within) { box-shadow: 0 0 0 1px #aebed5 inset; }
+body .el-input__wrapper.is-focus, body .el-input__wrapper:focus-within, body .el-select__wrapper.is-focused, body .el-select__wrapper:focus-within { box-shadow: 0 0 0 1.5px var(--ac-link) inset, 0 0 0 3px color-mix(in srgb, var(--ac-link) 18%, transparent); outline: none; }
+.el-textarea__inner { border-radius: 8px; transition: border-color var(--ac-duration) var(--ac-ease), box-shadow var(--ac-duration) var(--ac-ease); }
+body .el-textarea__inner:focus, body .el-textarea__inner:focus-visible { box-shadow: 0 0 0 1.5px var(--ac-link) inset, 0 0 0 3px color-mix(in srgb, var(--ac-link) 18%, transparent); outline: none; }
 .el-tag { --el-tag-border-radius: 5px; font-size: 12px !important; font-weight: 500; height: 25px; padding: 0 8px; line-height: 23px; }
 .el-dialog { --el-dialog-margin-top: 6vh; padding: 24px; max-height: 88dvh; display: flex; flex-direction: column; border-radius: 14px; box-shadow: 0 20px 70px #14203b2b; }
 .el-dialog__header { flex-shrink: 0; padding-bottom: 18px; border-bottom: 1px solid #edf1f7; margin-bottom: 20px; }
@@ -549,7 +554,7 @@ h1 { font-size: 30px; line-height: 1.3; letter-spacing: -.85px; font-weight: 650
   gap: 8px;
 }
 .el-overlay-dialog .el-dialog__footer > .el-button + .el-button { margin-inline-start: 0; }
-:is(.main-shell, .el-overlay, .copilot-panel) :is(button, a[href], summary, [tabindex="0"]):focus-visible {
+:is(.main-shell, .el-overlay, .copilot-panel) :is(button, a[href], summary, [tabindex="0"]:not(.el-input__inner):not(.el-select__input):not(.el-select__wrapper):not(.el-textarea__inner)):focus-visible {
   outline: 2px solid var(--ac-link);
   outline-offset: 2px;
   scroll-margin-block: 8px;

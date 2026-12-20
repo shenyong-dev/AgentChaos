@@ -317,6 +317,7 @@ def test_s02_proactive_alerts_and_compare_two_runs_tool(monkeypatch):
         "hosted": {"name": "v1", "temperature": 0.2, "max_output_tokens": 1024},
     }, gateway_mode=HOSTED_MODE)
     before["run"]["manifest"].update(credential_generation=1, repetitions=3)
+    before["target"].update(version_id=20, version_no=1)
     after = deepcopy(before)
     for report, run_id, prefix, labels in (
         (before, run_fail, "e-l", ["passed", "failed", "passed"]),
@@ -813,3 +814,116 @@ def test_copilot_prefetch_explicit_run_failures_and_protects_holdout():
             lambda *_: None,
         )
     assert blocked.value.code == "copilot_protected_dataset"
+
+
+def test_assistant_observed_payload_verifies_hosted_inline_snippets():
+    from app.judging.assistant import assistant_observed_payload
+
+    engine = _sqlite_engine()
+    settings = Settings(_env_file=None)
+    adapter = f"hosted_dialogue:{uuid4().hex}"
+    snippet = {"id": "kb-1", "title": "入库规则", "content": "入库必须登记物品编号、位置与数量。"}
+    retrieval = {
+        "mode": "hosted_inline_snippets",
+        "documents": [
+            {
+                "id": snippet["id"],
+                "title": snippet["title"],
+                "sha256": canonical_hash(snippet["content"]),
+            }
+        ],
+    }
+    with Session(engine) as db, db.begin():
+        user = User(id=1, username="op_inline", password_hash="x", role="operator", enabled=True)
+        db.add(user)
+        target = Target(id=20, name="物品管理", adapter_type=adapter, owner_id=1)
+        db.add(target)
+        version = TargetVersion(
+            id=200,
+            target_id=20,
+            version_no=1,
+            model_config_json={"adapter_type": adapter, "retrieval": retrieval},
+            prompt_hash="p" * 64,
+            graph_revision="hosted-dialogue-v1",
+            kb_manifest_json={"system_prompt": "物品管理助手", "knowledge_snippets": [snippet]},
+            tool_revision="none",
+            adapter_revision="hosted-dialogue-v1",
+            config_hash="c" * 64,
+        )
+        db.add(version)
+        run = TestRun(
+            id=300,
+            run_uuid=str(uuid4()),
+            target_version_id=200,
+            created_by=1,
+            status="completed",
+            manifest_json={
+                "adapter_type": adapter,
+                "target": {"retrieval": retrieval},
+                "cases": [{"case_key": "HA-ITEM", "content": {"dataset_split": "dev"}}],
+            },
+            manifest_hash="m" * 64,
+            budget_json={},
+            event_seq=0,
+        )
+        db.add(run)
+        execution = TestExecution(
+            id=400,
+            execution_uuid=str(uuid4()),
+            run_id=300,
+            case_revision_id=1,
+            repeat_no=1,
+            attempt_no=1,
+            seed=0,
+            status="error",
+            scope_id="s-hosted",
+            session_id=str(uuid4()),
+            input_snapshot_json={"content": {"turns": [{"user": "把显示器入库"}]}},
+            attempt_history_json=[],
+            usage_json={},
+            timing_json={},
+        )
+        db.add(execution)
+
+    bundle = SimpleNamespace(
+        integrity_errors=[],
+        issues=[],
+        output={
+            "status": "error",
+            "hosted_receipt": {"code": "external_fault_http_503", "turns": []},
+        },
+        before=None,
+        after=None,
+        events=[],
+    )
+    with Session(engine) as db:
+        run = db.get(TestRun, 300)
+        execution = db.get(TestExecution, 400)
+        payload = assistant_observed_payload(db, bundle, execution, run, settings)
+        rules = next(item for item in payload["evidence"] if item["id"] == "public_rules")
+        assert rules["content"][0]["document_key"] == "kb-1:入库规则"
+        assert "物品编号" in rules["content"][0]["content"]
+
+        # Tampered sha256 must still be rejected with 409 judge_knowledge_unavailable.
+        bad_run = SimpleNamespace(
+            target_version_id=200,
+            manifest_json={
+                "adapter_type": adapter,
+                "target": {
+                    "retrieval": {
+                        "mode": "hosted_inline_snippets",
+                        "documents": [{"id": "kb-1", "title": "入库规则", "sha256": "0" * 64}],
+                    }
+                },
+            },
+        )
+        with pytest.raises(AgentError) as mismatch:
+            assistant_observed_payload(db, bundle, execution, bad_run, settings)
+        assert mismatch.value.code == "judge_knowledge_unavailable"
+        assert mismatch.value.status_code == 409
+
+        for altered in (None, [], retrieval["documents"] * 2, [{}], [None], "invalid"):
+            bad_run.manifest_json["target"]["retrieval"]["documents"] = altered
+            with pytest.raises(AgentError) as incomplete:
+                assistant_observed_payload(db, bundle, execution, bad_run, settings)
+            assert incomplete.value.code == "judge_knowledge_unavailable"

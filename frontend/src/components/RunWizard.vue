@@ -281,6 +281,9 @@ async function load() {
     const preselected = !original && props.initialTargetVersionId
       ? versions.value.find(v => v.id === props.initialTargetVersionId && v.compatible
         && (!props.initialCase || v.adapter_type === adapter)) : undefined
+    if (!original && props.initialTargetVersionId && !preselected) {
+      throw new Error('筛选版本已不可执行或与用例不匹配，请关闭后重新选择版本。')
+    }
     const matchingVersion = preselected ?? versions.value.find(v => v.compatible && v.adapter_type === adapter)
     if (!original && props.initialCase && !matchingVersion) throw new Error('该用例所属对象暂无可执行版本，请核对对象与版本。')
     config.value = original ? clone(original.configuration) : { request_id: crypto.randomUUID(), target_version_id: matchingVersion?.id ?? versions.value.find(v=>v.compatible)?.id ?? 0, case_revision_ids: selected.map(c => c.id), repetitions: 1, seed: 13029, limits: { concurrency: 1, timeout_seconds: 300, max_steps: 100, max_model_calls: 20, max_tokens: 500000 }, budgets: { agent_microusd: 100_000, case_generator_microusd: 0, judge_microusd: 0 }, fault_profile_id: null }

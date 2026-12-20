@@ -1,6 +1,7 @@
 """Current case/source integration with a synthetic gateway and isolated Redis keys."""
 
 import json
+import os
 from uuid import uuid4
 
 import pytest
@@ -9,15 +10,37 @@ from redis import Redis
 
 from app.agents.errors import AgentError
 from app.core.config import Settings
-from app.db.engine import create_database_engine
+from app.db.seeds import seed_database
 from app.guidance.service import catalog
 from app.schemas.copilot import CopilotAsk, CopilotCreate
 from benchmarks.p04_trial.assistant import Assistant, PaidService, PilotSources
 
 
-def test_current_approved_case_and_friendly_action_survive_readback_without_session_recreation():
-    settings = Settings().model_copy(update={"copilot_local_unlimited_calls": True})
-    engine = create_database_engine(settings)
+@pytest.fixture
+def approved_case():
+    from test_database import TEST_PASSWORD, disposable_database, migrate
+    from test_executor import add_case
+
+    with disposable_database("T17I") as engine:
+        migrate(engine)
+        seed_database(engine, TEST_PASSWORD)
+        case_id = add_case(engine, [
+            {"user": "只查看 A101 的预约草稿。"},
+            {"user": "人数改为 8 人。"},
+            {"user": "取消草稿，不要提交。"},
+        ])
+        yield engine, case_id
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.getenv("AC_INTEGRATION") != "1", reason="isolated MySQL/Redis")
+def test_current_approved_case_and_friendly_action_survive_readback_without_session_recreation(
+    approved_case,
+):
+    engine, case_id = approved_case
+    settings = Settings().model_copy(
+        update={"copilot_local_unlimited_calls": True, "mysql_database": engine.url.database}
+    )
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     prefix = "ac:p04-control:" + uuid4().hex
 
@@ -72,7 +95,7 @@ def test_current_approved_case_and_friendly_action_survive_readback_without_sess
                 page="library",
                 catalog_hash=catalog()[1],
                 object_kind="case",
-                object_id="7",
+                object_id=str(case_id),
             ),
         )
         rid = uuid4()
@@ -83,7 +106,7 @@ def test_current_approved_case_and_friendly_action_survive_readback_without_sess
             CopilotAsk(
                 request_id=rid,
                 context_hash=created["context_hash"],
-                question="Explicit mechanical question",
+                question="当前选中的测试用例有哪几轮，各轮要核对什么？",
             ),
         )
         assert result["status"] == "completed"
@@ -98,4 +121,3 @@ def test_current_approved_case_and_friendly_action_survive_readback_without_sess
         assert all(key.startswith(prefix) for key in keys)
         if keys:
             redis.delete(*keys)
-        engine.dispose()

@@ -40,6 +40,43 @@ def load_dataset(task="T12"):
     return value
 
 
+def batch_manifest(settings, dataset):
+    protocol = manifest(settings)
+    # T12 is the fixed 30-sample scientific cohort. Keep T17B and run samples at 12.
+    if dataset.get("version") == "T12-calibration-v1" and dataset == load_dataset("T12"):
+        protocol["limits"]["calls"] = 30
+    return protocol
+
+
+def scientific_status(batch, settings, *, allow_control=False):
+    """Same eligibility decision for the UI and the execution judge."""
+    def status(stage, reason):
+        return {"ready": stage == "ready", "stage": stage, "reason": reason}
+
+    frozen = batch["frozen"]
+    dataset = frozen["dataset"]
+    if dataset.get("version") != "T12-calibration-v1" or dataset != load_dataset("T12"):
+        return status("practice", "日常批次不用于科研校准，请使用 30 条预约样本。")
+    if frozen.get("mode") != "real_provider" and not (
+        allow_control and frozen.get("mode") == "offline_double"
+    ):
+        return status("offline", "离线批次仅供流程验证，不可用于真实科研校准。")
+    current = batch_manifest(settings, dataset)
+    protocol = batch["evaluation_protocol"]
+    if frozen["manifest"] != current or (protocol is not None and protocol != current):
+        return status("outdated", "裁判协议已变更，请按当前协议新建科研批次。")
+    ids = {row["id"] for row in dataset["samples"]}
+    if not batch["seal"] or set(batch["labels"]) != ids:
+        return status("label", f"请审核员标注并封存，已标注 {len(batch['labels'])} / 30 条。")
+    if set(batch["results"]) != ids or not protocol:
+        return status("evaluate", f"操作员核费后评价，已返回 {len(batch['results'])} / 30 条。")
+    if batch["pending_reviews"]:
+        return status("review", f"还有 {len(batch['pending_reviews'])} 条分歧待审核员复核。")
+    if not batch["statistics"]["usable_assessments"]:
+        return status("unusable", "没有有效的可比评价，请核对异常记录。")
+    return status("ready", "批次符合当前裁判协议，可用于场地预约执行。")
+
+
 class JudgeService:
     authenticate = CaseService.authenticate
     role = staticmethod(CaseService.role)
@@ -163,7 +200,7 @@ class JudgeService:
                 self.role(s, owner, "operator")
                 source, rows = self._rows(s, owner, batch)
                 frozen = evidence.read(source)
-            schema = frozen["dataset"]["schema_version"]
+            schema = frozen["dataset"].get("schema_version", "T12")
             authorization(self.settings, schema, local_approval=True)
             seal = next((v for r, v in rows if r.metadata_json.get("phase") == "seal"), None)
             if (
@@ -212,6 +249,19 @@ class JudgeService:
                 "local_authorization",
             )
 
+    def scientific_preflight(self):
+        if self.gateway_factory:
+            return "离线流程验证，不可用于真实科研校准。"
+        try:
+            finite = authorization(self.settings, "T12")
+            budget = JudgeBudget(self.redis, self.settings, "scientific-preview", None)
+            if finite and not budget.dev_open:
+                return "当前授权最多支持 12 次调用，无法完成 30 条科研校准。请先核对授权。"
+            budget.check_ready()
+        except AgentError as exc:
+            return exc.message
+        return ""
+
     def _evaluation_access(self, role, batch, frozen, rows, seal):
         results = self._values(rows, "result")
         attempted = {r.metadata_json.get("sample_id") for r, _ in rows if r.kind == "judge_call"}
@@ -249,7 +299,7 @@ class JudgeService:
                 )
             if not eligible:
                 raise AgentError("judge_batch_complete", "本批评价已返回，请查看结果。", 409)
-            current = manifest(self.settings)
+            current = batch_manifest(self.settings, frozen["dataset"])
             protocol = next(
                 (v for r, v in rows if r.metadata_json.get("phase") == "protocol"),
                 seal["manifest"],
@@ -266,19 +316,22 @@ class JudgeService:
                 )
             if not self.gateway_factory:
                 approval = self._local_approval(batch, frozen, rows, seal)
-                authorization(
+                finite = authorization(
                     self.settings,
-                    frozen["dataset"]["schema_version"],
+                    frozen["dataset"].get("schema_version", "T12"),
                     local_approval=bool(approval),
                 )
-                JudgeBudget(
+                budget = JudgeBudget(
                     self.redis,
                     self.settings,
                     str(batch),
                     None,
                     limits=protocol["limits"],
                     approval=approval,
-                ).check_ready()
+                )
+                if len(ids) > budget.caps(finite and not budget.dev_open)[1]:
+                    raise AgentError("judge_batch_limit", "调用上限不足，请核对授权。", 403)
+                budget.check_ready()
                 if approval:
                     value["authorization"] = {
                         "scope": "local_batch",
@@ -302,13 +355,14 @@ class JudgeService:
                 )
             if old:
                 return self.read(owner, batch)
+            dataset = load_dataset(self.dataset_task)
             self._append(
                 owner,
                 batch,
                 "judge_request",
                 {
-                    "dataset": load_dataset(self.dataset_task),
-                    "manifest": manifest(self.settings),
+                    "dataset": dataset,
+                    "manifest": batch_manifest(self.settings, dataset),
                     "created_at": datetime.now(UTC).isoformat(),
                     "mode": "offline_double" if self.gateway_factory else "real_provider",
                 },
@@ -392,7 +446,7 @@ class JudgeService:
                     "judge_labels_incomplete", "需先真人标注本批全部样本并核对哈希。", 409
                 )
             # One authenticated annotator in this first calibration, declared honestly.
-            protocol = manifest(self.settings)
+            protocol = batch_manifest(self.settings, frozen["dataset"])
             if protocol != frozen["manifest"]:
                 raise AgentError(
                     "judge_protocol_changed", "评价定义已变更，需新建批次重新声明。", 409
@@ -457,7 +511,7 @@ class JudgeService:
                 protocol = seal["manifest"]
                 # Freeze final implementation before the first provider request. Labels stay sealed.
                 self._append(source.owner_id, batch, "judge_result", protocol, "protocol")
-            current_protocol = manifest(self.settings)
+            current_protocol = batch_manifest(self.settings, frozen["dataset"])
             if protocol != current_protocol and not any(
                 r.metadata_json.get("phase") == "compatibility" for r, _ in rows
             ):
@@ -622,7 +676,7 @@ class JudgeService:
                 {k: v for k, v in labels.items() if k in ids},
                 {k: v for k, v in results.items() if k in ids},
             )
-        return {
+        detail = {
             "batch_id": str(batch),
             "owner_id": source.owner_id,
             "frozen": frozen,
@@ -647,6 +701,9 @@ class JudgeService:
                 for r, v in rows
             ],
         }
+
+        detail["scientific"] = scientific_status(detail, self.settings)
+        return detail
 
     def page(self, owner):
         with Session(self.engine) as s:

@@ -79,7 +79,7 @@ test('member connects a native HTTP Agent, adds a retrieval check and selects a 
   const wizard = page.getByRole('dialog', { name: '新建运行' })
   await expect(wizard.getByText(row.case_key, { exact: true })).toBeVisible()
   await expect(wizard.getByText(/等待审核|该用例修订当前不可运行/)).toHaveCount(0)
-  await wizard.getByRole('button', { name: '下一步：运行条件' }).click()
+  await expect(wizard.getByRole('combobox', { name: '故障配置' })).toBeVisible()
   await selectControl(page, wizard.getByRole('combobox', { name: '故障配置' }), { label: '回执超时 · 故障组' })
   await expect(wizard.getByText('回执超时 · 故障组', { exact: true })).toBeVisible()
   expect(paths).toEqual(['/api/v1/external-agents/self-service/challenge', '/api/v1/external-agents/self-service/connect', '/api/v1/external-agents/cases'])

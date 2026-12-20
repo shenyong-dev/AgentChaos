@@ -871,10 +871,9 @@ def test_booking_and_refund_runtime_route_propagation_continuation_and_legacy_re
             )
             return meta, st, snap
 
-        def view(self, user_id, session_id, read_previous_version=False):
-            meta, st, _ = self.snapshot(user_id, session_id, read_previous_version)
+        def view_from_snapshot(self, meta, st, snapshot):
             return {
-                "session_id": str(session_id),
+                "session_id": meta["session_id"],
                 "revision": meta["revision"],
                 "version_id": meta["version_id"],
                 "config_hash": meta["config_hash"],

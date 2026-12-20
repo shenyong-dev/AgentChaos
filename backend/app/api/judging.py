@@ -23,7 +23,7 @@ from app.judging.assistant import DEFAULT_RUBRIC, assistant_authorization
 from app.judging.assistant.executions import AssistantExecutionService
 from app.judging.budget import dev_open_judge
 from app.judging.executions import ExecutionJudgeService
-from app.judging.service import JudgeService
+from app.judging.service import JudgeService, load_dataset
 from app.schemas.common import Envelope, ErrorEnvelope
 from app.schemas.judging import (
     DisagreementReview,
@@ -183,7 +183,11 @@ def create_run_batch(
 def preview_templates(request: Request, user: Identity, service: Service) -> Envelope[dict]:
     with Session(service.engine) as session:
         service.role(session, user, "operator")
-    return Envelope(data=templates(), request_id=request.state.request_id)
+    catalog = templates()
+    catalog["scientific"] = {
+        **load_dataset("T12"), "preflight_notice": service.scientific_preflight()
+    }
+    return Envelope(data=catalog, request_id=request.state.request_id)
 
 
 @router.post("/calibration-templates", status_code=201)

@@ -32,8 +32,20 @@ const section = computed(() => {
   return path === '/targets' ? 'targets' : path === '/library' ? 'library' : path === '/workbench' ? 'runs' : 'overview'
 })
 const titles = { targets: '对象与版本', library: '开发用例库', runs: '测试工作台' }
-const busy = ref(false), error = ref(''), q = ref(''), filter = ref(''), cursor = ref(0), history = ref<number[]>([])
+const busy = ref(false), error = ref(''), q = ref(''), filter = ref(''), versionFilter = ref(''), cursor = ref(0), history = ref<number[]>([])
 const runs = ref<Page<RunRow>>(), cases = ref<Page<CaseRow>>(), versions = ref<Page<VersionRow>>()
+const filterVersions = ref<VersionRow[]>([])
+let filterVersionsAuth = ''
+let versionRequest = 0
+const versionsLoading = ref(false), versionsError = ref('')
+const createVersion = ref<number>()
+const filteredVersion = computed(() => filterVersions.value.find(v => String(v.id) === versionFilter.value))
+const versionWarning = computed(() => {
+  if (!versionFilter.value || versionsLoading.value || versionsError.value) return ''
+  if (!filteredVersion.value) return '筛选版本已不可见，请清除筛选或重新选择。'
+  if (!filteredVersion.value.compatible) return '筛选版本当前不可执行，仅供查阅。请切换至可执行版本后新建运行。'
+  return ''
+})
 const expandedVersionGroups = ref(new Set<number>())
 const detail = ref<CaseDetail>(), caseOpen = ref(false)
 const focusExpectedOnOpen = ref(false)
@@ -84,16 +96,68 @@ const versionGroups = computed(() => {
   for (const group of groups.values()) group.rows.sort((a, b) => Number(b.compatible) - Number(a.compatible))
   return groups
 })
+const filterVersionGroups = computed(() => {
+  const groups = new Map<number, { targetId: number; name: string; rows: VersionRow[] }>()
+  for (const row of filterVersions.value) {
+    let group = groups.get(row.target_id)
+    if (!group) {
+      group = { targetId: row.target_id, name: targetDisplayName(row.target), rows: [] }
+      groups.set(row.target_id, group)
+    }
+    group.rows.push(row)
+  }
+  return [...groups.values()].map(group => ({
+    ...group,
+    rows: [...group.rows].sort((a, b) => Number(b.compatible) - Number(a.compatible) || b.version_no - a.version_no),
+  }))
+})
+function versionOptionLabel(row: VersionRow) {
+  const base = `${targetDisplayName(row.target)} · V${row.version_no}`
+  return row.compatible ? base : `${base}（历史）`
+}
+async function ensureFilterVersions(force = false) {
+  const auth = workspace.authorization.value
+  if (!auth || (versionsLoading.value && !force && filterVersionsAuth === auth)) return
+  if (!force && filterVersionsAuth === auth && filterVersions.value.length && !versionsError.value) return
+  const ticket = ++versionRequest
+  if (filterVersionsAuth !== auth) filterVersions.value = []
+  filterVersionsAuth = auth
+  versionsLoading.value = true
+  versionsError.value = ''
+  const rows: VersionRow[] = []
+  let cursor: number | null = null
+  try {
+    do {
+      const suffix: string = cursor === null ? '' : '&cursor=' + cursor
+      const data: Page<VersionRow> = await evidenceGet('/workbench/versions?limit=50' + suffix, auth)
+      if (ticket !== versionRequest || auth !== workspace.authorization.value) return
+      rows.push(...data.items)
+      if (!data.has_more) break
+      if (!data.next_cursor || (cursor !== null && data.next_cursor >= cursor)) {
+        throw new Error('版本列表分页异常。')
+      }
+      cursor = data.next_cursor
+    } while (true)
+    filterVersions.value = rows
+  } catch (e) {
+    if (ticket === versionRequest && auth === workspace.authorization.value) {
+      filterVersions.value = []
+      versionsError.value = '未能读取完整版本列表。' + (e as Error).message
+    }
+  } finally {
+    if (ticket === versionRequest) versionsLoading.value = false
+  }
+}
 function toggleVersionGroup(id: number) {
   if (expandedVersionGroups.value.has(id)) expandedVersionGroups.value.delete(id)
   else expandedVersionGroups.value.add(id)
 }
-function clearCaseFilters() { q.value = ''; filter.value = ''; caseOrder.value = 'newest'; void load(true) }
+function clearCaseFilters() { q.value = ''; filter.value = ''; versionFilter.value = ''; caseOrder.value = 'newest'; void load(true) }
 const appliedRunQuery = ref('')
 useSectionView(path => ({
   list: {
     term: path === '/workbench' ? appliedRunQuery.value : q.value,
-    filter: filter.value, order: caseOrder.value, cursor: cursor.value,
+    filter: filter.value, version: versionFilter.value, order: caseOrder.value, cursor: cursor.value,
     history: [...history.value], expanded: [...expandedVersionGroups.value],
   },
 }))
@@ -101,6 +165,7 @@ function queryString() {
   const p = new URLSearchParams({ cursor: String(cursor.value), limit: '20' })
   const term = section.value === 'runs' ? appliedRunQuery.value : q.value
   if (term) p.set('q', term)
+  if (versionFilter.value) p.set('target_version_id', versionFilter.value)
   if (section.value === 'library') {
     p.set('order', caseOrder.value)
     if (filter.value) p.set('category', filter.value)
@@ -142,10 +207,29 @@ function focusExpectedSection() {
   focusExpectedOnOpen.value = false
   document.getElementById('guide-expected')?.focus()
 }
-function openCreate() { directCase.value = undefined; if (route.query.source) { createOpen.value = false; void router.replace({ query: { ...route.query, source: undefined, action: undefined, pair: undefined, repair_version: undefined, external_fault: undefined } }).then(() => { createOpen.value = true }) } else createOpen.value = true }
+function openCreate() {
+  directCase.value = undefined
+  createVersion.value = undefined
+  if (versionFilter.value && !workspace.pendingRun.value) {
+    if (versionsLoading.value || !filteredVersion.value?.compatible || versionsError.value) {
+      document.getElementById('version-filter-feedback')?.focus()
+      return
+    }
+    createVersion.value = filteredVersion.value.id
+  }
+  if (!route.query.source) {
+    createOpen.value = true
+    return
+  }
+  createOpen.value = false
+  void router.replace({ query: {
+    ...route.query, source: undefined, action: undefined, pair: undefined, repair_version: undefined, external_fault: undefined,
+  } }).then(() => { createOpen.value = true })
+}
 function closeWizard() {
   if (createOpen.value) return
   createRendered.value = false
+  createVersion.value = undefined
   directCase.value = undefined
 }
 function guideRow(data: CaseDetail): CaseRow { const g = data.guidance; return { id: data.case_revision_id, case_key: g.case_key, revision: g.revision, family_key: String(data.dsl.family_key), category: String(data.dsl.category), split: 'dev', content_hash: data.content_hash, turns: g.turns.length, review_status: String(data.dsl.review_status ?? 'approved'), runnable: true, adapter_type: String(data.dsl.adapter_type ?? 'langgraph_booking'), knowledge_profile: g.prerequisites.knowledge_profile, default_knowledge_compatible: g.prerequisites.default_knowledge_compatible, guidance: { title: g.title, risk: g.risk, status: g.status, guide_hash: g.guide_hash } } }
@@ -157,13 +241,24 @@ watch([section, workspace.authorization], () => {
   q.value = saved ? saved.term : ''
   appliedRunQuery.value = section.value === 'runs' ? q.value : ''
   filter.value = saved ? saved.filter : ''
+  createVersion.value = undefined
+  versionFilter.value = saved?.version ?? ''
   caseOrder.value = saved ? saved.order : 'newest'
   cursor.value = saved ? saved.cursor : 0
   history.value = saved ? [...saved.history] : []
   expandedVersionGroups.value = new Set(saved?.expanded)
   runs.value = undefined; cases.value = undefined; versions.value = undefined
   detail.value = undefined; caseOpen.value = false; createOpen.value = false
-  if (workspace.authorization.value) void load()
+  if (workspace.authorization.value) {
+    void load()
+    if (section.value === 'library' || section.value === 'runs') void ensureFilterVersions()
+  } else {
+    filterVersions.value = []
+    filterVersionsAuth = ''
+    versionRequest++
+    versionsLoading.value = false
+    versionsError.value = ''
+  }
 }, { immediate: true })
 watch([() => route.query.source, () => route.query.pair, () => route.query.create, () => route.query.case_id, workspace.authorization], async () => {
   const header = workspace.authorization.value, path = route.fullPath, epoch = session.epoch.value
@@ -208,7 +303,7 @@ watch([() => route.query.guide_case, () => route.query.prepare_case, workspace.a
     void router.replace({ query: { ...route.query, prepare_case: undefined, guide_case: undefined } })
   } catch (e) { if (valid()) error.value = (e as Error).message }
 }, { immediate: true })
-onBeforeUnmount(() => generation++)
+onBeforeUnmount(() => { generation++; versionRequest++ })
 </script>
 <template>
   <section class="workspace-page">
@@ -273,6 +368,14 @@ onBeforeUnmount(() => generation++)
           @clear="load(true)">
           <template #prefix><Search aria-hidden="true" /></template>
         </ElInput>
+        <ElSelect v-model="versionFilter" class="form-select version-filter-select" popper-class="form-select-dropdown version-filter-menu" :loading="versionsLoading"
+          :fit-input-width="false" filterable clearable :empty-values="[null, undefined]" value-on-clear=""
+          placeholder="全部版本" aria-label="版本筛选" @change="load(true)" @visible-change="open => open && ensureFilterVersions()">
+          <ElOption value="" data-value="" label="全部版本" />
+          <ElOptionGroup v-for="group in filterVersionGroups" :key="group.targetId" :label="group.name">
+            <ElOption v-for="row in group.rows" :key="row.id" :value="String(row.id)" :data-value="String(row.id)" :label="versionOptionLabel(row)" />
+          </ElOptionGroup>
+        </ElSelect>
         <ElSelect v-model="filter" class="form-select" popper-class="form-select-dropdown" :fit-input-width="true"
           :empty-values="[null, undefined]" placeholder="请选择" :aria-label="section === 'library' ? '用例类别' : '运行状态'"
           @change="section === 'runs' && load(true)">
@@ -296,8 +399,17 @@ onBeforeUnmount(() => generation++)
           <ElOption value="oldest" data-value="oldest" label="最早加入优先" />
         </ElSelect>
         <ElButton native-type="submit" :loading="busy">筛选</ElButton>
-        <ElButton :icon="Refresh" :disabled="busy" @click="load(section === 'library')">刷新</ElButton>
+        <ElButton :icon="Refresh" :disabled="busy" @click="load(section === 'library'); ensureFilterVersions(true)">刷新</ElButton>
       </form>
+      <div v-if="(section === 'library' || section === 'runs') && (versionsError || versionFilter)" id="version-filter-feedback" tabindex="-1" class="version-filter-feedback" role="status">
+        <template v-if="versionsError || versionWarning">
+          <span>{{ versionsError || versionWarning }}</span>
+          <ElButton v-if="versionsError" :loading="versionsLoading" @click="ensureFilterVersions(true)">重新读取版本</ElButton>
+        </template>
+        <span v-else-if="versionsLoading">正在核对版本…</span>
+        <span v-else-if="filteredVersion">{{ section === 'library' ? '同一对象的用例可跨版本复用。新建运行将使用' : '仅显示此版本的运行。新建运行将使用' }} {{ versionOptionLabel(filteredVersion) }}</span>
+        <ElButton v-if="versionFilter" @click="versionFilter = ''; load(true)">清除版本</ElButton>
+      </div>
       <p v-if="busy && (section === 'runs' || section === 'overview' || !pageData)" role="status" class="workspace-loading">正在读取真实记录…</p>
       <template v-if="section === 'targets'">
         <section v-if="versions?.items.length" class="catalog-panel version-inventory" aria-labelledby="version-inventory-title" :aria-busy="busy">
@@ -357,7 +469,7 @@ onBeforeUnmount(() => generation++)
             </tbody>
           </table>
           </div>
-          <div v-else-if="!busy && !error" class="library-empty"><component :is="moduleIcons.library" aria-hidden="true" /><p role="status">没有匹配的开发用例</p><ElButton v-if="q || filter || caseOrder !== 'newest'" class="ac-action" @click="clearCaseFilters">清空筛选</ElButton></div>
+          <div v-else-if="!busy && !error" class="library-empty"><component :is="moduleIcons.library" aria-hidden="true" /><p role="status">没有匹配的开发用例</p><ElButton v-if="q || filter || versionFilter || caseOrder !== 'newest'" class="ac-action" @click="clearCaseFilters">清空筛选</ElButton></div>
         </section>
       </template>
       <template v-else>
@@ -380,8 +492,8 @@ onBeforeUnmount(() => generation++)
           </RouterLink>
         </section>
         <div v-else-if="runs && !busy" class="workspace-empty">
-          <h2>{{ appliedRunQuery || filter ? '没有匹配的运行' : '还没有运行记录' }}</h2>
-          <ElButton v-if="appliedRunQuery || filter" @click="q = ''; filter = ''; load(true)">清空筛选</ElButton>
+          <h2>{{ appliedRunQuery || filter || versionFilter ? '没有匹配的运行' : '还没有运行记录' }}</h2>
+          <ElButton v-if="appliedRunQuery || filter || versionFilter" @click="q = ''; filter = ''; versionFilter = ''; load(true)">清空筛选</ElButton>
           <RouterLink v-else class="ac-action" to="/library">浏览开发用例 <Right aria-hidden="true" /></RouterLink>
         </div>
       </template>
@@ -405,7 +517,7 @@ onBeforeUnmount(() => generation++)
         </ElButton>
       </template>
     </ElDialog>
-    <RunWizard v-if="createRendered" v-model="createOpen" :initial-case="directCase" :from-library="section === 'library' && selected.length > 0" :start-pair="route.query.pair === '1' && route.query.action === 'copy'" :initial-external-fault="initialExternalFault" :source-run-id="typeof route.query.source === 'string' ? route.query.source : undefined" :initial-target-version-id="typeof route.query.repair_version === 'string' && /^\d+$/.test(route.query.repair_version) ? Number(route.query.repair_version) : undefined" :action="route.query.action === 'rerun' ? 'rerun' : route.query.action === 'copy' ? 'copy' : 'new'" @closed="closeWizard" />
+    <RunWizard v-if="createRendered" v-model="createOpen" :initial-case="directCase" :from-library="section === 'library' && selected.length > 0" :start-pair="route.query.pair === '1' && route.query.action === 'copy'" :initial-external-fault="initialExternalFault" :source-run-id="typeof route.query.source === 'string' ? route.query.source : undefined" :initial-target-version-id="typeof route.query.repair_version === 'string' && /^\d+$/.test(route.query.repair_version) ? Number(route.query.repair_version) : createVersion" :action="route.query.action === 'rerun' ? 'rerun' : route.query.action === 'copy' ? 'copy' : 'new'" @closed="closeWizard" />
   </section>
 </template>
 
@@ -453,6 +565,15 @@ onBeforeUnmount(() => generation++)
 .workspace-result-filters.library-filters { gap: 9px; margin-bottom: 15px; }
 .library-filter-title { flex: 1 0 100%; }
 .library-filters .el-input { flex: 1 1 200px; max-width: 410px; }
+.workspace-result-filters .version-filter-select { flex: 0 1 230px; min-width: 170px; }
+.version-filter-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 13px; color: var(--ac-muted); overflow-wrap: anywhere; }
+:global(.version-filter-menu.el-popper) { max-width: calc(100vw - 24px); }
+:global(.version-filter-menu .el-select-dropdown__item),
+:global(.version-filter-menu .el-select-group__title) { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+@media (max-width: 760px) {
+  .workspace-result-filters .version-filter-select { flex: 1 0 100%; width: 100%; grid-column: 1 / -1; }
+  :global(.version-filter-menu .el-select-dropdown__item) { min-height: 44px; }
+}
 .case-selection-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .case-selection-summary > .el-button { margin: 0; }
 @media(max-width:760px) { .case-selection-summary > .el-button { min-height: 44px; } }

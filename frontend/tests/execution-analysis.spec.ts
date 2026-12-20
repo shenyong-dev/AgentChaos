@@ -60,7 +60,7 @@ async function fixture(page: Page, options: {adapter?:string; enabled?:boolean; 
     if (path.endsWith('/events')) return send({items:[], next_cursor:caseSnapshot.cursor, has_more:false, high_watermark:0, run_status:'completed', pending_model_observations:0})
     if (path.endsWith(`/executions/${first}/assertions`)) return send({execution_id:first, items:[], summary:null, versions:[], has_more:false,next_cursor:null})
     if (path.endsWith('/judging/access')) return send({role:'operator',judge_enabled:true})
-    if (path.startsWith('/api/v1/judging/executions/')) return send({items:[],human_reviews:[]})
+    if (path.startsWith('/api/v1/judging/executions/')) return send({adapter_type:'langgraph_booking',items:[],human_reviews:[]})
     return route.fulfill({status:404,json:{error:{message:'未配置此本地替身'}}})
   })
   return {writes, unexpected, errors}

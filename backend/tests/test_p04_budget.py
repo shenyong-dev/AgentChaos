@@ -9,6 +9,8 @@ from app.agents.errors import AgentError
 from app.core.config import Settings
 from benchmarks.p04_trial import budget as b
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def account(tmp_path, monkeypatch):

@@ -527,7 +527,7 @@ async function submit() {
   padding: 7px 10px; border: 1px solid var(--ac-border); border-radius: 8px;
   background: var(--ac-surface); color: var(--ac-text); font: inherit;
 }
-.self-form :is(input, select, textarea):focus-visible { outline: 2px solid var(--ac-link); outline-offset: -2px; }
+.self-form :is(input:not([type=radio],[type=checkbox]), select, textarea):focus-visible { outline: none; border-color: var(--ac-link); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-link) 18%, transparent); }
 .dns-panel, .self-row { display: grid; gap: 10px; }
 .dns-panel, .dify-address-suggestion { background: var(--ac-surface-raised); padding: 12px; border-radius: 8px; }
 .dify-address-suggestion { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; justify-content: space-between; }

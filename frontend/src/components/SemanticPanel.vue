@@ -2,6 +2,7 @@
 import { canOperate, canReview } from '../roles'
 import InfoHint from './InfoHint.vue'
 import { sessionFetch } from '../api/session'
+import { sceneLabel, type BatchScene, type ScientificStatus } from '../calibration'
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { ElButton, ElInput, ElSelect, ElOption } from 'element-plus'
 import { Refresh, Right } from '@element-plus/icons-vue'
@@ -42,11 +43,52 @@ type Result = {
 }
 type Review = { ai_result_hash: string; support: string; explanation: string; note: string; reviewer_username: string }
 type Access = { role: string; judge_enabled: boolean; assistant_enabled?: boolean; assistant_reason?: string | null }
+type CalibrationBatchSummary = { batch_id: string; created_at: string; scene?: BatchScene }
+type CalibrationBatchDetail = { batch_id: string; scientific?: ScientificStatus }
+type CalibrationGuide = {
+  title: string
+  detail: string
+  actionLabel: string
+  to: { path: string; query?: Record<string, string> }
+}
 
-const props = defineProps<{ executionId: string; authorization: string; standalone?: boolean; resultHash?: string | null }>()
-const data = ref<{ items: Result[]; human_reviews: Review[] }>(), access = ref<Access>()
-const busy = ref(false), error = ref(''), calibration = ref(''), support = ref(''), explanation = ref(''), note = ref('')
+const props = defineProps<{
+  executionId: string
+  authorization: string
+  standalone?: boolean
+  resultHash?: string | null
+  adapterType?: string
+  initialCalibration?: string
+}>()
+const emit = defineEmits<{ notFound: [executionId: string] }>()
+const data = ref<{ items: Result[]; human_reviews: Review[]; adapter_type?: string | null }>(), access = ref<Access>()
+const busy = ref(false), error = ref(''), calibration = ref(props.initialCalibration ?? ''), support = ref(''), explanation = ref(''), note = ref('')
+const calibrationBatches = ref<CalibrationBatchSummary[]>([]), batchesLoaded = ref(false), loadingBatches = ref(false)
+const status = ref<ScientificStatus>(), checking = ref(false), checkError = ref(''), listError = ref('')
+let checkSeq = 0
 const selectedMode = ref<JudgeMode>()
+const adapter = computed(() => data.value?.adapter_type === undefined ? props.adapterType : data.value.adapter_type)
+const booking = computed(() => adapter.value === 'langgraph_booking')
+const researchLink = computed(() => ({ path: '/judging', query: { create: 'scientific', return_execution: props.executionId } }))
+const calibrationGuide = computed<CalibrationGuide | null>(() => {
+  const state = status.value
+  if (!booking.value || !state || state.ready) return null
+  const titles = {
+    practice: '该批次仅用于日常评价', offline: '离线批次不能用于真实评价',
+    outdated: '需要重新校准', label: '等待人工封存', evaluate: '等待批次评价',
+    review: '等待分歧复核', unusable: '暂无可比评价', ready: '已核对',
+  }
+  const step = state.stage
+  const restart = ['practice', 'offline', 'outdated'].includes(step)
+  const query: Record<string, string> = { return_execution: props.executionId }
+  if (step === 'review') query.pending = '1'
+  if (step === 'evaluate') query.focus = 'evaluate'
+  return {
+    title: titles[step], detail: state.reason,
+    actionLabel: restart ? '新建科研批次' : step === 'evaluate' ? '查看评价条件' : '查看批次',
+    to: restart ? researchLink.value : { path: '/judging/' + calibration.value.trim(), query },
+  }
+})
 const views = [
   { mode: 'assistant', label: '日常评判' },
   { mode: 'calibrated', label: '科研校准' },
@@ -114,7 +156,12 @@ async function api<T>(path: string, body?: unknown): Promise<T> {
     signal: AbortSignal.timeout(body ? 60000 : 20000),
   })
   const value = await r.json()
-  if (!r.ok) throw new Error(`${value.error?.message ?? '读取失败'}（HTTP ${r.status}）`)
+  if (!r.ok) {
+    const err = new Error(`${value.error?.message ?? '读取失败'}（HTTP ${r.status}）`) as Error & { status?: number; code?: string }
+    err.status = r.status
+    err.code = value.error?.code
+    throw err
+  }
   return value.data
 }
 
@@ -124,10 +171,13 @@ async function load() {
   busy.value = true; error.value = ''
   try {
     const identity = await api<Access>('/access')
-    const result = await api<{ items: Result[]; human_reviews: Review[] }>(`/executions/${executionId}`)
+    const result = await api<{ items: Result[]; human_reviews: Review[]; adapter_type?: string | null }>(`/executions/${executionId}`)
     if (alive && current === revision) { access.value = identity; data.value = result }
   } catch (e) {
-    if (alive && current === revision) error.value = (e as Error).message
+    if (alive && current === revision) {
+      error.value = (e as Error).message
+      if ((e as Error & { status?: number }).status === 404) emit('notFound', executionId)
+    }
   } finally {
     if (alive && current === revision) busy.value = false
   }
@@ -138,20 +188,49 @@ function selectMode(mode: JudgeMode) {
   support.value = ''; explanation.value = ''; note.value = ''
 }
 
+async function checkCalibration() {
+  const ticket = ++checkSeq
+  const id = calibration.value.trim()
+  status.value = undefined
+  checkError.value = ''
+  checking.value = false
+  if (!booking.value || !id || pinned.value || !canOperate(access.value?.role)) return
+  if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id)) {
+    checkError.value = '请输入完整的批次 UUID。'
+    return
+  }
+  checking.value = true
+  try {
+    const detail = await api<CalibrationBatchDetail>('/calibrations/' + encodeURIComponent(id))
+    if (detail.batch_id !== id.toLowerCase() || !detail.scientific) throw new Error('无法核对该批次资格，请刷新。')
+    if (alive && ticket === checkSeq) status.value = detail.scientific
+  } catch (e) {
+    if (alive && ticket === checkSeq) checkError.value = (e as Error).message
+  } finally {
+    if (ticket === checkSeq) checking.value = false
+  }
+}
+watch([calibration, booking, access], checkCalibration, { flush: 'sync' })
+
 async function evaluate(mode: JudgeMode) {
+  if (busy.value || (mode === 'calibrated' && (!booking.value || !status.value?.ready))) return
   const current = ++revision
   busy.value = true; error.value = ''
   try {
     const body = mode === 'assistant'
       ? { request_id: crypto.randomUUID(), mode: 'assistant' }
-      : { request_id: crypto.randomUUID(), mode: 'calibrated', calibration_batch_id: calibration.value }
+      : { request_id: crypto.randomUUID(), mode: 'calibrated', calibration_batch_id: calibration.value.trim() }
     await api(`/executions/${props.executionId}`, body)
     if (alive && current === revision) {
       selectMode(mode)
       await load()
     }
   } catch (e) {
-    if (alive && current === revision) error.value = (e as Error).message
+    if (alive && current === revision) {
+      const err = e as Error & { status?: number; code?: string }
+      error.value = err.message
+      if (mode === 'calibrated' && err.status === 409) await checkCalibration()
+    }
   } finally {
     if (alive && current === revision) busy.value = false
   }
@@ -175,11 +254,42 @@ async function review() {
   }
 }
 
+function batchOptionLabel(item: CalibrationBatchSummary) {
+  const prefix = item.scene ? `${sceneLabel(item.scene)} · ` : ''
+  const when = new Date(item.created_at)
+  const timeText = Number.isNaN(when.getTime()) ? item.created_at : when.toLocaleString('zh-CN', { hour12: false })
+  return `${prefix}${item.batch_id.slice(0, 8)} · ${timeText}`
+}
+
+async function ensureCalibrationBatches(force = false) {
+  if (!props.authorization || loadingBatches.value || (batchesLoaded.value && !force)) return
+  loadingBatches.value = true
+  listError.value = ''
+  try {
+    calibrationBatches.value = await api<CalibrationBatchSummary[]>('/calibrations')
+    batchesLoaded.value = true
+  } catch (e) {
+    listError.value = '读取批次失败，可重新展开或输入 UUID。' + (e as Error).message
+  } finally {
+    loadingBatches.value = false
+  }
+}
+
+watch(() => props.initialCalibration, next => {
+  calibration.value = next ?? ''
+})
+
+
 watch(() => [props.executionId, props.authorization], () => {
   revision++
   selectedMode.value = undefined
+  ++checkSeq
+  status.value = undefined
+  calibrationBatches.value = []
+  listError.value = ''
   support.value = ''; explanation.value = ''; note.value = ''
   access.value = undefined; data.value = undefined
+  batchesLoaded.value = false
   if (props.executionId && props.authorization) void load()
 }, { immediate: true })
 onBeforeUnmount(() => { alive = false; revision++ })
@@ -225,6 +335,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
     </header>
 
     <p v-if="error" role="alert" class="evidence-error semantic-alert">{{ error }}</p>
+    <p v-if="data && !pinned && canOperate(access?.role) && access?.assistant_enabled" class="semantic-empty">日常评判首次调用计费，相同证据复用已有回执。</p>
     <p v-if="busy && !data" role="status" class="semantic-empty">正在读取评价记录…</p>
 
     <template v-if="data">
@@ -368,36 +479,72 @@ onBeforeUnmount(() => { alive = false; revision++ })
         </div>
       </template>
 
-      <!-- Compact Inline Calibrated Bar (replaces bulky stacked boxes) -->
-      <div v-if="!pinned && canOperate(access?.role)" class="semantic-calibrated-dock">
+      <p v-if="!pinned && canOperate(access?.role) && !booking" class="semantic-empty">
+        {{ adapter ? '当前对象可使用日常评判，科研校准仅适用于场地预约。' : '暂未确认对象类型，可使用日常评判。' }}
+      </p>
+      <div v-if="!pinned && canOperate(access?.role) && booking" class="semantic-calibrated-dock">
         <div class="semantic-dock-label">
           <span>科研校准</span>
           <InfoHint
             label="科研校准要求"
-            text="需先完成同版本 30 条盲评与分歧复核并填入校准批次 UUID。评估将产生模型调用费用。"
+            text="需先完成同版本 30 条盲评与分歧复核并选择或填入校准批次 UUID。评估将产生模型调用费用。"
           />
         </div>
+        <ElSelect
+          :model-value="calibrationBatches.some(b => b.batch_id === calibration) ? calibration : ''"
+          class="semantic-dock-picker"
+          size="small"
+          clearable
+          filterable
+          :fit-input-width="false"
+          :loading="loadingBatches"
+          placeholder="选择已有校准批次"
+          aria-label="选择已有校准批次"
+          no-data-text="暂无批次，请选择「新建科研批次」"
+          :disabled="busy"
+          @visible-change="open => open && ensureCalibrationBatches()"
+          @update:model-value="v => calibration = String(v ?? '')"
+        >
+          <ElOption
+            v-for="item in calibrationBatches"
+            :key="item.batch_id"
+            :value="item.batch_id"
+            :label="batchOptionLabel(item)"
+          />
+        </ElSelect>
         <ElInput
           v-model="calibration"
           class="semantic-dock-input"
           size="small"
           aria-label="已审核校准批次"
-          placeholder="输入已审核校准批次 UUID（30 条盲评）"
+          placeholder="或直接粘贴 30 条盲评批次 UUID"
           :disabled="busy"
         />
         <div class="semantic-dock-actions">
-          <RouterLink v-if="access?.judge_enabled && !calibration" class="ac-action semantic-dock-link" to="/judging">
-            校准批次 <Right aria-hidden="true" />
+          <RouterLink class="ac-action semantic-dock-link" :to="researchLink">
+            新建科研批次 <Right aria-hidden="true" />
           </RouterLink>
           <ElButton
             size="small"
-            :disabled="busy || !access?.judge_enabled || !calibration"
+            :disabled="busy || !access?.judge_enabled || !status?.ready || checking"
             @click="evaluate('calibrated')"
           >
             请求AI辅助评价
           </ElButton>
         </div>
       </div>
+
+      <template v-if="!pinned && canOperate(access?.role) && booking">
+        <p v-if="listError" role="alert">{{ listError }}</p>
+        <p v-if="checking" role="status">正在核对批次…</p>
+        <p v-else-if="checkError" role="alert">{{ checkError }} <button class="ac-action" @click="checkCalibration">重新核对</button></p>
+        <div v-else-if="calibrationGuide" class="semantic-guide-card" role="status">
+          <div class="semantic-guide-copy"><strong>{{ calibrationGuide.title }}</strong><p>{{ calibrationGuide.detail }}</p></div>
+          <RouterLink class="ac-action semantic-guide-cta" :to="calibrationGuide.to">{{ calibrationGuide.actionLabel }} <Right aria-hidden="true" /></RouterLink>
+        </div>
+        <p v-else-if="status?.ready" role="status">批次核对通过。{{ access?.judge_enabled ? '点击请求将调用付费模型。' : '当前账号未开放模型评价。' }}</p>
+        <p v-else class="semantic-empty">选择已完成的 30 条预约盲评批次，核对通过后才可发起付费评价。</p>
+      </template>
 
       <!-- Reviewer Adjudication Form -->
       <form
@@ -515,6 +662,43 @@ onBeforeUnmount(() => { alive = false; revision++ })
 }
 .semantic-alert {
   margin: 0;
+}
+.semantic-guide-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--ac-link) 28%, var(--ac-border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ac-accent-soft) 72%, var(--ac-surface));
+}
+.semantic-guide-copy {
+  display: grid;
+  gap: 3px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.semantic-guide-copy strong {
+  font-size: 13px;
+  color: var(--ac-ink);
+}
+.semantic-guide-copy p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ac-text);
+}
+.semantic-guide-cta {
+  flex: none;
+  background: var(--ac-link);
+  color: #fff;
+  border-color: transparent;
+}
+.semantic-guide-cta:hover {
+  background: color-mix(in srgb, var(--ac-link) 88%, #000);
+  color: #fff;
 }
 
 /* Empty State */
@@ -880,8 +1064,12 @@ onBeforeUnmount(() => { alive = false; revision++ })
   color: var(--ac-text);
   white-space: nowrap;
 }
+.semantic-dock-picker {
+  flex: 1 1 210px;
+  min-width: 170px;
+}
 .semantic-dock-input {
-  flex: 1 1 220px;
+  flex: 1 1 200px;
   min-width: 0;
 }
 .semantic-dock-actions {
@@ -927,6 +1115,9 @@ onBeforeUnmount(() => { alive = false; revision++ })
 }
 
 @media (max-width: 760px) {
+  .semantic-guide-card { flex-wrap: wrap; }
+  .semantic-dock-actions :is(.ac-action, .el-button), .semantic-guide-cta,
+  .semantic-calibrated-dock :deep(:is(.el-input__wrapper, .el-select__wrapper)) { min-height: 44px; }
   .semantic-bento,
   .semantic-review-fields {
     grid-template-columns: minmax(0, 1fr);
