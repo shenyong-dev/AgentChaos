@@ -110,19 +110,31 @@ test('T12 review requires deliberate labels and reason (explicit network control
 
 test('T12 execution change clears previous review fields (explicit network control; no save)', async ({ page }) => {
   const first = '00000000-0000-4000-8000-000000000001', second = '00000000-0000-4000-8000-000000000002'
+  const writes: string[] = []
+  await page.route('**/api/v1/**', route => {
+    if (route.request().method() !== 'GET') writes.push(route.request().url())
+    return route.abort()
+  })
+  await page.route('**/api/v1/auth/session', route => route.fulfill({ json: { data: {
+    user_id: 1, role: 'reviewer', username: 'UI_CONTROL', csrf_token: 'offline', idle_seconds: 3600,
+    idle_expires_at: Date.now() / 1000 + 3600, absolute_expires_at: Date.now() / 1000 + 7200,
+  } } }))
   await page.route('**/api/v1/judging/access', route => route.fulfill({ json: { data: { role: 'reviewer', username: 'UI_CONTROL', judge_enabled: false } } }))
   await page.route('**/api/v1/judging/executions/*', route => route.fulfill({ json: { data: {
     items: [{ result_hash: route.request().url(), status: 'error', reason: 'EXPLICIT_UI_CONTROL', mode: 'offline_double', source: 'controlled_test', input_hash: 'test', protocol: { model: 'offline_double', threshold: 0.8 } }], human_reviews: [],
   } } }))
   await page.goto(`/semantic/${first}`)
-  await page.getByRole('textbox', { name: '密码', exact: true }).fill('NOT_A_REAL_PASSWORD')
-  await page.getByRole('button', { name: '登录并载入' }).click()
+  await expect(page.locator('.semantic-current')).toContainText(first)
   await selectControl(page, page.getByRole('combobox', { name: '人工支持性' }), 'insufficient')
   await selectControl(page, page.getByRole('combobox', { name: '人工解释' }), 'insufficient')
   await page.getByRole('textbox', { name: '复核依据' }).fill('AUTOMATED UI CONTROL ONLY - NEVER SAVED')
   await expect(page.getByRole('button', { name: '保存独立人工复核' })).toBeEnabled()
   await page.getByRole('textbox', { name: '执行ID', exact: true }).fill(second)
+  await page.getByRole('button', { name: '载入执行' }).click()
+  await expect(page.locator('.semantic-current')).toContainText(second)
   await expect(page.getByRole('combobox', { name: '人工支持性' })).toHaveValue('')
+  await expect(page.getByRole('combobox', { name: '人工解释' })).toHaveValue('')
   await expect(page.getByRole('textbox', { name: '复核依据' })).toHaveValue('')
   await expect(page.getByRole('button', { name: '保存独立人工复核' })).toBeDisabled()
+  expect(writes).toEqual([])
 })

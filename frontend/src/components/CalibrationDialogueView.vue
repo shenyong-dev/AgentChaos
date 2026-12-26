@@ -274,7 +274,7 @@ watch(() => [props.dialogue, props.reply], () => {
   font-weight: 600;
 }
 .cal-pill.is-accent {
-  color: var(--ac-link);
+  color: var(--ac-ink);
   background: var(--ac-accent-soft);
   border-color: color-mix(in srgb, var(--ac-link) 26%, var(--ac-border));
 }
@@ -357,7 +357,7 @@ watch(() => [props.dialogue, props.reply], () => {
 }
 .cal-role-badge.is-user {
   background: color-mix(in srgb, var(--ac-link) 14%, var(--ac-surface));
-  color: var(--ac-link);
+  color: var(--ac-ink);
 }
 .cal-role-badge.is-assistant {
   background: var(--ac-surface-soft);
@@ -439,7 +439,7 @@ watch(() => [props.dialogue, props.reply], () => {
   border: 1px solid var(--ac-glass-line);
   border-radius: 999px;
   background: var(--ac-surface-soft);
-  color: var(--ac-link);
+  color: var(--ac-ink);
   font: inherit;
   font-size: 12px;
   font-weight: 550;
@@ -467,10 +467,10 @@ watch(() => [props.dialogue, props.reply], () => {
   line-height: 1.65;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 760px), (pointer: coarse) {
   .cal-toggle-btn,
   .cal-expand-bar {
-    min-height: 40px;
+    min-height: 44px;
   }
 }
 </style>

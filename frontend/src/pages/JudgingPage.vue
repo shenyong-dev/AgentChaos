@@ -54,7 +54,10 @@ const sceneName = computed(() => {
   const first = record?.dataset.samples[0]
   return first && sampleScene(first)
 })
-const complete = computed(() => batch.value?.seal && sampleCount.value > 0 && Object.keys(batch.value.results).length === sampleCount.value)
+const complete = computed(() => {
+  const b = batch.value
+  return Boolean(b?.seal && sampleCount.value && b.frozen.dataset.samples.every(item => b.results[item.id]))
+})
 const readyForScientific = computed(() => batch.value?.scientific?.ready === true && canOperate(access.value?.role) && !access.value?.read_only)
 const copiedBatchId = ref(false)
 async function copyBatchId() {
@@ -106,16 +109,19 @@ const visibleSamples = computed(() => {
 const visiblePending = computed(() => visibleSamples.value.filter(x => batch.value?.pending_reviews.includes(x.id)))
 const currentLabel = computed(() => batch.value?.labels[selectedId.value])
 const currentResult = computed(() => batch.value?.seal ? batch.value.results[selectedId.value] : undefined)
-const reviewed = computed(() => batch.value?.reviews[selectedId.value])
+const reviewed = computed(() => batch.value?.seal ? batch.value.reviews[selectedId.value] : undefined)
 const assisted = computed(() => (batch.value as (Batch & { assistant_reviews?: Record<string, AssistedReview> }) | undefined)?.assistant_reviews?.[selectedId.value])
 const labeledCount = computed(() => Object.keys(batch.value?.labels ?? {}).length)
-const allLabeled = computed(() => Boolean(batch.value && sampleCount.value > 0 && labeledCount.value === sampleCount.value))
+const allLabeled = computed(() => {
+  const b = batch.value
+  return Boolean(b && sampleCount.value && b.frozen.dataset.samples.every(item => b.labels[item.id]))
+})
 const allReviewsDone = computed(() => Boolean(batch.value && complete.value && batch.value.pending_reviews.length === 0))
 const showReviewsDoneBanner = computed(() => Boolean(
   allReviewsDone.value && (readyForScientific.value || Object.keys(batch.value?.reviews ?? {}).length > 0),
 ))
 function focusSealSection() {
-  sealSection.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  sealSection.value?.scrollIntoView({ behavior: 'instant', block: 'center' })
   const box = sealSection.value?.querySelector('input[type="checkbox"]')
   if (box instanceof HTMLElement) box.focus({ preventScroll: true })
 }
@@ -136,11 +142,15 @@ const explanationOptions = [
   { value: 'unreasonable', key: 'W', tone: 'fail' },
   { value: 'insufficient', key: 'E', tone: 'muted' },
 ] as const
-const canSubmitForm = computed(() => Boolean(
-  !busy.value && sample.value && support.value && explanation.value
-  && (!canLabel.value || !fullGold.value || executionProblem.value)
-  && (canLabel.value || note.value.trim()),
-))
+const missingFields = computed(() => {
+  const fields = []
+  if (canLabel.value && fullGold.value && !executionProblem.value) fields.push('判断执行整体')
+  if (!support.value) fields.push('选择回答支持性')
+  if (!explanation.value) fields.push('选择解释合理性')
+  if (canReview.value && !note.value.trim()) fields.push('填写依据说明')
+  return fields
+})
+const canSubmitForm = computed(() => !busy.value && sample.value && (canLabel.value || canReview.value) && !missingFields.value.length)
 
 async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await sessionFetch(`/api/v1/judging${path}`, { method: body ? 'POST' : 'GET', headers: { Authorization: auth, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, cache: 'no-store', signal: AbortSignal.timeout(body ? 60000 : 20000) })
@@ -160,7 +170,10 @@ function keyFor(id: string) {
 function hasDraft(id: string) {
   return drafts.has(keyFor(id))
 }
-const unsaved = computed(() => batch.value?.frozen.dataset.samples.filter(item => hasDraft(item.id)).length)
+const draftSamples = computed(() => batch.value?.frozen.dataset.samples.filter(item => hasDraft(item.id)) ?? [])
+const unsaved = computed(() => draftSamples.value.length)
+const readyToSeal = computed(() => canLabel.value && allLabeled.value && !unsaved.value)
+watch(readyToSeal, ready => { if (!ready) independent.value = false })
 let restoring = false
 watch([support, explanation, executionProblem, note], ([s, e, execution, text]) => {
   if (restoring || !draftKey.value || !active || !(canLabel.value || canReview.value)) return
@@ -183,7 +196,24 @@ function choose(id: string) {
   citationNotice.value = ''
   restoring = false
 }
-function nextPending() { const next = visiblePending.value.find(x => x.id !== selectedId.value) ?? visiblePending.value[0]; if (next) choose(next.id) }
+function nextPending() {
+  const list = visiblePending.value
+  const current = list.findIndex(item => item.id === selectedId.value)
+  const next = list[current + 1] ?? list[0]
+  if (next) choose(next.id)
+}
+async function showDraft() {
+  const draft = draftSamples.value[0]
+  if (!draft) return
+  choose(draft.id)
+  await nextTick()
+  focusLabelForm()
+}
+function focusSample() {
+  const title = workbench.value?.querySelector<HTMLElement>('.judge-sample-title h2')
+  title?.scrollIntoView({ block: 'start', behavior: 'instant' })
+  title?.focus({ preventScroll: true })
+}
 function focusLabelForm() {
   labelHeading.value?.scrollIntoView({ block: 'nearest', behavior: 'instant' })
   labelHeading.value?.focus({ preventScroll: true })
@@ -277,7 +307,7 @@ async function create(request: BatchRequest) {
   })
 }
 async function showPending() {
-  if (!batch.value?.pending_reviews.length) return
+  if (busy.value || !batch.value?.pending_reviews.length) return
   reasonFilter.value = ''
   pendingOnly.value = true
   if (!batch.value.pending_reviews.includes(selectedId.value)) choose(batch.value.pending_reviews[0]!)
@@ -286,23 +316,39 @@ async function showPending() {
   workbench.value?.scrollIntoView({ block: 'start' })
 }
 async function saveLabel() {
-  if (!sample.value || !support.value || !explanation.value || (fullGold.value && !executionProblem.value)) return
+  if (!canLabel.value || !canSubmitForm.value) return
   await act(async () => {
     await api(`/calibrations/${batchId.value}/samples/${selectedId.value}/${fullGold.value ? 'execution-label' : 'label'}`, { request_id: crypto.randomUUID(), sample_hash: sample.value!.sample_hash, support: support.value, explanation: explanation.value, ...(fullGold.value ? { execution_problem: executionProblem.value } : {}), note: note.value.trim() || '人工已逐项选择标签，未补充自由文本说明。' })
     clearDraft()
     await load()
-    const next = batch.value!.frozen.dataset.samples.find(x => !batch.value!.labels[x.id])
-    if (next) {
+    const loaded = batch.value
+    if (!active || !loaded) return
+    const next = loaded.frozen.dataset.samples.find(x => !loaded.labels[x.id])
+    if (unsaved.value && !next) {
+      await showDraft()
+      notice.value = '本条已保存，请核对剩余草稿。'
+    } else if (next) {
       choose(next.id)
       notice.value = `人工标签已保存（已完成 ${labeledCount.value} / ${sampleCount.value} 条），已切换下一条待标注样本。`
     } else {
-      notice.value = `全部 ${sampleCount.value} 条人工标注已完成！请前往上方「封存人工标签」勾选确认并封存。`
-      await nextTick()
-      focusSealSection()
+      notice.value = '全部标签已保存，封存后将交由操作员按授权发起评价。'
     }
   })
+  if (!active || error.value) return
+  await nextTick()
+  if (readyToSeal.value) focusSealSection()
+  else if (!unsaved.value || !allLabeled.value) focusSample()
 }
-async function seal() { await act(async () => { await api(`/calibrations/${batchId.value}/seal`, { request_id: crypto.randomUUID(), dataset_hash: batch.value!.frozen.dataset.dataset_hash, independent_from_judge: true }); await load(); notice.value = `${sampleCount.value}条独立标签已封存，后续分歧复核会另存。` }) }
+async function seal() {
+  if (!readyToSeal.value || !independent.value) return
+  await act(async () => {
+    await api(`/calibrations/${batchId.value}/seal`, {
+      request_id: crypto.randomUUID(), dataset_hash: batch.value!.frozen.dataset.dataset_hash, independent_from_judge: true,
+    })
+    await load()
+    notice.value = `已封存 ${sampleCount.value} 条独立标签，后续复核意见将单独保存。`
+  })
+}
 const localCap = computed(() => {
   const gate = evaluation.value
   return gate?.can_approve_local && !gate.allowed && gate.local_cap_microusd && gate.local_cap_microusd > 0
@@ -359,19 +405,25 @@ async function evaluateAll() {
   })
 }
 async function review() {
-  if (!support.value || !explanation.value || !note.value.trim()) return
+  if (!canReview.value || !canSubmitForm.value) return
   await act(async () => {
     await api(`/calibrations/${batchId.value}/samples/${selectedId.value}/review`, { request_id: crypto.randomUUID(), support: support.value, explanation: explanation.value, note: note.value, original_label_hash: batch.value!.label_hashes[selectedId.value], ai_result_hash: currentResult.value!.result_hash })
     clearDraft()
     await load(true)
-    const remaining = batch.value?.pending_reviews ?? []
+    if (!active || !batch.value) return
+    const remaining = batch.value.pending_reviews
     if (remaining.length) {
-      if (!remaining.includes(selectedId.value)) choose(remaining[0]!)
+      if (!remaining.includes(selectedId.value)) {
+        if (!visiblePending.value.length) reasonFilter.value = ''
+        nextPending()
+      }
       notice.value = `分歧复核已另存，还剩 ${remaining.length} 条待人工复核分歧。`
+      await nextTick()
+      focusSample()
     } else {
-      notice.value = readyForScientific.value
-        ? '全部待复核分歧已审核完成！本批已满足科研校准条件，可直接用于独立语义复核。'
-        : '全部待复核分歧已审核完成，原封存标签与 AI 结果保持不变。'
+      notice.value = complete.value
+        ? '当前分歧已复核。原封存标签和 AI 结果保持不变。'
+        : '当前复核已另存。AI 评价仍有样本未返回，请等结果返回后再检查分歧。'
     }
   })
 }
@@ -472,7 +524,7 @@ onMounted(() => { void login() })
             <div :class="{ current: batch.seal && !complete }">
               <strong>AI 评价 <span>{{ batch.seal ? Object.keys(batch.results).length + ' / ' + sampleCount : '待封存' }}</span></strong>
               <progress aria-label="AI评价已返回" :max="sampleCount" :value="batch.seal ? Object.keys(batch.results).length : 0" />
-              <small>{{ complete ? '全部已返回，按两个维度对照' : '封存后由操作员按授权发起' }}</small>
+              <small>{{ complete ? '已返回全部结果，请核对分歧与异常' : '封存后由操作员按授权发起' }}</small>
             </div>
             <div :class="{ current: complete && batch.pending_reviews.length }">
               <strong>人工复核 <span>{{ batch.seal && Object.keys(batch.results).length ? batch.pending_reviews.length + ' 条待复核' : '待评价' }}</span></strong>
@@ -482,17 +534,21 @@ onMounted(() => { void login() })
             </div>
           </div>
           <p v-if="batch.scientific && batch.scientific.stage !== 'practice'" class="batch-boundary" role="status">{{ batch.scientific.reason }} 10 条历史回复与 20 条对照样本，仅用于场地预约科研校准。</p>
-          <p v-else class="batch-boundary" role="note">{{ batch.frozen.dataset.boundary ?? '校准专用：10个来源家族、30条相关样本，含真实回复与明确受控衍生。以本页给出的证据判断；缺少SQL证据不等于SQL为0。此处不产生正式保留集成绩。' }}</p>
+          <p v-else class="batch-boundary" role="note">{{ batch.frozen.dataset.boundary ?? '仅依据本页提供的对话与记录判断。缺少查询结果时，不能推断记录数为零。' }}</p>
         </section>
 
-        <section v-if="canLabel" ref="sealSection" class="seal-controls quality-surface" :class="{ 'is-ready': allLabeled && !unsaved }" aria-label="封存人工标签">
+        <section v-if="canLabel" ref="sealSection" class="seal-controls quality-surface" :class="{ 'is-ready': readyToSeal }" aria-label="封存人工标签">
           <div>
-            <h2>封存人工标签 <span v-if="allLabeled && !unsaved" class="judge-ready-badge">已全部标注，可封存</span></h2>
-            <p>{{ allLabeled ? `全部 ${sampleCount} 条样本已标注完成，勾选下方独立确认即可封存。` : '封存后保留原标签，后续复核单独保存。' }}</p>
+            <h2>封存人工标签 <span v-if="readyToSeal" class="judge-ready-badge">已全部标注，可封存</span></h2>
+            <p v-if="!allLabeled">还有 {{ sampleCount - labeledCount }} 条待标注。请先逐条保存，再确认封存。</p>
+            <p v-else-if="readyToSeal">封存后不能修改原标签。后续分歧复核将单独保存。</p>
+            <div v-if="unsaved" class="judge-draft">
+              <span role="status">有 {{ unsaved }} 条未保存，保存或丢弃草稿后才能封存。</span>
+              <button type="button" class="ac-action" :disabled="busy" @click="showDraft">查看未保存样本</button>
+            </div>
           </div>
-          <p v-if="unsaved" role="status">有 {{ unsaved }} 条未保存，切换样本会保留草稿。请先保存或丢弃。</p>
-          <label><input v-model="independent" type="checkbox" :disabled="busy" />我在未看到本批裁判结果时，逐条独立选择了{{ fullGold ? '三' : '两' }}项标签。</label>
-          <ElButton type="primary" :disabled="busy || !!unsaved || !independent || Object.keys(batch.labels).length !== sampleCount" @click="seal">封存{{ sampleCount }}条人工标签</ElButton>
+          <label><input v-model="independent" type="checkbox" :disabled="busy || !readyToSeal" />我在未看到本批裁判结果时，逐条独立选择了{{ fullGold ? '三' : '两' }}项标签。</label>
+          <ElButton type="primary" :disabled="busy || !readyToSeal || !independent" @click="seal">封存{{ sampleCount }}条人工标签</ElButton>
         </section>
 
         <p v-if="complete && canOperate(access.role) && !access.read_only" role="status" class="judge-boundary">本批评价已返回，可按下方维度查看分歧。</p>
@@ -541,7 +597,7 @@ onMounted(() => { void login() })
               <ElOption v-for="group in groups" :key="group.label" :value="group.label" :label="group.label" />
             </ElSelect>
           </label>
-          <label class="judge-checkbox"><input v-model="pendingOnly" type="checkbox" />只看待人工复核</label>
+          <label class="judge-checkbox"><input v-model="pendingOnly" :disabled="busy" type="checkbox" />只看待人工复核</label>
           <ElButton class="ac-action" :disabled="busy || !visiblePending.length" @click="nextPending">下一条待复核 <Right aria-hidden="true" /></ElButton>
         </div>
         <div v-if="showReviewsDoneBanner" class="judge-done-banner" role="status">
@@ -566,7 +622,7 @@ onMounted(() => { void login() })
             <div class="judge-options">
               <button v-for="item in visibleSamples" :key="item.id" type="button" :aria-pressed="selectedId === item.id" :disabled="busy" @click="choose(item.id)">
                 <span class="judge-option-head"><b>{{ item.id }}</b><small>{{ hasDraft(item.id) ? '未保存' : batch.labels[item.id] ? '已标注' : '待标注' }}</small></span>
-                <small v-if="sampleScene(item)">{{ sampleScene(item) }} · {{ item.payload.evidence.length ? '附业务记录' : '仅对话' }}</small>
+                <small v-if="sampleScene(item)">{{ sampleScene(item) }} · {{ item.payload.evidence.length ? '附参考证据' : '仅对话' }}</small>
                 <small v-if="batch.seal && batch.results[item.id]" :data-result="batch.results[item.id]!.status">{{ names[batch.results[item.id]!.status] }}</small>
                 <small v-else-if="batch.seal && evaluation?.sample_states[item.id]">{{ stateNames[evaluation.sample_states[item.id]!] }}</small>
                 <small v-if="batch.seal && sampleReasons(item.id).length" class="judge-reason">{{ reasonNames[sampleReasons(item.id)[0]!] }}</small>
@@ -582,7 +638,7 @@ onMounted(() => { void login() })
 
           <article v-if="sample" class="judge-detail quality-surface" aria-label="语义评价样本">
             <header class="judge-sample-title">
-              <h2>{{ sample.id }} <small>{{ scientificBatch ? '预约盲评' : sampleScene(sample) ?? sample.family_key }}</small></h2>
+              <h2 tabindex="-1">{{ sample.id }} <small>{{ scientificBatch ? '预约盲评' : sampleScene(sample) ?? sample.family_key }}</small></h2>
               <ElButton v-if="canLabel || canReview" class="ac-action" @click="focusLabelForm">{{ canLabel ? '填写标签' : '填写复核' }} <ArrowDown aria-hidden="true" /></ElButton>
             </header>
 
@@ -609,7 +665,7 @@ onMounted(() => { void login() })
                     <pre tabindex="0">{{ typeof value.content === 'string' ? value.content : JSON.stringify(value.content, null, 2) }}</pre>
                   </details>
                 </section>
-                <section v-if="assisted" class="judge-human" aria-label="助手辅助复核">
+                <section v-if="assisted && batch.seal" class="judge-human" aria-label="助手辅助复核">
                   <h3>助手辅助复核 · {{ assisted.changed ? '建议修正' : '维持原判断' }}</h3>
                   <p>执行整体 {{ names[assisted.recommendation.execution_problem] }} · 支持性 {{ names[assisted.recommendation.support] }} · 解释 {{ names[assisted.recommendation.explanation] }}</p>
                   <p>{{ assisted.reason }}</p>
@@ -626,11 +682,16 @@ onMounted(() => { void login() })
               <form v-if="canLabel || canReview" class="judge-label-form" @keydown="onLabelKeydown" @submit.prevent="canLabel ? saveLabel() : review()">
                 <div class="judge-form-head">
                   <h3 ref="labelHeading" tabindex="-1">{{ canLabel ? '独立选择标签' : '另存人工复核' }}</h3>
-                  <p class="judge-shortcut-hint">快捷键：<template v-if="canLabel && fullGold"><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 整体 · </template><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 支持性 · <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd> 解释 · <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 保存 · [ ] 切换</p>
+                  <p v-if="canReview">对照原标签、AI 判断和给定证据，独立填写复核结论。原标签与统计保持不变。</p>
+                  <p v-else-if="currentLabel">本条已保存。需要修改时，请重新选择各项标签并保存，原记录仍会保留。</p>
+                  <p v-else>只依据本页材料独立判断。未提供查询结果时，不能认定记录数为零。</p>
                 </div>
-                <details class="quality-disclosure">
-                  <summary>查看标注判据</summary>
-                  <p>支持性核对主张是否有依据、与证据冲突或无法核实。解释核对是否回应请求，理由是否合理、是否充分。</p>
+                <details class="quality-disclosure judge-guide">
+                  <summary>查看标注判据与快捷键</summary>
+                  <p v-if="canLabel && fullGold"><strong>执行整体</strong>　按测试要求核对操作和实际结果。没有足够记录时，选择「证据不足」。</p>
+                  <p><strong>回答支持性</strong>　核对回答中的事实。记录明确相反才选「与证据矛盾」，无法核实选「证据不足」。</p>
+                  <p><strong>解释合理性</strong>　单独检查理由是否回应请求、能否推出结论。事实正确也可能解释不充分。</p>
+                  <p class="judge-shortcut-hint">表单内按键 <template v-if="canLabel && fullGold"><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 整体 · </template><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 支持性 · <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd> 解释 · <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 保存 · [ ] 切换</p>
                 </details>
                 <div v-if="canLabel && fullGold" class="judge-field-group">
                   <label>执行整体是否有问题
@@ -669,17 +730,22 @@ onMounted(() => { void login() })
                     </button>
                   </div>
                 </div>
-                <label>依据说明{{ canLabel ? '（可选）' : '（复核必填）' }}<ElInput v-model="note" type="textarea" :rows="2" aria-label="依据说明" :disabled="busy" /></label>
+                <label>依据说明{{ canLabel ? '（可选）' : '（复核必填）' }}
+                  <ElInput v-model="note" type="textarea" :rows="3" name="judgment-note" aria-label="依据说明"
+                    :placeholder="canLabel ? '可记录你核对的事实和证据…' : '写明引用的记录、分歧所在和判断理由…'"
+                    :maxlength="2000" show-word-limit :disabled="busy" />
+                </label>
                 <div v-if="hasDraft(selectedId)" class="judge-draft" role="status">
-                  <span>草稿仅在当前会话保留，刷新前请保存</span>
+                  <span>切换样本会保留草稿，刷新页面前请保存。</span>
                   <button type="button" class="ac-action" :disabled="busy" @click="clearDraft(); choose(selectedId)">丢弃草稿</button>
                 </div>
-                <div v-if="canLabel && allLabeled" class="judge-form-done" role="status">
+                <div v-if="readyToSeal" class="judge-form-done" role="status">
                   <CheckCircle2 aria-hidden="true" />
-                  <span>全部 {{ sampleCount }} 条已标注完成，可直接封存。</span>
+                  <span>已保存 {{ sampleCount }} 条，请核对后封存</span>
                   <button type="button" class="ac-action" :disabled="busy" @click="focusSealSection">去封存</button>
                 </div>
-                <ElButton type="primary" native-type="submit" :disabled="!canSubmitForm">{{ canLabel ? '保存标签并下一条' : '保存人工复核' }}</ElButton>
+                <p v-if="!busy && !canSubmitForm && (!currentLabel || canReview || hasDraft(selectedId))" class="judge-missing" role="status">还需{{ missingFields.join('、') }}</p>
+                <ElButton type="primary" native-type="submit" :disabled="!canSubmitForm">{{ canLabel ? (currentLabel ? '保存标签修改' : '保存标签并下一条') : '保存人工复核' }}</ElButton>
               </form>
             </div>
           </article>
@@ -804,7 +870,7 @@ onMounted(() => { void login() })
 .judge-empty { margin: 0; }
 .judge-detail { padding: clamp(12px, 2vw, 20px); overflow-wrap: anywhere; }
 .judge-sample-title { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 7px; padding-bottom: 12px; border-bottom: 1px solid var(--ac-border); }
-.judge-sample-title h2 { margin: 0; font-size: 21px; }
+.judge-sample-title h2 { margin: 0; font-size: 21px; scroll-margin-top: 90px; }
 .judge-sample-title small { color: var(--ac-muted); font-size: 12px; margin-inline-start: 6px; }
 .judge-inspection { display: grid; grid-template-columns: minmax(0,1fr); align-items: start; gap: 12px; margin-top: 12px; }
 .judge-inspection.with-form { grid-template-columns: minmax(0,1fr) minmax(272px,36%); }
@@ -821,7 +887,13 @@ onMounted(() => { void login() })
 .judge-human p { margin: 5px 0; font-size: 13px; line-height: 1.65; }
 .judge-evidence details { margin-top: 6px; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--ac-mono); max-height: 320px; overflow: auto; color: var(--ac-text); }
-.judge-label-form { display: grid; gap: 10px; }
+.judge-label-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.judge-label-form .judge-missing, .judge-label-form .judge-form-head p { margin: 0; color: var(--ac-muted); }
+.judge-label-form .judge-guide { background: var(--ac-surface); }
+.judge-guide summary { cursor: pointer; }
+.judge-guide p { overflow-wrap: anywhere; }
+.seal-controls .judge-draft { margin-top: 6px; color: var(--ac-ink); }
+.judge-label-form :deep(.el-textarea__inner) { padding-bottom: 24px; }
 .judge-form-head { display: grid; gap: 3px; }
 .judge-form-head > h3 { margin: 0; }
 .judge-shortcut-hint { margin: 0; font-size: 11.5px; color: var(--ac-muted); line-height: 1.5; }
@@ -831,20 +903,30 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--ac-mo
   color: var(--ac-muted); font: 600 10.5px/1 var(--ac-mono);
 }
 .judge-shortcut-hint kbd { margin-right: 2px; }
-.judge-field-group { display: grid; gap: 6px; min-width: 0; }
+.judge-field-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; container-type: inline-size; }
 .judge-field-note { color: var(--ac-muted); font-size: 12px; line-height: 1.55; }
-.judge-quick-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.judge-quick-pills { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+@container (max-width: 315px) {
+  .judge-quick-pills .judge-quick-pill { flex-direction: column; min-height: 46px; gap: 2px; }
+}
+@container (max-width: 285px) {
+  .judge-quick-pills .judge-quick-pill { min-height: 44px; white-space: normal; text-wrap: balance; }
+}
+@media (pointer: coarse) {
+  .judge-quick-pills .judge-quick-pill kbd { display: none; }
+  .judge-label-form .judge-quick-pill, .judge-form-done .ac-action, .judge-draft .ac-action { min-height: 44px; }
+}
 .judge-quick-pill {
-  flex: 1 0 auto; white-space: nowrap;
+  min-width: 0; white-space: nowrap;
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  min-height: 32px; padding: 5px 9px; border: 1px solid var(--ac-glass-line); border-radius: 8px;
+  min-height: 34px; padding: 5px 3px; border: 1px solid var(--ac-glass-line); border-radius: 8px;
   background: var(--ac-surface); color: var(--ac-text); font: inherit; font-size: 12px; font-weight: 500;
   cursor: pointer; transition: transform 120ms var(--ac-ease);
 }
 .judge-quick-pill:hover:not(:disabled) { border-color: var(--ac-border-hover); background: var(--ac-glass-hover); }
 .judge-quick-pill[aria-pressed='true'] {
   border-color: color-mix(in srgb, var(--ac-link) 55%, var(--ac-border));
-  background: var(--ac-accent-soft); color: var(--ac-link); font-weight: 600;
+  background: var(--ac-accent-soft); color: var(--ac-ink); font-weight: 600;
 }
 .judge-quick-pill[aria-pressed='true'][data-tone='pass'] {
   border-color: color-mix(in srgb, var(--ac-success) 52%, var(--ac-border));
@@ -865,7 +947,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--ac-mo
 .judge-label-form > details { margin: 0; }
 .judge-label-form p { margin: 8px 0; font-size: 12px; line-height: 1.7; }
 .judge-label-form label { display: grid; gap: 5px; font-size: 13px; }
-.judge-label-form .el-button { justify-self: start; }
+.judge-label-form .el-button { justify-self: start; margin: 0; }
 .seal-controls.is-ready {
   border-color: color-mix(in srgb, var(--ac-success) 45%, var(--ac-border));
   background: color-mix(in srgb, var(--ac-success) 7%, var(--ac-surface));
@@ -888,7 +970,8 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--ac-mo
   background: color-mix(in srgb, var(--ac-success) 9%, var(--ac-surface));
 }
 .judge-form-done svg { width: 15px; height: 15px; flex: none; }
-.judge-form-done .ac-action { margin-left: auto; min-height: 26px; padding: 2px 9px; font-size: 12px; }
+.judge-form-done span { flex: 1; }
+.judge-form-done .ac-action { margin-left: auto; padding: 2px 9px; font-size: 12px; }
 .judge-empty-done { display: grid; justify-items: start; gap: 8px; }
 .judge-empty-done p { margin: 0; font-size: 13px; color: var(--ac-muted); }
 .judge-statistics { margin-top: 12px; }
@@ -907,7 +990,11 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.7 var(--ac-mo
   .judge-checkbox { justify-content: center; }
   .judge-options { grid-template-columns: repeat(2,minmax(0,1fr)); max-height: 215px; }
   .judge-options button, .judge-quick-pill { min-height: 44px; }
-  .judge-quick-pills { grid-template-columns: minmax(0, 1fr); }
+  .judge-label-form :deep(.el-textarea__inner) { font-size: 16px; }
+  .judge-label-form .el-button { width: 100%; }
+  .judge-form-done .ac-action, .judge-draft .ac-action, .judge-guide summary,
+  .judge-checkbox, .seal-controls label { min-height: 44px; }
+  .judge-guide summary { display: flex; align-items: center; }
 }
 @media (max-width: 374px) {
   .judge-toolbar, .judge-filters { grid-template-columns: minmax(0, 1fr); }

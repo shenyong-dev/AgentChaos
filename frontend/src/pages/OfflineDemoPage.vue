@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { replayCases } from '../replayCases'
 import {
   ArrowLeft, ArrowRight, CheckCircle2, ClipboardList, Database, Download, GitBranch,
   MessageSquareText, SearchCheck, TriangleAlert,
@@ -14,9 +16,22 @@ import {
 } from '../offlineReplay'
 import { downloadReplayReport } from '../offlineReplayReport'
 
-const brand = import.meta.env.BASE_URL + 'favicon.svg?v=ac2'
+import brand from '../../public/favicon.svg?inline'
+
+defineProps<{ standalone?: boolean }>()
+const route = useRoute()
+const example = computed(() => replayCases.find(item => item.id === route.query.case))
+const choices = [{ id: 'booking', name: '场地预约' }, ...replayCases]
+const current = computed(() => example.value?.id ?? 'booking')
 const icons = [ClipboardList, MessageSquareText, GitBranch, SearchCheck, Database]
 const selected = ref(0)
+const step = computed(() => example.value?.steps[selected.value])
+const showFinding = ref(false)
+watch(current, () => {
+  selected.value = 0
+  onlyChanges.value = false
+  showFinding.value = false
+}, { flush: 'sync' })
 const phase = computed(() => phases[selected.value])
 const next = computed(() => phases[selected.value + 1])
 const heading = ref<HTMLHeadingElement>()
@@ -25,6 +40,7 @@ const rows = computed(() => onlyChanges.value ? changedRows : assertionRows)
 const injected = fixture.fault.fault_events[0]
 
 async function go(index: number) {
+  showFinding.value = false
   selected.value = index
   await nextTick()
   heading.value?.focus({ preventScroll: true })
@@ -35,14 +51,69 @@ async function go(index: number) {
 <template>
   <div class="offline-page">
     <header class="offline-top">
-      <RouterLink to="/workspace" class="offline-brand"><img :src="brand" width="28" height="28" alt="" />AgentChaos</RouterLink>
+      <span v-if="standalone" class="offline-brand"><img :src="brand" width="28" height="28" alt="" />AgentChaos</span>
+      <RouterLink v-else to="/workspace" class="offline-brand"><img :src="brand" width="28" height="28" alt="" />AgentChaos</RouterLink>
       <div class="offline-top-actions">
         <ThemeToggle />
-        <RouterLink to="/workspace" class="offline-return"><ArrowLeft aria-hidden="true" />返回平台</RouterLink>
+        <RouterLink v-if="!standalone" to="/workspace" class="offline-return"><ArrowLeft aria-hidden="true" />返回平台</RouterLink>
       </div>
     </header>
 
     <main id="main-content" class="offline-main" tabindex="-1">
+      <nav class="replay-picker" aria-label="选择回放案例">
+        <RouterLink v-for="option in choices" :key="option.id"
+          :to="{ path: '/offline-demo', query: option.id === 'booking' ? {} : { case: option.id } }"
+          :aria-current-value="current === option.id ? 'page' : 'false'" :aria-label="option.name">
+          {{ option.name }}
+        </RouterLink>
+      </nav>
+
+      <template v-if="example && step">
+        <section class="offline-intro" aria-labelledby="replay-title">
+          <div>
+            <p class="offline-mode">历史证据节选 · {{ example.source }}</p>
+            <h1 id="replay-title">{{ example.title }}</h1>
+            <p class="offline-lead">{{ example.lead }}</p>
+            <p class="offline-context">离线只读 · 不调用模型，不写入业务数据</p>
+          </div>
+        </section>
+        <nav class="offline-steps case-steps" aria-label="回放步骤">
+          <button v-for="(item, index) in example.steps" :key="item.label" type="button"
+            :aria-current="selected === index ? 'step' : undefined" aria-controls="offline-stage" @click="go(index)">
+            <span class="offline-step-icon"><component :is="icons[index]" aria-hidden="true" /></span>{{ item.label }}
+          </button>
+        </nav>
+        <section id="offline-stage" class="offline-stage" aria-labelledby="stage-title">
+          <header class="offline-stage-head">
+            <div>
+              <p class="offline-stage-index">步骤 {{ selected + 1 }} / {{ example.steps.length }}</p>
+              <h2 id="stage-title" ref="heading" tabindex="-1">{{ step.question }}</h2>
+            </div>
+            <div class="offline-stage-actions">
+              <ElButton :icon="ArrowLeft" :disabled="selected === 0" @click="go(selected - 1)">上一步</ElButton>
+              <ElButton type="primary" @click="go(example.steps[selected + 1] ? selected + 1 : 0)">
+                {{ example.steps[selected + 1] ? '下一步' : '重新回放' }}<ArrowRight aria-hidden="true" />
+              </ElButton>
+            </div>
+          </header>
+          <div class="case-record">
+            <dl class="quality-surface offline-panel case-fields">
+              <div v-for="[label, value] in step.fields" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></div>
+            </dl>
+            <aside class="quality-surface offline-panel case-review" aria-label="证据解读">
+              <h3><SearchCheck aria-hidden="true" />核对依据</h3>
+              <p v-if="!showFinding">先根据当前材料判断，再展开查看团队的分析。</p>
+              <div id="case-finding" v-show="showFinding">
+                <p>{{ step.finding }}</p><p><strong>下一步</strong> {{ step.action }}</p>
+              </div>
+              <ElButton :aria-expanded="showFinding" aria-controls="case-finding" @click="showFinding = !showFinding">
+                {{ showFinding ? '收起分析' : '查看团队分析' }}
+              </ElButton>
+            </aside>
+          </div>
+        </section>
+      </template>
+      <template v-else>
       <section class="offline-intro" aria-labelledby="replay-title">
         <div>
           <p class="offline-mode">离线演示 · {{ fixture.case.key }}</p>
@@ -282,6 +353,7 @@ async function go(index: number) {
           </div>
         </template>
       </section>
+      </template>
     </main>
   </div>
 </template>
@@ -404,7 +476,36 @@ summary { min-height: 40px; padding: 9px 0; font-weight: 600; cursor: pointer; }
 .offline-exports { justify-content: end; flex-wrap: wrap; }
 .offline-exports p { margin-inline-end: auto; }
 .offline-exports :deep(.el-button) { margin-left: 0; }
+.replay-picker { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 22px; }
+.replay-picker a { padding: 0 16px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--ac-glass-line); border-radius: 10px; background: var(--ac-surface); color: var(--ac-muted);
+  font-weight: 600; text-decoration: none; }
+.replay-picker a[aria-current="page"] { background: var(--ac-ink); color: var(--ac-canvas); }
+.replay-picker a:hover, .offline-steps button:hover { border-color: var(--ac-link); }
+.replay-picker a:focus-visible { outline: 2px solid var(--ac-link); outline-offset: 2px; }
+.replay-picker a:active, .offline-steps button:active { transform: scale(.98); }
+.case-steps { grid-template-columns: repeat(auto-fit,minmax(170px,1fr)); }
+.case-record { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }
+.case-fields { margin: 0; align-self: start; }
+.case-fields > div { display: grid; grid-template-columns: 38% 1fr; gap: 12px; padding: 13px 0; line-height: 1.6; }
+.case-fields > div + div { border-top: 1px solid var(--ac-border); }
+.case-fields dt { color: var(--ac-muted); }
+.case-fields dd { font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.case-review { background: var(--ac-surface-soft); }
+.case-review :deep(.el-button) { color: var(--ac-ink); background: var(--ac-surface); border-color: var(--ac-glass-line); }
+.case-review :deep(.el-button:hover) { border-color: var(--ac-link); }
+.case-review h3 { display: flex; gap: 7px; align-items: center; margin: 0; }
+.case-review h3 svg { width: 20px; height: 20px; }
+.case-review p { line-height: 1.7; margin: 12px 0; }
 @media (max-width: 760px) {
+  .case-record { grid-template-columns: minmax(0, 1fr); }
+  .case-steps button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .case-steps button { justify-content: center; }
+  .replay-picker { gap: 5px; margin-bottom: 16px; }
+  .replay-picker a { flex: 1 0 29%; padding-inline: 4px; font-size: 14px; }
+  .case-review :deep(.el-button) { min-height: 44px; }
+  .offline-stage-head { flex-wrap: wrap; }
+  .offline-stage-actions { margin-left: auto; }
   .offline-top, .offline-main { width: min(1180px, 100% - 24px); }
   .offline-top { flex-wrap: wrap; }
   .offline-main { padding-top: 20px; }

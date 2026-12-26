@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="description" content="AgentChaos 是智能体可靠性测试平台。用可重复的用例检查对话、工具回执与真实业务结果，支持场地预约、模拟退款和外部 Agent。">
+  <meta name="description" content="AgentChaos 智能体可靠性测试平台支持场地预约、模拟退款、自建 Agent 和外部服务。对照正常与故障运行，核对工具回执、业务记录和 AI 评价。">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <title>AgentChaos · 智能体可靠性测试平台</title>
@@ -50,7 +50,7 @@
         <div class="hero-copy">
           <p class="product-kind">智能体可靠性测试</p>
           <h1 id="hero-title">在故障里<br>找到证据</h1>
-          <p class="hero-description">沿着 Agent 的对话、工具回执和业务记录，核对一次测试到底发生了什么。</p>
+          <p class="hero-description">预约已经写入，Agent 却没收到回执。再试一次，会重复预约吗？对照两次运行，沿着对话、工具回执和业务记录查证。</p>
           <div class="hero-actions">
             <a class="button primary" href="https://sheny.asia/">进入测试平台 <span aria-hidden="true">↗</span></a>
             <a class="button secondary" href="#process">探索测试流程 <span aria-hidden="true">↓</span></a>
@@ -102,13 +102,13 @@
       <div class="shell process-section">
         <div class="section-heading process-heading" data-reveal>
           <h2 id="process-title">一次测试怎么跑</h2>
-          <p>把测试条件和证据留在同一次运行里，方便回看和复现。</p>
+          <p>先在 Agent 测试里试聊，再把关键对话整理成用例，交给测试工作台重复验证。</p>
         </div>
         <ol class="process-steps" data-reveal>
-          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">01</span><h3>选定对象与用例</h3><p>登记 Agent 版本，选择已审核用例。</p></li>
-          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">02</span><h3>配置并预检</h3><p>检查运行条件，选择是否注入故障。</p></li>
-          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">03</span><h3>收集执行证据</h3><p>保存对话、确认、工具回执和可用的业务快照。</p></li>
-          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">04</span><h3>核验与复盘</h3><p>看规则判定、实际业务结果和仍待查证的信息。</p></li>
+          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">01</span><h3>选定对象与用例</h3><p>选定对象和版本。手动编写用例，或审核 AI 生成的候选用例后入库。</p></li>
+          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">02</span><h3>配置并预检</h3><p>核对轮次、并发和预算。先跑正常组，再复用条件配置故障组。</p></li>
+          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">03</span><h3>定位异常轮次</h3><p>从结果概览进入链路诊断，对照用户确认、工具调用和实际回执。</p></li>
+          <li class="glass-surface" data-glass><span class="glass-glare" aria-hidden="true"></span><span class="step-index" aria-hidden="true">04</span><h3>复核缺陷并回测</h3><p>在报告中对照两组证据。确认缺陷后，把触发条件写入用例，用新版复测。</p></li>
         </ol>
       </div>
     </section>
@@ -117,25 +117,25 @@
       <div class="shell product-section">
         <div class="section-heading" id="objects" data-reveal>
           <h2 id="objects-title">平台能做什么</h2>
-          <p>从内置参考 Agent 开始，也可以接入自己的服务。</p>
+          <p>用内置的预约和退款场景核对业务结果，也可以自建 Agent，或接入 Dify 和通用 HTTP 服务。</p>
         </div>
         <div class="product-showcase" data-reveal>
           <nav class="product-tabs" aria-label="平台能力预览">
             <span class="tab-indicator" aria-hidden="true" hidden></span>
             <a class="product-tab" id="tab-booking" href="#preview-booking">场地预约</a>
             <a class="product-tab" id="tab-refund" href="#preview-refund">模拟订单与退款</a>
-            <a class="product-tab" id="tab-external" href="#preview-external">外部 Agent</a>
+            <a class="product-tab" id="tab-external" href="#preview-external">自建与外接</a>
             <a class="product-tab" id="tab-assistant" href="#assistance">小狐狸助手</a>
           </nav>
           <div class="product-panels">
             <article class="product-panel glass-surface" id="preview-booking" data-product-panel data-glass>
               <span class="glass-glare" aria-hidden="true"></span>
               <div class="panel-copy">
-                <h3>确认与草稿能对得上吗？</h3>
-                <p>用预约对话检查场地、时间、人数，以及修改过的草稿是否经过明确确认。</p>
+                <h3>用户改了时间，旧草稿还会提交吗？</h3>
+                <p>先要求预约 A101，再修改时间。沿调用轨迹检查用户最后确认的草稿，核对实际写入的场地、时间和人数。</p>
                 <ul class="panel-list">
-                  <li>回看每轮对话和实际工具调用</li>
-                  <li>用数据库快照核对预约写入</li>
+                  <li>修改后重新确认，检查确认对应的草稿</li>
+                  <li>对照提交前后的有效预约笔数</li>
                 </ul>
               </div>
               <figure class="product-figure">
@@ -150,9 +150,9 @@
               <span class="glass-glare" aria-hidden="true"></span>
               <div class="panel-copy">
                 <h3>退款有没有重复入账？</h3>
-                <p>在模拟订单里测试归属、金额与确认流程，再用独立账本核对退款是否入账。</p>
+                <p>模拟退款 120 元，故障组在入账后丢失回执。对比两组调用轨迹，检查 Agent 是沿原请求查账，还是再次提交退款。</p>
                 <ul class="panel-list">
-                  <li>按原请求标识查证退款结果</li>
+                  <li>核对退款笔数、金额和原请求标识</li>
                   <li>全程使用模拟订单与账本，无真实支付</li>
                 </ul>
               </div>
@@ -167,11 +167,11 @@
             <article class="product-panel glass-surface" id="preview-external" data-product-panel data-glass>
               <span class="glass-glare" aria-hidden="true"></span>
               <div class="panel-copy">
-                <h3>把自己的 Agent 接进来</h3>
-                <p>Dify 可识别应用声明的必填字段，参数信息不足时可手动填写。通用 HTTP 支持配置消息字段与回复路径。</p>
+                <h3>用自己的 Agent 做测试</h3>
+                <p>自建时配置模型、提示词、知识片段和模拟工具，可基于旧版本发布新版。外接时选择 Dify 或通用 HTTP，核对输入字段和回复路径。</p>
                 <ul class="panel-list">
-                  <li>登记服务和版本，再创建对话用例</li>
-                  <li>区分请求失败、回执未知和已有证据</li>
+                  <li>先试聊，再为该对象创建多轮对话用例</li>
+                  <li>外部回执只能证明服务返回了什么</li>
                 </ul>
               </div>
               <figure class="product-figure">
@@ -185,11 +185,11 @@
             <article class="product-panel glass-surface" id="assistance" data-product-panel data-glass>
               <span class="glass-glare" aria-hidden="true"></span>
               <div class="panel-copy">
-                <h3>看不懂结果时，先问小狐狸</h3>
-                <p>助手根据所在页面给出指引。运行分析引用已有证据，说明哪些结论有依据、哪些信息还需补充。</p>
+                <h3>这轮为什么失败？问小狐狸</h3>
+                <p>从未通过的运行提醒进入分析。小狐狸结合当前页面和运行记录解释失败断言，点击引用即可核对原始证据。</p>
                 <ul class="panel-list">
-                  <li>逐条查看引用和证据来源</li>
-                  <li>用例经人工审核，规则判定独立保留</li>
+                  <li>配置遇阻时，直接询问当前步骤</li>
+                  <li>分析建议与原始规则判定分开保留</li>
                 </ul>
               </div>
               <figure class="product-figure">
@@ -209,7 +209,7 @@
       <div class="evidence-layout">
         <div class="evidence-copy" data-reveal>
           <h2 id="evidence-title">回执失败，<br>业务状态仍需查证</h2>
-          <p>在 F04 故障中，工具先提交，模型随后失去回执。平台沿原请求标识查证，并把证据不足的情况保留为未知。</p>
+          <p>在预约对照实验中，故障组写入后丢失回执。沿原请求标识查到记录，再核对有效预约是否只有一笔。证据不足时，结果仍为未知。</p>
         </div>
         <figure class="experiment glass-surface" data-glass data-reveal>
           <span class="glass-glare" aria-hidden="true"></span>
@@ -224,11 +224,11 @@
         </figure>
       </div>
       <details class="limits-disclosure" data-reveal>
-        <summary>研究范围与限制 <span aria-hidden="true"></span></summary>
+        <summary>怎样判断一次运行和 AI 评价是否可信 <span aria-hidden="true"></span></summary>
         <div>
-          <p>平台可以独立外接 Agent，验证了服务登记、多轮测试和原请求回执查证。</p>
-          <p>T16双版本各160次执行，规则通过146/145，未证明升级后整体改善。构造缺陷、故障配对与对话缩减的结果均限于各自实验条件。</p>
-          <p>已完成一次真人助手单题试用，记录用于发现操作和引导问题，尚不足以判断效率提升。页面中的快照记录了当时的测试与演示。</p>
+          <p>运行结束、规则通过和任务达成分别记录。预约可核对数据库，模拟退款可核对账本。外部服务若只返回文字，无法据此确认它的后台已经写入。</p>
+          <p>在辅助评价与校准中，从已有运行抽取样本。人工先依据证据标注回答支持性和解释合理性，封存后再与 AI 评价对照，分别查看误放、误拒和证据不足的样本。</p>
+          <p>在 T16 历史实验中，两个版本各执行 160 次，规则通过数分别为 146 和 145。仅凭这一组结果，无法断定新版整体更好。</p>
         </div>
       </details>
     </section>
@@ -245,11 +245,12 @@
             <p>浏览源码、接入说明与本地运行配置</p>
             <span class="repository-action">打开仓库 <span aria-hidden="true">↗</span></span>
           </a>
-          <section class="demo-reserved glass-surface" id="demo" aria-labelledby="demo-title">
+          <a class="demo-reserved glass-surface" id="demo" href="https://sheny.asia/offline-demo" aria-labelledby="demo-title">
             <span class="reserved-outline" aria-hidden="true"></span>
-            <h3 id="demo-title">演示视频</h3>
-            <p>预留位置</p>
-          </section>
+            <h3 id="demo-title">查看六组证据回放 ↗</h3>
+            <p>预约、退款、自建助手、外部接入、多轮改口、评价校准</p>
+            <p>免登录，查看历史记录，不调用模型</p>
+          </a>
         </div>
       </div>
     </section>

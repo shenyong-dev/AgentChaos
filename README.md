@@ -4,7 +4,7 @@
 
 AgentChaos 把多轮对话、工具调用、故障事件和业务快照放到同一次执行中核对。你可以在正常条件下运行用例，再注入故障，检查 Agent 如何确认、恢复和解释结果。
 
-[项目介绍与演示](https://sheny.asia/intro/) · [五步离线回放](#五步离线回放) · [本地部署](#docker-compose-本地配置) · [外部 Agent 接入](docs/design/external-agent/runtime/README.md) · [接口契约](docs/architecture/contracts.md)
+[项目介绍与演示](https://sheny.asia/intro/) · [六组离线回放](#六组离线回放) · [本地部署](#docker-compose-本地配置) · [外部 Agent 模板](docs/design/external-agent/runtime/registry.example.json) · [OpenAPI 契约](docs/architecture/openapi.json)
 
 | 想测试的对象 | 从哪里开始 | 可以核对的证据 |
 | --- | --- | --- |
@@ -13,7 +13,7 @@ AgentChaos 把多轮对话、工具调用、故障事件和业务快照放到同
 | 自建 Agent | 在「Agent 管理」中配置模型连接并发布版本 | 各轮输入、模型回复、请求状态、用量和规则判定 |
 | 外部 Agent | 接入通用 HTTP 服务或 Dify 应用 | 请求和回执，以及接入方提供的检索、工具与业务证据 |
 
-## 五步离线回放
+## 六组离线回放
 
 只需 Node.js（22.12 及以上的 22.x，或 24 及以上）和 npm。首次安装依赖需要联网，回放无需启动后端、配置数据库或提供模型密钥。
 
@@ -24,7 +24,9 @@ npm ci --no-fund --no-audit
 npm run dev
 ```
 
-打开 [本地离线演示](http://127.0.0.1:5173/offline-demo)。跟随一笔预约，从用例预期、草稿确认、提交故障、原请求查证走到 SQL 判定。页面加载完成后可断网切换步骤，导出独立 HTML 或 Markdown 报告。演示采用已保存的历史记录，不会创建新运行。
+打开 [本地离线演示](http://127.0.0.1:5173/offline-demo)。可以切换场地预约、模拟退款、自建助手、外部接入、多轮改口和评价校准六组案例。场地预约提供五步查证及 HTML、Markdown 报告导出。其余案例可以按步骤核对证据，再查看分析。回放读取保存的记录，不会创建新运行或调用模型。
+
+如需离线携带，在 `frontend` 下运行 `npm run build:replay`，然后用浏览器打开仓库根目录下的 `.local/offline-demo/AgentChaos.html`。
 
 ![AgentChaos 从用例到复核的测试链路](docs/competition/images/flow.png)
 

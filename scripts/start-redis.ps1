@@ -3,7 +3,7 @@ $runtimeRoot = 'D:\RedisSearch'
 $executable = Join-Path $runtimeRoot 'memurai.exe'
 $configuration = Join-Path $runtimeRoot 'memurai.conf'
 if (-not (Test-Path -LiteralPath $executable) -or -not (Test-Path -LiteralPath $configuration)) {
-    throw 'Native Windows runtime is not configured. See docs/environment.md.'
+    throw 'Native Windows runtime is not configured. See README.md.'
 }
 $listener = Get-NetTCPConnection -State Listen -LocalPort 16380 -ErrorAction SilentlyContinue
 if ($listener) {

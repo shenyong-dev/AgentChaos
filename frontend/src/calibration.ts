@@ -105,26 +105,26 @@ export function parseDialogueEntries(value: unknown): DialogueEntry[] {
       const rows: DialogueEntry[] = []
       for (const entry of value as { turn: number; user: string; assistant?: string }[]) {
         rows.push({ id: `t${entry.turn}-user`, role: 'user', turn: entry.turn, text: entry.user })
-        if (entry.assistant) {
+        if (entry.assistant !== undefined) {
           rows.push({ id: `t${entry.turn}-assistant`, role: 'assistant', turn: entry.turn, text: entry.assistant })
         }
       }
       return rows
     }
-    const isRoleList = value.every(entry =>
-      entry && typeof entry === 'object'
-      && ['user', 'assistant'].includes(String((entry as { role?: unknown }).role))
-      && (typeof (entry as { text?: unknown }).text === 'string' || typeof (entry as { content?: unknown }).content === 'string'),
-    )
+    const isRoleList = value.every(entry => {
+      if (!entry || typeof entry !== 'object' || Object.keys(entry).length !== 2) return false
+      if (entry.role !== 'user' && entry.role !== 'assistant') return false
+      return typeof entry.text === 'string' || typeof entry.content === 'string'
+    })
     if (isRoleList) {
       let turn = 0
-      return (value as { role: 'user' | 'assistant'; text?: string; content?: string }[]).map((entry, idx) => {
+      return value.map((entry, idx) => {
         if (entry.role === 'user') turn++
         return {
           id: `r${idx}-${entry.role}`,
           role: entry.role,
           turn: turn || undefined,
-          text: entry.text ?? entry.content ?? '',
+          text: 'text' in entry ? entry.text : entry.content,
         }
       })
     }

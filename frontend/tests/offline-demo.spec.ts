@@ -2,6 +2,40 @@ import { expect, test } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
+test('switches evidence cases while offline, resetting findings and progress', async ({ page, context }) => {
+  const api: string[] = []
+  page.on('request', req => { if (new URL(req.url()).pathname.startsWith('/api/')) api.push(req.url()) })
+  await page.goto('/offline-demo?case=refund')
+  const picker = page.getByRole('navigation', { name: '选择回放案例' })
+  const steps = page.getByRole('navigation', { name: '回放步骤' })
+  const active = picker.locator('[aria-current="page"]')
+  await expect(active).toHaveText('模拟退款')
+  await context.setOffline(true)
+  for (const [name, stepCount, proof] of [
+    ['模拟退款', 4, 'refund.original_request'], ['自建助手', 3, '聚类覆盖'],
+    ['外部接入', 3, '检索与工具记录'], ['多轮改口', 3, '实际人数'], ['评价校准', 3, '复核表单截图']
+  ] as const) {
+    await picker.getByRole('link', { name }).press('Enter')
+    await expect(active).toHaveText(name)
+    await expect(steps.getByRole('button')).toHaveCount(stepCount)
+    for (let index = 0; index < stepCount; index++) {
+      await expect(steps.getByRole('button').nth(index)).toHaveAttribute('aria-current', 'step')
+      const toggle = page.getByRole('button', { name: '查看团队分析' })
+      await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      await toggle.click()
+      await expect(page.locator('#case-finding')).toBeVisible()
+      if (index < stepCount - 1) await page.getByRole('button', { name: '下一步' }).click()
+    }
+    await expect(page.getByText(proof, { exact: true })).toBeVisible()
+  }
+  await picker.getByRole('link', { name: '场地预约' }).click()
+  await expect(page.getByRole('heading', { name: '追查丢失的预约回执' })).toBeVisible()
+  await page.goBack()
+  await expect(active).toHaveText('评价校准')
+  await expect(page.getByText('订单 O301 到哪了？')).toBeVisible()
+  expect(api).toEqual([])
+})
+
 test('replays both sides through five steps and opens the exported report fully offline', async ({ page, context }, testInfo) => {
   await page.route('**/api/v1/**', route => route.abort())
   await page.goto('/offline-demo')
